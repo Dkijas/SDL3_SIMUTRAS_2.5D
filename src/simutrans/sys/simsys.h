@@ -199,6 +199,17 @@ void dr_flush();         // copy to screen (eventually multithreaded)
  */
 PIXVAL get_system_color(rgb888_t rgb);
 
+/**
+ * Q16b, EXPERIMENTAL. The ONE thing a GPU renderer needs from the platform
+ * layer: the native window handle, as an opaque pointer. It is a void* and not
+ * an SDL_Window* on purpose - no SDL header may reach this file, and no caller
+ * may be tempted to reach past the window into the platform layer's state.
+ *
+ * Only simsys_s3 returns anything; the other backends never link a renderer
+ * that calls it, so the symbol simply does not exist there.
+ */
+void *dr_get_gpu_window();
+
 void show_pointer(int yesno);
 
 void set_pointer(int loading);

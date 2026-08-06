@@ -66,6 +66,14 @@ static int    sync_blit         = 0;
 static int    use_dirty_tiles   = 1;
 static sint16 fullscreen        = WINDOWED;
 
+/* Q16b. When the active renderer is simgraph_gpu3 the window carries an
+ * SDL_GPUDevice, and a window cannot carry that and an SDL_Renderer at the same
+ * time. So in this mode dr_os_open creates the WINDOW and nothing else: no
+ * renderer, no streaming texture, no CPU framebuffer. Everything else in this
+ * file - events, cursors, fullscreen, resize, the whole Q16a instrumentation -
+ * is unchanged and still runs. */
+static bool   gpu_mode          = false;
+
 static SDL_Cursor *arrow     = NULL;
 static SDL_Cursor *hourglass = NULL;
 static SDL_Cursor *blank     = NULL;
@@ -687,12 +695,22 @@ int dr_os_open(const scr_size window_size, sint16 fs)
 	simsys_s3_resources.windows++;
 	simsys_s3_resources.windows_created++;
 
-	const bool surfaces_ok = internal_create_surfaces( tex_pitch, tex_h );
+	// Q16b: gpu3 owns the presentation, so none of the software presentation
+	// resources are created. gfx is already set by the time init() runs, which
+	// is what makes this decision possible here rather than in dr_os_init.
+	gpu_mode = (gfx != NULL  &&  gfx->type == SIMGRAPH_TYPE_GPU3);
+	if(  gpu_mode  ) {
+		dbg->message("dr_os_open(SDL3)", "GPU mode: window only, no SDL_Renderer,"
+		                                 " no streaming texture, no CPU framebuffer");
+	}
+
+	const bool surfaces_ok = gpu_mode  ||  internal_create_surfaces( tex_pitch, tex_h );
 	// S8 injects the failure AFTER the allocation succeeds, so the teardown has
 	// a real framebuffer to release rather than a null one to skip.
-	const bool fb_ok = surfaces_ok
-	                   &&  internal_create_framebuffer( tex_pitch, tex_h )
-	                   &&  !fail_stage_is("framebuffer");
+	const bool fb_ok = gpu_mode
+	                   ||  (surfaces_ok
+	                        &&  internal_create_framebuffer( tex_pitch, tex_h )
+	                        &&  !fail_stage_is("framebuffer"));
 	if(  !surfaces_ok  ||  !fb_ok  ) {
 		// Every failure path frees what it already built. The ledger is printed
 		// afterwards, because "it returned 0" says nothing about what leaked.
@@ -937,6 +955,14 @@ int dr_textur_resize(unsigned short **const textur, int tex_w, int const tex_h)
 	}
 	gfx->set_screen_actual_width( tex_w );
 	return tex_pitch;
+}
+
+
+void *dr_get_gpu_window()
+{
+	// Q16b. The whole platform seam, in one line. Nothing else about the
+	// window, the renderer or the framebuffer leaves this file.
+	return window;
 }
 
 
@@ -1785,6 +1811,20 @@ void dr_flush()
 	const uint64 t_frame0 = timing_on ? SDL_GetTicksNS() : 0;
 	frame_no++;
 	gfx->flush_framebuffer();
+
+	if(  gpu_mode  ) {
+		// simgraph_gpu3 has already submitted and presented. There is no
+		// framebuffer to copy and no SDL_Renderer to present with, so the only
+		// thing left is the instrumentation that drives resize, input,
+		// fullscreen and quit - which is exactly what makes those Q16a controls
+		// reusable here instead of rewritten.
+		resize_driver();
+		input_driver();
+		fullscreen_driver();
+		quit_driver();
+		if(  timing_on  ) { timing_add( &t_flush, SDL_GetTicksNS() - t_frame0 ); }
+		return;
+	}
 
 	if(  pattern_control_active()  ) {
 		// Overwrite whatever the renderer drew: this mode is testing the
