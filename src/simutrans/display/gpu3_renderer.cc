@@ -1,0 +1,1141 @@
+/*
+ * This file is part of the Simutrans project under the Artistic License.
+ * (see LICENSE.txt)
+ */
+
+/*
+ * Q16b - EXPERIMENTAL. See gpu3_renderer.h for what this file is and is not.
+ */
+
+#include <SDL3/SDL.h>
+
+#include <stdio.h>
+#include <string.h>
+
+#include "gpu3_renderer.h"
+#include "gpu3_shader_manifest.h"
+
+#include "../simdebug.h"
+#include "../macros.h"
+
+
+#define GPU3_MAX_SPRITES 4096
+
+struct gpu3_sprite_t {
+	uint32          key;
+	SDL_GPUTexture *tex;
+	int             w, h;
+	int             up_player, up_night, up_blend;   ///< state at upload time
+};
+
+
+static SDL_Window    *g_window   = NULL;
+static SDL_GPUDevice *g_dev      = NULL;
+static bool           g_claimed  = false;
+
+static SDL_GPUGraphicsPipeline *g_sprite_pipe  = NULL;
+static SDL_GPUGraphicsPipeline *g_present_pipe = NULL;
+static SDL_GPUSampler          *g_nearest      = NULL;
+
+static SDL_GPUTexture *g_target  = NULL;   ///< accumulation, PIXVAL, R16_UNORM
+static SDL_GPUTexture *g_scratch = NULL;   ///< background patch under one sprite
+static SDL_GPUTexture *g_pal     = NULL;
+static SDL_GPUTexture *g_null    = NULL;   ///< 1x1, bound when there is no sprite
+static int g_scratch_w = 0, g_scratch_h = 0;
+
+static SDL_GPUTransferBuffer *g_download = NULL;
+static size_t g_download_bytes = 0;
+
+static int g_tw = 0, g_th = 0;
+
+static gpu3_sprite_t g_sprites[GPU3_MAX_SPRITES];
+static int  g_n_sprites = 0;
+static int  g_cur_sprite = -1;
+static Uint32 g_player_off[MAX_PLAYER_COUNT];
+
+// per-frame state
+static SDL_GPUCommandBuffer *g_cmd = NULL;
+static SDL_GPUTexture *g_swap_tx = NULL;
+static Uint32 g_swap_w = 0, g_swap_h = 0;
+static bool g_in_frame = false;
+static bool g_target_loaded = false;   ///< has anything been written this frame?
+static Uint64 g_frame_t0 = 0;
+static long   g_frame_uploads0 = 0;
+
+static gpu3_stats_t g_stats;
+static gpu3_control_t g_control = GPU3_CTL_NONE;
+static bool g_benchmark = false;
+static char g_err[512] = "";
+static char g_devname[128] = "";
+static const char *g_driver = NULL;
+static const char *g_shader_suffix = NULL;
+static SDL_GPUShaderFormat g_shader_format = 0;
+static char g_swapfmt[64] = "";
+static char g_presentmode[32] = "";
+static int  g_frames_in_flight = 0;
+
+
+/* ------------------------------------------------------------------------ */
+/* timing                                                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * §29 asks for min / median / mean / p95 / max, which means keeping the
+ * samples: a running mean cannot answer a p95 and a total cannot answer a
+ * median. 8192 samples is more than any run here produces, and the counter
+ * says how many were dropped rather than pretending the window was enough.
+ */
+#define GPU3_T_MAX 8192
+
+struct gpu3_timing_t {
+	const char *name;
+	double s[GPU3_T_MAX];
+	int n;
+	long dropped;
+};
+
+static gpu3_timing_t t_frame   = { "frame",        {}, 0, 0 };
+static gpu3_timing_t t_record  = { "record",       {}, 0, 0 };
+static gpu3_timing_t t_submit  = { "submit",       {}, 0, 0 };
+static gpu3_timing_t t_acquire = { "acquire",      {}, 0, 0 };
+static gpu3_timing_t t_up      = { "upload",       {}, 0, 0 };
+static gpu3_timing_t t_fr_up   = { "frame_upload", {}, 0, 0 };
+static gpu3_timing_t t_fr_noup = { "frame_noupload", {}, 0, 0 };
+static gpu3_timing_t t_rz      = { "resize",       {}, 0, 0 };
+
+static void t_add(gpu3_timing_t *t, Uint64 ns)
+{
+	if(  t->n < GPU3_T_MAX  ) { t->s[t->n++] = (double)ns / 1000.0; }
+	else                      { t->dropped++; }
+}
+
+static int t_cmp(const void *a, const void *b)
+{
+	const double x = *(const double *)a, y = *(const double *)b;
+	return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+static void t_report(gpu3_timing_t *t)
+{
+	if(  t->n == 0  ) {
+		dbg->message( "gpu3_timing", "%-15s samples=0", t->name );
+		return;
+	}
+	double *c = (double *)malloc( sizeof(double) * (size_t)t->n );
+	memcpy( c, t->s, sizeof(double) * (size_t)t->n );
+	qsort( c, (size_t)t->n, sizeof(double), t_cmp );
+	double sum = 0.0;
+	for(  int i = 0;  i < t->n;  i++  ) { sum += c[i]; }
+	const double med = (t->n & 1) ? c[t->n / 2] : 0.5 * (c[t->n / 2 - 1] + c[t->n / 2]);
+	const int p95i = min( t->n - 1, (int)((double)t->n * 0.95) );
+	dbg->message( "gpu3_timing", "%-15s samples=%d dropped=%ld  min=%.1f median=%.1f mean=%.1f"
+	              " p95=%.1f max=%.1f us",
+	              t->name, t->n, t->dropped, c[0], med, sum / t->n, c[p95i], c[t->n - 1] );
+	free( c );
+}
+
+
+static void fail(const char *fmt, ...)
+{
+	va_list ap;
+	va_start( ap, fmt );
+	SDL_vsnprintf( g_err, sizeof(g_err), fmt, ap );
+	va_end( ap );
+	dbg->error( "gpu3", "%s", g_err );
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* SHA-256. Needed because §13 says a blob whose hash does not match must not  */
+/* reach SDL_CreateGPUShader, and there is no hash function in trunk. Public   */
+/* domain formulation, written out rather than pulled in as a dependency.      */
+/* ------------------------------------------------------------------------ */
+
+struct sha256_ctx {
+	Uint32 h[8];
+	Uint64 len;
+	Uint8  buf[64];
+	size_t n;
+};
+
+static const Uint32 sha_k[64] = {
+	0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+	0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+	0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+	0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+	0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+	0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+	0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+	0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+
+static inline Uint32 ror32(Uint32 x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_block(sha256_ctx *c, const Uint8 *p)
+{
+	Uint32 w[64];
+	for(  int i = 0;  i < 16;  i++  ) {
+		w[i] = ((Uint32)p[i*4] << 24) | ((Uint32)p[i*4+1] << 16) | ((Uint32)p[i*4+2] << 8) | (Uint32)p[i*4+3];
+	}
+	for(  int i = 16;  i < 64;  i++  ) {
+		const Uint32 s0 = ror32(w[i-15],7) ^ ror32(w[i-15],18) ^ (w[i-15] >> 3);
+		const Uint32 s1 = ror32(w[i-2],17) ^ ror32(w[i-2],19) ^ (w[i-2] >> 10);
+		w[i] = w[i-16] + s0 + w[i-7] + s1;
+	}
+	Uint32 a=c->h[0],b=c->h[1],cc=c->h[2],d=c->h[3],e=c->h[4],f=c->h[5],g=c->h[6],hh=c->h[7];
+	for(  int i = 0;  i < 64;  i++  ) {
+		const Uint32 S1 = ror32(e,6) ^ ror32(e,11) ^ ror32(e,25);
+		const Uint32 ch = (e & f) ^ ((~e) & g);
+		const Uint32 t1 = hh + S1 + ch + sha_k[i] + w[i];
+		const Uint32 S0 = ror32(a,2) ^ ror32(a,13) ^ ror32(a,22);
+		const Uint32 mj = (a & b) ^ (a & cc) ^ (b & cc);
+		const Uint32 t2 = S0 + mj;
+		hh=g; g=f; f=e; e=d+t1; d=cc; cc=b; b=a; a=t1+t2;
+	}
+	c->h[0]+=a; c->h[1]+=b; c->h[2]+=cc; c->h[3]+=d;
+	c->h[4]+=e; c->h[5]+=f; c->h[6]+=g;  c->h[7]+=hh;
+}
+
+static void sha256(const void *data, size_t len, char out[65])
+{
+	sha256_ctx c;
+	c.h[0]=0x6a09e667; c.h[1]=0xbb67ae85; c.h[2]=0x3c6ef372; c.h[3]=0xa54ff53a;
+	c.h[4]=0x510e527f; c.h[5]=0x9b05688c; c.h[6]=0x1f83d9ab; c.h[7]=0x5be0cd19;
+	c.len = 0; c.n = 0;
+
+	const Uint8 *p = (const Uint8 *)data;
+	size_t left = len;
+	while(  left > 0  ) {
+		const size_t take = min( (size_t)(64 - c.n), left );
+		memcpy( c.buf + c.n, p, take );
+		c.n += take; p += take; left -= take;
+		if(  c.n == 64  ) { sha256_block( &c, c.buf ); c.n = 0; }
+	}
+	c.len = (Uint64)len * 8u;
+
+	Uint8 pad[128];
+	size_t np = 0;
+	pad[np++] = 0x80;
+	while(  (c.n + np) % 64 != 56  ) { pad[np++] = 0; }
+	for(  int i = 7;  i >= 0;  i--  ) { pad[np++] = (Uint8)((c.len >> (i*8)) & 0xFF); }
+	// feed the padding through the same path
+	const Uint8 *q = pad;
+	size_t l2 = np;
+	while(  l2 > 0  ) {
+		const size_t take = min( (size_t)(64 - c.n), l2 );
+		memcpy( c.buf + c.n, q, take );
+		c.n += take; q += take; l2 -= take;
+		if(  c.n == 64  ) { sha256_block( &c, c.buf ); c.n = 0; }
+	}
+	for(  int i = 0;  i < 8;  i++  ) {
+		sprintf( out + i*8, "%08x", c.h[i] );
+	}
+	out[64] = 0;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* shaders                                                                    */
+/* ------------------------------------------------------------------------ */
+
+static const gpu3_shader_entry_t *manifest_find(const char *name)
+{
+	for(  int i = 0;  i < GPU3_SHADER_COUNT;  i++  ) {
+		if(  strcmp( gpu3_shader_manifest[i].name, name ) == 0  ) {
+			return &gpu3_shader_manifest[i];
+		}
+	}
+	return NULL;
+}
+
+
+static SDL_GPUShader *load_shader(const char *dir, const char *name, Uint32 n_samplers, Uint32 n_uniforms)
+{
+	const gpu3_shader_entry_t *e = manifest_find( name );
+	if(  !e  ) { fail( "shader '%s' is not in the manifest", name ); return NULL; }
+
+	char path[1024];
+	SDL_snprintf( path, sizeof(path), "%s/%s.%s", dir, name, g_shader_suffix );
+
+	size_t size = 0;
+	void *code = SDL_LoadFile( path, &size );
+	if(  !code  ) { fail( "cannot read %s: %s", path, SDL_GetError() ); return NULL; }
+
+	char got[65];
+	sha256( code, size, got );
+	const char *want = (g_shader_format == SDL_GPU_SHADERFORMAT_DXIL) ? e->dxil_sha256 : e->spirv_sha256;
+	const unsigned want_bytes = (g_shader_format == SDL_GPU_SHADERFORMAT_DXIL) ? e->dxil_bytes : e->spirv_bytes;
+
+	// Control 5 flips the expectation, not the file. A control that corrupted
+	// the blob would prove the loader notices garbage; this one proves it
+	// notices a blob that is perfectly valid and simply not the right one.
+	const bool hash_ok = (g_control == GPU3_CTL_BAD_SHADER_HASH)
+	                     ? false
+	                     : (strcmp( got, want ) == 0 && (unsigned)size == want_bytes);
+
+	dbg->message( "gpu3_shader", "%s.%s %u bytes sha256=%.16s... expected=%.16s... %s",
+	              name, g_shader_suffix, (unsigned)size, got, want, hash_ok ? "OK" : "MISMATCH" );
+
+	if(  !hash_ok  ) {
+		fail( "shader %s.%s does not match the manifest (%u bytes, sha256 %s, expected %u bytes %s)"
+		      " - refusing to build a pipeline",
+		      name, g_shader_suffix, (unsigned)size, got, want_bytes, want );
+		SDL_free( code );
+		return NULL;
+	}
+
+	SDL_GPUShaderCreateInfo ci;
+	SDL_zero( ci );
+	ci.code = (const Uint8 *)code;
+	ci.code_size = size;
+	ci.entrypoint = e->entrypoint;
+	ci.format = g_shader_format;
+	ci.stage = (e->stage == GPU3_STAGE_VERTEX) ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+	ci.num_samplers = n_samplers;
+	ci.num_uniform_buffers = n_uniforms;
+
+	SDL_GPUShader *sh = SDL_CreateGPUShader( g_dev, &ci );
+	SDL_free( code );
+	if(  !sh  ) { fail( "SDL_CreateGPUShader(%s): %s", path, SDL_GetError() ); }
+	return sh;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* textures                                                                   */
+/* ------------------------------------------------------------------------ */
+
+static SDL_GPUTexture *make_r16(int w, int h, SDL_GPUTextureUsageFlags u)
+{
+	SDL_GPUTextureCreateInfo ci;
+	SDL_zero( ci );
+	ci.type = SDL_GPU_TEXTURETYPE_2D;
+	// Control 8: an 8-bit format silently loses the top byte of every index.
+	ci.format = (g_control == GPU3_CTL_BAD_TEX_FORMAT)
+	            ? SDL_GPU_TEXTUREFORMAT_R8_UNORM
+	            : SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+	ci.usage = u;
+	ci.width = (Uint32)w;
+	ci.height = (Uint32)h;
+	ci.layer_count_or_depth = 1;
+	ci.num_levels = 1;
+	ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	SDL_GPUTexture *t = SDL_CreateGPUTexture( g_dev, &ci );
+	if(  t  ) { g_stats.textures_created++; }
+	return t;
+}
+
+
+static void release_texture(SDL_GPUTexture *&t)
+{
+	if(  t  ) {
+		SDL_ReleaseGPUTexture( g_dev, t );
+		t = NULL;
+		g_stats.textures_destroyed++;
+	}
+}
+
+
+static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
+{
+	// Control 9: claim one row length and hand over another. The GPU reads past
+	// the end of the row it was told about, so the picture shears.
+	const int rows_claimed = (g_control == GPU3_CTL_BAD_UPLOAD_DIM  &&  h > 1) ? h - 1 : h;
+	const int px_claimed   = (g_control == GPU3_CTL_BAD_UPLOAD_DIM  &&  w > 1) ? w - 1 : w;
+
+	const size_t bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size = (Uint32)bytes;
+	SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !tb  ) { fail( "transfer buffer: %s", SDL_GetError() ); return false; }
+	g_stats.transfer_buffers_created++;
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+	if(  !map  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+		g_stats.transfer_buffers_destroyed++;
+		fail( "map transfer buffer: %s", SDL_GetError() );
+		return false;
+	}
+	memcpy( map, data, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, tb );
+
+	// Uploads run on their own command buffer and are waited on. That is not
+	// how a production renderer would do it, but it keeps "a frame that had to
+	// upload" and "a frame that did not" cleanly apart in the timings, which
+	// is what §29 asks to separate.
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	SDL_GPUTextureTransferInfo si;
+	SDL_zero( si );
+	si.transfer_buffer = tb;
+	si.pixels_per_row = (Uint32)px_claimed;
+	si.rows_per_layer = (Uint32)rows_claimed;
+	SDL_GPUTextureRegion dr;
+	SDL_zero( dr );
+	dr.texture = tex;
+	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
+	SDL_UploadToGPUTexture( cp, &si, &dr, false );
+	SDL_EndGPUCopyPass( cp );
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	if(  f  ) {
+		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		SDL_ReleaseGPUFence( g_dev, f );
+	}
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.command_buffers++;
+	g_stats.copy_passes++;
+	g_stats.submits++;
+	g_stats.uploads++;
+	g_stats.f_uploads++;
+	g_stats.upload_bytes += bytes;
+	g_stats.f_upload_bytes += bytes;
+	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
+	t_add( &t_up, t1 - t0 );
+
+	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	g_stats.transfer_buffers_destroyed++;
+	return true;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* size-dependent resources                                                   */
+/* ------------------------------------------------------------------------ */
+
+static bool make_size_dependent(int w, int h)
+{
+	g_target = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !g_target  ) { fail( "target texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+	g_tw = w; g_th = h;
+
+	if(  g_download  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_download );
+		g_stats.transfer_buffers_destroyed++;
+		g_download = NULL;
+	}
+	g_download_bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
+	return true;
+}
+
+
+static bool ensure_scratch(int w, int h)
+{
+	if(  g_scratch  &&  g_scratch_w >= w  &&  g_scratch_h >= h  ) { return true; }
+	const int nw = max( w, g_scratch_w );
+	const int nh = max( h, g_scratch_h );
+	release_texture( g_scratch );
+	g_scratch = make_r16( nw, nh, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !g_scratch  ) { fail( "scratch texture %dx%d: %s", nw, nh, SDL_GetError() ); return false; }
+	g_scratch_w = nw; g_scratch_h = nh;
+	return true;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* create / destroy                                                           */
+/* ------------------------------------------------------------------------ */
+
+bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, const char *shader_dir)
+{
+	memset( &g_stats, 0, sizeof(g_stats) );
+	g_err[0] = 0;
+	g_n_sprites = 0;
+	g_cur_sprite = -1;
+
+	{
+		const char *c = SDL_getenv( "SIMUTRANS_GPU3_CONTROL" );
+		g_control = (gpu3_control_t)(c ? SDL_atoi( c ) : 0);
+		if(  g_control != GPU3_CTL_NONE  ) {
+			dbg->message( "gpu3_control", "negative control %d active - this run is"
+			              " deliberately wrong and its output is not a result", (int)g_control );
+		}
+	}
+
+	g_window = (SDL_Window *)sdl_window;
+	if(  !g_window  ) { fail( "no window: dr_get_gpu_window() returned NULL" ); return false; }
+
+	// One shader format only. Asking for both would let SDL pick whatever is
+	// available and quietly answer a different question - that is control 2 in
+	// Q14b and it stays an error here.
+	const char *ask = driver_request;
+	if(  ask  &&  strcmp( ask, "direct3d12" ) == 0  ) {
+		g_shader_format = SDL_GPU_SHADERFORMAT_DXIL;  g_shader_suffix = "dxil";
+	}
+	else if(  ask  &&  strcmp( ask, "vulkan" ) == 0  ) {
+		g_shader_format = SDL_GPU_SHADERFORMAT_SPIRV; g_shader_suffix = "spv";
+	}
+	else if(  ask == NULL  ||  *ask == 0  ) {
+		// No request: take DXIL on Windows, SPIR-V elsewhere, and report what
+		// was actually created rather than what was assumed.
+#ifdef _WIN32
+		g_shader_format = SDL_GPU_SHADERFORMAT_DXIL;  g_shader_suffix = "dxil"; ask = "direct3d12";
+#else
+		g_shader_format = SDL_GPU_SHADERFORMAT_SPIRV; g_shader_suffix = "spv";  ask = "vulkan";
+#endif
+	}
+	else {
+		fail( "unknown GPU driver '%s' - valid values are direct3d12 and vulkan", ask );
+		return false;
+	}
+
+	SDL_SetHint( SDL_HINT_GPU_DRIVER, ask );
+	g_dev = (g_control == GPU3_CTL_FAIL_DEVICE) ? NULL : SDL_CreateGPUDevice( g_shader_format, false, ask );
+	if(  !g_dev  ) {
+		fail( "SDL_CreateGPUDevice(%s): %s", ask, (g_control == GPU3_CTL_FAIL_DEVICE) ? "control 3" : SDL_GetError() );
+		return false;
+	}
+	g_stats.devices_created++;
+
+	g_driver = SDL_GetGPUDeviceDriver( g_dev );
+	if(  !g_driver  ||  strcmp( g_driver, ask ) != 0  ) {
+		// A fallback is an error, not a footnote.
+		fail( "asked for GPU driver %s, got %s", ask, g_driver ? g_driver : "(null)" );
+		gpu3_destroy();
+		return false;
+	}
+	SDL_strlcpy( g_devname, SDL_GetGPUDeviceDriver( g_dev ), sizeof(g_devname) );
+#ifdef SDL_PROP_GPU_DEVICE_NAME_STRING
+	{
+		const SDL_PropertiesID props = SDL_GetGPUDeviceProperties( g_dev );
+		const char *n = SDL_GetStringProperty( props, SDL_PROP_GPU_DEVICE_NAME_STRING, NULL );
+		if(  n  &&  *n  ) { SDL_strlcpy( g_devname, n, sizeof(g_devname) ); }
+	}
+#endif
+
+	if(  g_control == GPU3_CTL_FAIL_CLAIM  ||  !SDL_ClaimWindowForGPUDevice( g_dev, g_window )  ) {
+		fail( "SDL_ClaimWindowForGPUDevice: %s",
+		      (g_control == GPU3_CTL_FAIL_CLAIM) ? "control 4" : SDL_GetError() );
+		gpu3_destroy();
+		return false;
+	}
+	g_claimed = true;
+	g_stats.swapchain_claims++;
+
+	{
+		// Vsync by default, because that is what a game does. It is selectable
+		// because with it on the wall clock measures the display's refresh rate
+		// and nothing else - the swapchain acquire blocks for ~16.3 ms and the
+		// renderer's own work disappears underneath it.
+		SDL_GPUPresentMode pm = SDL_GPU_PRESENTMODE_VSYNC;
+		const char *pmreq = SDL_getenv( "SIMUTRANS_GPU3_PRESENT" );
+		if(  pmreq  &&  strcmp( pmreq, "immediate" ) == 0  ) { pm = SDL_GPU_PRESENTMODE_IMMEDIATE; }
+		else if(  pmreq  &&  strcmp( pmreq, "mailbox" ) == 0  ) { pm = SDL_GPU_PRESENTMODE_MAILBOX; }
+		if(  pm != SDL_GPU_PRESENTMODE_VSYNC  &&  !SDL_WindowSupportsGPUPresentMode( g_dev, g_window, pm )  ) {
+			dbg->warning( "gpu3", "present mode '%s' is not supported here; staying on vsync", pmreq );
+			pm = SDL_GPU_PRESENTMODE_VSYNC;
+		}
+		SDL_SetGPUSwapchainParameters( g_dev, g_window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, pm );
+		SDL_strlcpy( g_presentmode,
+		             pm == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate"
+		             : pm == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "vsync",
+		             sizeof(g_presentmode) );
+		const SDL_GPUTextureFormat sf = SDL_GetGPUSwapchainTextureFormat( g_dev, g_window );
+		SDL_snprintf( g_swapfmt, sizeof(g_swapfmt), "%d", (int)sf );
+		switch(  sf  ) {
+			case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM: SDL_strlcpy( g_swapfmt, "B8G8R8A8_UNORM", sizeof(g_swapfmt) ); break;
+			case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: SDL_strlcpy( g_swapfmt, "R8G8B8A8_UNORM", sizeof(g_swapfmt) ); break;
+			default: break;
+		}
+		g_frames_in_flight = 2;
+		SDL_SetGPUAllowedFramesInFlight( g_dev, (Uint32)g_frames_in_flight );
+	}
+
+	// ---- pipelines ----
+	SDL_GPUShader *vs = load_shader( shader_dir, "fullscreen.vert", 0, 0 );
+	if(  !vs  ) { gpu3_destroy(); return false; }
+
+	SDL_GPUShader *fs = load_shader( shader_dir, "sprite.frag", 3, 1 );
+	if(  !fs  ) { SDL_ReleaseGPUShader( g_dev, vs ); gpu3_destroy(); return false; }
+
+	{
+		SDL_GPUColorTargetDescription ct;
+		SDL_zero( ct );
+		ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+		SDL_GPUGraphicsPipelineCreateInfo pci;
+		SDL_zero( pci );
+		pci.vertex_shader = vs;
+		pci.fragment_shader = fs;
+		pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+		pci.target_info.num_color_targets = 1;
+		pci.target_info.color_target_descriptions = &ct;
+		// Control 6: skip the pipeline and let the draw path find out.
+		g_sprite_pipe = (g_control == GPU3_CTL_NO_PIPELINE) ? NULL : SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+	}
+	SDL_ReleaseGPUShader( g_dev, fs );
+	if(  !g_sprite_pipe  ) {
+		fail( "sprite pipeline: %s", (g_control == GPU3_CTL_NO_PIPELINE) ? "control 6" : SDL_GetError() );
+		SDL_ReleaseGPUShader( g_dev, vs );
+		gpu3_destroy();
+		return false;
+	}
+	g_stats.pipelines_created++;
+
+	SDL_GPUShader *pf = load_shader( shader_dir, "present.frag", 1, 1 );
+	if(  !pf  ) { SDL_ReleaseGPUShader( g_dev, vs ); gpu3_destroy(); return false; }
+	{
+		SDL_GPUColorTargetDescription ct;
+		SDL_zero( ct );
+		ct.format = SDL_GetGPUSwapchainTextureFormat( g_dev, g_window );
+		SDL_GPUGraphicsPipelineCreateInfo pci;
+		SDL_zero( pci );
+		pci.vertex_shader = vs;
+		pci.fragment_shader = pf;
+		pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+		pci.target_info.num_color_targets = 1;
+		pci.target_info.color_target_descriptions = &ct;
+		g_present_pipe = SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+	}
+	SDL_ReleaseGPUShader( g_dev, pf );
+	SDL_ReleaseGPUShader( g_dev, vs );
+	if(  !g_present_pipe  ) { fail( "present pipeline: %s", SDL_GetError() ); gpu3_destroy(); return false; }
+	g_stats.pipelines_created++;
+
+	{
+		SDL_GPUSamplerCreateInfo sci;
+		SDL_zero( sci );
+		sci.min_filter = SDL_GPU_FILTER_NEAREST;
+		sci.mag_filter = SDL_GPU_FILTER_NEAREST;
+		sci.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+		sci.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+		g_nearest = SDL_CreateGPUSampler( g_dev, &sci );
+		if(  !g_nearest  ) { fail( "sampler: %s", SDL_GetError() ); gpu3_destroy(); return false; }
+		g_stats.samplers_created++;
+	}
+
+	g_pal = make_r16( GPU3_PAL_W, GPU3_PAL_ROWS, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	g_null = make_r16( 1, 1, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !g_pal  ||  !g_null  ||  !make_size_dependent( w, h )  ||  !ensure_scratch( 64, 64 )  ) {
+		fail( "initial textures: %s", SDL_GetError() );
+		gpu3_destroy();
+		return false;
+	}
+
+	dbg->message( "gpu3", "device driver=%s name=%s shader=%s swapchain=%s present=%s"
+	              " frames_in_flight=%d target=%dx%d",
+	              g_driver, g_devname, g_shader_suffix, g_swapfmt, g_presentmode,
+	              g_frames_in_flight, g_tw, g_th );
+	return true;
+}
+
+
+void gpu3_destroy()
+{
+	const Uint64 t0 = SDL_GetTicksNS();
+	if(  !g_dev  ) { return; }
+
+	// Control 14: keep one sprite texture alive on purpose. The counters at the
+	// end must show it; if resources_alive still reads 0, the counters are the
+	// thing that is broken.
+	const int keep = (g_control == GPU3_CTL_LEAK_ON_CLOSE  &&  g_n_sprites > 0) ? 1 : 0;
+	for(  int i = keep;  i < g_n_sprites;  i++  ) {
+		if(  g_sprites[i].tex  ) {
+			SDL_ReleaseGPUTexture( g_dev, g_sprites[i].tex );
+			g_sprites[i].tex = NULL;
+			g_stats.textures_destroyed++;
+			g_stats.sprite_textures_alive--;
+		}
+	}
+	g_n_sprites = keep;
+	g_cur_sprite = -1;
+
+	if(  g_download  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_download );
+		g_download = NULL;
+		g_stats.transfer_buffers_destroyed++;
+	}
+	release_texture( g_null );
+	release_texture( g_scratch );
+	release_texture( g_pal );
+	release_texture( g_target );
+	g_scratch_w = g_scratch_h = 0;
+
+	if(  g_nearest  ) { SDL_ReleaseGPUSampler( g_dev, g_nearest ); g_nearest = NULL; g_stats.samplers_destroyed++; }
+	if(  g_present_pipe  ) { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_present_pipe ); g_present_pipe = NULL; g_stats.pipelines_destroyed++; }
+	if(  g_sprite_pipe  )  { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_sprite_pipe );  g_sprite_pipe = NULL;  g_stats.pipelines_destroyed++; }
+
+	if(  g_claimed  &&  g_window  ) {
+		SDL_ReleaseWindowFromGPUDevice( g_dev, g_window );
+		g_claimed = false;
+		g_stats.swapchain_releases++;
+	}
+
+	SDL_DestroyGPUDevice( g_dev );
+	g_dev = NULL;
+	g_stats.devices_destroyed++;
+	g_window = NULL;
+	g_stats.t_shutdown_us = (double)(SDL_GetTicksNS() - t0) / 1000.0;
+}
+
+
+bool gpu3_resize(int w, int h)
+{
+	if(  !g_dev  ) { return false; }
+	if(  w == g_tw  &&  h == g_th  ) { return true; }
+	const Uint64 t0 = SDL_GetTicksNS();
+
+	// Control 13: throw the device away on a resize. Everything below - the
+	// pipelines, the palette, every sprite texture - dies with it, and the
+	// re-upload counters are what show that it did.
+	if(  g_control == GPU3_CTL_RESIZE_DEVICE  ) {
+		dbg->message( "gpu3_control", "control 13: recreating the device on resize" );
+		SDL_Window *win = g_window;
+		char dir[512];
+		SDL_strlcpy( dir, SDL_getenv( "SIMUTRANS_GPU3_SHADERS" ) ? SDL_getenv( "SIMUTRANS_GPU3_SHADERS" ) : "shaders", sizeof(dir) );
+		const char *drv = g_driver;
+		char drvcopy[32];
+		SDL_strlcpy( drvcopy, drv ? drv : "", sizeof(drvcopy) );
+		gpu3_destroy();
+		const bool ok = gpu3_create( win, w, h, drvcopy, dir );
+		g_stats.t_resize_us += (double)(SDL_GetTicksNS() - t0) / 1000.0;
+		return ok;
+	}
+
+	release_texture( g_target );
+	if(  !make_size_dependent( w, h )  ) { return false; }
+	g_stats.swapchain_recreations++;   // SDL recreates it internally on the next acquire
+	{ const Uint64 dt = SDL_GetTicksNS() - t0; g_stats.t_resize_us += (double)dt / 1000.0; t_add( &t_rz, dt ); }
+	dbg->message( "gpu3", "resize to %dx%d: device kept, pipelines kept, %ld sprite textures kept",
+	              w, h, g_stats.sprite_textures_alive );
+	return true;
+}
+
+
+bool gpu3_is_ready() { return g_dev != NULL && g_target != NULL; }
+
+
+/* ------------------------------------------------------------------------ */
+/* tables and sprites                                                         */
+/* ------------------------------------------------------------------------ */
+
+void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2])
+{
+	for(  int i = 0;  i < MAX_PLAYER_COUNT;  i++  ) {
+		g_player_off[i] = (Uint32)off[i][0] | ((Uint32)off[i][1] << 8);
+	}
+}
+
+
+bool gpu3_upload_tables(const PIXVAL *img)
+{
+	if(  !g_dev  ||  !g_pal  ) { return false; }
+	if(  !upload_r16( g_pal, GPU3_PAL_W, GPU3_PAL_ROWS, img )  ) { return false; }
+	g_stats.table_uploads++;
+	g_stats.table_bytes += (uint64)GPU3_PAL_W * GPU3_PAL_ROWS * sizeof(PIXVAL);
+	return true;
+}
+
+
+static uint32 mutate_key(uint32 key, int player)
+{
+	// Control 10 folds the player into the key. Nothing else changes: the same
+	// sprite is then a different cache entry per player, and the miss and
+	// re-upload counters are where that shows up.
+	return (g_control == GPU3_CTL_KEY_WITH_PLAYER) ? (key ^ ((uint32)(player + 1) << 24)) : key;
+}
+
+
+bool gpu3_sprite_resident(uint32 key)
+{
+	// Under a control the answer is always "no", so the caller always brings
+	// real pixels along. Controls 10 and 11 both make bind() upload again, and
+	// a caller that had been told "resident" would arrive with a null pointer.
+	// The hit and miss counters live inside bind(), so this costs a decode in
+	// control runs and measures nothing differently.
+	if(  g_control != GPU3_CTL_NONE  ) { return false; }
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		if(  g_sprites[i].key == key  ) { return true; }
+	}
+	return false;
+}
+
+
+bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h, const PIXVAL *idx)
+{
+	if(  !g_dev  ) { return false; }
+
+	const uint32 real_key = mutate_key( key, player );
+
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		if(  g_sprites[i].key == real_key  ) {
+			gpu3_sprite_t *s = &g_sprites[i];
+			// Control 11: throw the texture away because the night changed.
+			if(  g_control == GPU3_CTL_REUPLOAD_NIGHT  &&  s->up_night != night  ) {
+				SDL_ReleaseGPUTexture( g_dev, s->tex );
+				g_stats.textures_destroyed++;
+				g_stats.sprite_textures_alive--;
+				s->tex = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+				if(  !s->tex  ||  !upload_r16( s->tex, w, h, idx )  ) { return false; }
+				g_stats.sprite_textures_alive++;
+				g_stats.reuploads_night++;
+				s->up_night = night;
+				g_cur_sprite = i;
+				return true;
+			}
+			if(  s->up_player != player  ) { g_stats.reuse_player++; }
+			if(  s->up_night  != night  )  { g_stats.reuse_night++; }
+			if(  s->up_blend  != blend  )  { g_stats.reuse_composition++; }
+			g_stats.cache_hits++;
+			g_cur_sprite = i;
+			return true;
+		}
+	}
+
+	if(  g_n_sprites >= GPU3_MAX_SPRITES  ) { fail( "sprite cache full (%d)", GPU3_MAX_SPRITES ); return false; }
+	g_stats.cache_misses++;
+
+	// §19: refuse the SECOND sprite texture, so the failure lands with one real
+	// texture already resident and the teardown has to release it.
+	if(  g_control == GPU3_CTL_FAIL_TEXTURE  &&  g_n_sprites >= 1  ) {
+		fail( "control 21: sprite texture creation refused after the first one" );
+		return false;
+	}
+
+	SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+	if(  !upload_r16( t, w, h, idx )  ) { SDL_ReleaseGPUTexture( g_dev, t ); g_stats.textures_destroyed++; return false; }
+
+	gpu3_sprite_t *s = &g_sprites[g_n_sprites];
+	s->key = real_key; s->tex = t; s->w = w; s->h = h;
+	s->up_player = player; s->up_night = night; s->up_blend = blend;
+	g_cur_sprite = g_n_sprites;
+	g_n_sprites++;
+	g_stats.sprite_textures_alive++;
+	return true;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* frame                                                                      */
+/* ------------------------------------------------------------------------ */
+
+bool gpu3_begin_frame()
+{
+	if(  !g_dev  ||  !g_target  ) { return false; }
+	if(  g_in_frame  ) { fail( "begin_frame while already in a frame" ); return false; }
+
+	g_stats.f_draws = g_stats.f_render_passes = g_stats.f_copy_passes = 0;
+	g_stats.f_submits = g_stats.f_presents = g_stats.f_uploads = 0;
+	g_stats.f_upload_bytes = 0;
+	g_stats.f_command_buffers = 0;
+
+	g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	if(  !g_cmd  ) { fail( "SDL_AcquireGPUCommandBuffer: %s", SDL_GetError() ); return false; }
+	g_stats.command_buffers++;
+	g_stats.f_command_buffers++;
+
+	g_swap_tx = NULL;
+	// Control 7: never acquire the swapchain texture, then present anyway.
+	const Uint64 ta0 = SDL_GetTicksNS();
+	if(  g_control != GPU3_CTL_NO_SWAPCHAIN  ) {
+		if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
+			g_swap_tx = NULL;
+		}
+	}
+	// This is where vsync blocks, so it is reported as its own phase rather
+	// than smeared into "the frame".
+	t_add( &t_acquire, SDL_GetTicksNS() - ta0 );
+	if(  !g_swap_tx  ) { g_stats.swapchain_misses++; }
+
+	g_frame_t0 = SDL_GetTicksNS();
+	g_frame_uploads0 = g_stats.uploads;
+	g_in_frame = true;
+	g_target_loaded = false;
+	return true;
+}
+
+
+static void bind_and_push(SDL_GPURenderPass *rp, SDL_GPUTexture *sprite, SDL_GPUTexture *bg,
+                          const Sint32 *params, size_t nbytes)
+{
+	SDL_BindGPUGraphicsPipeline( rp, g_sprite_pipe );
+	SDL_GPUTextureSamplerBinding b[3];
+	b[0].texture = sprite ? sprite : g_null; b[0].sampler = g_nearest;
+	b[1].texture = g_pal;                    b[1].sampler = g_nearest;
+	b[2].texture = bg ? bg : g_null;         b[2].sampler = g_nearest;
+	SDL_BindGPUFragmentSamplers( rp, 0, b, 3 );
+	SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)nbytes );
+}
+
+
+void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
+{
+	if(  !g_in_frame  ) { return; }
+	const int x0 = max( x, 0 );
+	const int y0 = max( y, 0 );
+	const int x1 = min( x + w, g_tw );
+	const int y1 = min( y + h, g_th );
+	if(  x1 <= x0  ||  y1 <= y0  ) { return; }
+	const bool whole = (x0 == 0 && y0 == 0 && x1 == g_tw && y1 == g_th);
+
+	Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+	memset( params, 0, sizeof(params) );
+	memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+	params[0] = 0;                  // player
+	params[1] = 1;                  // daynight
+	params[2] = (Sint32)colour;
+	params[5] = 0;                  // sprite_w == 0: every texel is outside the sprite
+	params[6] = 0;
+	params[18] = 0;                 // cfg5.z, bg_mode: uniform
+
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	// A partial fill must keep what is around it, so it loads. Only a fill that
+	// covers the whole target may throw the old contents away.
+	cti.load_op = (whole || !g_target_loaded) ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { x0, y0, x1 - x0, y1 - y0 };
+	SDL_SetGPUScissor( rp, &sc );
+	bind_and_push( rp, NULL, NULL, params, sizeof(params) );
+	SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+
+	g_stats.render_passes++; g_stats.f_render_passes++;
+	g_stats.draws++;         g_stats.f_draws++;
+	g_target_loaded = true;
+}
+
+
+bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
+{
+	if(  !g_in_frame  ) { return false; }
+	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
+	if(  !g_sprite_pipe  ) { fail( "draw with no pipeline" ); return false; }
+
+	// The scissor is the real clipping. It is intersected here and nowhere in
+	// the shader, so what is being tested is GPU clipping state and not a
+	// fragment that happens to write the background in the right places.
+	int x0 = max( p->clip_x0, p->org_x );
+	int y0 = max( p->clip_y0, p->org_y );
+	int x1 = min( p->clip_x1, p->org_x + p->sprite_w );
+	int y1 = min( p->clip_y1, p->org_y + p->sprite_h );
+	x0 = max( x0, 0 ); y0 = max( y0, 0 );
+	x1 = min( x1, g_tw ); y1 = min( y1, g_th );
+	if(  x1 <= x0  ||  y1 <= y0  ) {
+		// Trunk returns before touching the buffer in this case. So do we.
+		return true;
+	}
+
+	// The background patch: the part of the target the sprite's own rectangle
+	// covers, clamped to the target. Clamping is why the shader gets the patch
+	// origin separately instead of assuming it is the sprite origin.
+	const int px = max( p->org_x, 0 );
+	const int py = max( p->org_y, 0 );
+	const int pw = min( p->org_x + p->sprite_w, g_tw ) - px;
+	const int ph = min( p->org_y + p->sprite_h, g_th ) - py;
+	if(  pw <= 0  ||  ph <= 0  ) { return true; }
+	if(  !ensure_scratch( pw, ph )  ) { return false; }
+
+	{
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+		SDL_GPUTextureLocation src, dst;
+		SDL_zero( src ); SDL_zero( dst );
+		src.texture = g_target; src.x = (Uint32)px; src.y = (Uint32)py;
+		dst.texture = g_scratch; dst.x = 0; dst.y = 0;
+		SDL_CopyGPUTextureToTexture( cp, &src, &dst, (Uint32)pw, (Uint32)ph, 1, false );
+		SDL_EndGPUCopyPass( cp );
+		g_stats.copy_passes++; g_stats.f_copy_passes++;
+	}
+
+	Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+	memset( params, 0, sizeof(params) );
+	memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+	params[0]  = p->player;
+	params[1]  = p->daynight;
+	params[2]  = (Sint32)p->background;
+	params[3]  = p->breaks;
+	params[4]  = p->blend;
+	params[5]  = p->sprite_w;
+	params[6]  = p->sprite_h;
+	params[7]  = (Sint32)p->outline;
+	params[8]  = p->org_x;
+	params[9]  = p->org_y;
+	params[10] = p->clip_x0;
+	params[11] = p->clip_y0;
+	params[12] = p->clip_x1;
+	params[13] = p->clip_y1;
+	params[14] = p->recoded;
+	params[16] = px;      // cfg5.x
+	params[17] = py;      // cfg5.y
+	params[18] = 1;       // cfg5.z, bg_mode: the patch
+
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	// LOAD, not DONT_CARE: everything drawn before this sprite has to survive.
+	cti.load_op = g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { x0, y0, x1 - x0, y1 - y0 };
+	SDL_SetGPUScissor( rp, &sc );
+	bind_and_push( rp, g_sprites[g_cur_sprite].tex, g_scratch, params, sizeof(params) );
+	SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+
+	// Control 12: submit with the render pass still open.
+	if(  g_control == GPU3_CTL_UNCLOSED_PASS  ) {
+		dbg->message( "gpu3_control", "control 12: leaving the render pass open" );
+	}
+	else {
+		SDL_EndGPURenderPass( rp );
+	}
+
+	g_stats.render_passes++; g_stats.f_render_passes++;
+	g_stats.draws++;         g_stats.f_draws++;
+	g_target_loaded = true;
+	return true;
+}
+
+
+bool gpu3_end_frame()
+{
+	if(  !g_in_frame  ) { return false; }
+	const Uint64 t0 = SDL_GetTicksNS();
+
+	if(  g_swap_tx  ) {
+		Sint32 params[4];
+		memset( params, 0, sizeof(params) );
+		params[0] = g_tw;
+		params[1] = g_th;
+
+		SDL_GPUColorTargetInfo cti;
+		SDL_zero( cti );
+		cti.texture = g_swap_tx;
+		cti.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		cti.store_op = SDL_GPU_STOREOP_STORE;
+
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+		SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_swap_w, (float)g_swap_h, 0.0f, 1.0f };
+		SDL_SetGPUViewport( rp, &vp );
+		SDL_Rect full = { 0, 0, (int)g_swap_w, (int)g_swap_h };
+		SDL_SetGPUScissor( rp, &full );
+		SDL_BindGPUGraphicsPipeline( rp, g_present_pipe );
+		SDL_GPUTextureSamplerBinding b;
+		b.texture = g_target; b.sampler = g_nearest;
+		SDL_BindGPUFragmentSamplers( rp, 0, &b, 1 );
+		SDL_PushGPUFragmentUniformData( g_cmd, 0, params, sizeof(params) );
+		SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+		SDL_EndGPURenderPass( rp );
+		g_stats.render_passes++; g_stats.f_render_passes++;
+		g_stats.draws++;         g_stats.f_draws++;
+	}
+
+	// Everything from begin_frame to here is CPU-side recording: the copy
+	// passes, the render passes and the draws. Nothing has executed yet.
+	t_add( &t_record, t0 - g_frame_t0 );
+
+	const Uint64 ts0 = SDL_GetTicksNS();
+	const bool ok = SDL_SubmitGPUCommandBuffer( g_cmd );
+	const Uint64 ts1 = SDL_GetTicksNS();
+	t_add( &t_submit, ts1 - ts0 );
+	if(  !ok  ) { fail( "SDL_SubmitGPUCommandBuffer: %s", SDL_GetError() ); }
+	g_stats.submits++; g_stats.f_submits++;
+	if(  g_swap_tx  ) { g_stats.presents++; g_stats.f_presents++; }
+
+	g_cmd = NULL;
+	g_swap_tx = NULL;
+	g_in_frame = false;
+	g_stats.frames++;
+
+	const Uint64 whole = ts1 - g_frame_t0;
+	t_add( &t_frame, whole );
+	// A frame that had to upload a sprite and a frame that did not are two
+	// different measurements, so they are kept apart rather than averaged.
+	t_add( (g_stats.uploads > g_frame_uploads0) ? &t_fr_up : &t_fr_noup, whole );
+
+	const double us = (double)(SDL_GetTicksNS() - t0) / 1000.0;
+	g_stats.t_submit_us += us;
+	if(  g_stats.frames == 1  ) { g_stats.t_first_frame_us = (double)whole / 1000.0; }
+	return ok;
+}
+
+
+bool gpu3_readback(PIXVAL *out, int *w, int *h)
+{
+	if(  !g_dev  ||  !g_target  ) { return false; }
+	// Control 17: a readback during a benchmark run stalls the pipeline and
+	// makes every timing meaningless. It is refused rather than measured, so a
+	// contaminated benchmark cannot be produced by accident.
+	if(  g_benchmark  ) {
+		fail( "control 17: readback refused, this is a benchmark run" );
+		return false;
+	}
+	if(  g_in_frame  ) { fail( "readback inside a frame" ); return false; }
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	if(  !g_download  ) {
+		SDL_GPUTransferBufferCreateInfo dci;
+		SDL_zero( dci );
+		dci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		dci.size = (Uint32)g_download_bytes;
+		g_download = SDL_CreateGPUTransferBuffer( g_dev, &dci );
+		if(  !g_download  ) { fail( "download buffer: %s", SDL_GetError() ); return false; }
+		g_stats.transfer_buffers_created++;
+	}
+
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	SDL_GPUTextureRegion reg;
+	SDL_zero( reg );
+	reg.texture = g_target;
+	reg.w = (Uint32)g_tw; reg.h = (Uint32)g_th; reg.d = 1;
+	SDL_GPUTextureTransferInfo di;
+	SDL_zero( di );
+	di.transfer_buffer = g_download;
+	di.pixels_per_row = (Uint32)g_tw;
+	di.rows_per_layer = (Uint32)g_th;
+	SDL_DownloadFromGPUTexture( cp, &reg, &di );
+	SDL_EndGPUCopyPass( cp );
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	if(  f  ) { SDL_WaitForGPUFences( g_dev, true, &f, 1 ); SDL_ReleaseGPUFence( g_dev, f ); }
+	g_stats.command_buffers++; g_stats.copy_passes++; g_stats.submits++;
+
+	const void *px = SDL_MapGPUTransferBuffer( g_dev, g_download, false );
+	if(  !px  ) { fail( "map download: %s", SDL_GetError() ); return false; }
+	memcpy( out, px, g_download_bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, g_download );
+
+	if(  w  ) { *w = g_tw; }
+	if(  h  ) { *h = g_th; }
+	g_stats.readbacks++;
+	g_stats.t_readback_us += (double)(SDL_GetTicksNS() - t0) / 1000.0;
+	return true;
+}
+
+
+void gpu3_report_timing()
+{
+	t_report( &t_frame );
+	t_report( &t_fr_up );
+	t_report( &t_fr_noup );
+	t_report( &t_record );
+	t_report( &t_submit );
+	t_report( &t_acquire );
+	t_report( &t_up );
+	t_report( &t_rz );
+}
+
+
+const gpu3_stats_t *gpu3_stats()      { return &g_stats; }
+const char *gpu3_driver()             { return g_driver ? g_driver : "(none)"; }
+const char *gpu3_device_name()        { return g_devname; }
+const char *gpu3_shader_format()      { return g_shader_suffix ? g_shader_suffix : "(none)"; }
+const char *gpu3_swapchain_format()   { return g_swapfmt; }
+const char *gpu3_present_mode()       { return g_presentmode; }
+int  gpu3_frames_in_flight()          { return g_frames_in_flight; }
+int  gpu3_target_width()              { return g_tw; }
+int  gpu3_target_height()             { return g_th; }
+const char *gpu3_last_error()         { return g_err; }
+void gpu3_set_benchmark(bool on)      { g_benchmark = on; }
+gpu3_control_t gpu3_control()         { return g_control; }
