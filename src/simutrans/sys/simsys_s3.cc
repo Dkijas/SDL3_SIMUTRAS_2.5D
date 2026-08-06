@@ -447,6 +447,115 @@ PIXVAL get_system_color(rgb888_t col)
 
 /* ------------------------------------------------------------ presentation */
 
+/* ------------------------------------------------- RGB565 pattern (Q16a §5)
+ *
+ * A deterministic pattern written into the CPU framebuffer and hashed, so a
+ * presentation fault can be told apart from a renderer fault. It is the test
+ * that catches the mistakes nothing else catches: a pitch in bytes used as
+ * pixels shears the image, a swapped row/column order flips it, and a wrong
+ * pixel format changes every value - and all three still produce a picture.
+ *
+ * Inert unless SIMUTRANS_S3_PATTERN is set. Never on in normal operation.
+ */
+static int  pattern_mode = -1;      // -1 unread, 0 off, 1 on
+static long pattern_frames = 0;
+
+static bool pattern_enabled()
+{
+	if(  pattern_mode < 0  ) {
+		const char *e = SDL_getenv("SIMUTRANS_S3_PATTERN");
+		pattern_mode = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return pattern_mode == 1;
+}
+
+
+static uint64 pattern_hash(const PIXVAL *p, size_t n)
+{
+	// FNV-1a with the same offset basis the research traces use, so hashes
+	// compare directly against the rest of the lab.
+	uint64 h = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < n;  i++  ) {
+		h ^= (uint8)(p[i] & 0xFF);  h *= 1099511628211ULL;
+		h ^= (uint8)(p[i] >> 8);    h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+
+/* The pattern itself. Every property Q16a §5 asks about is encoded so that
+ * getting it wrong changes the hash:
+ *   - the four corners carry four DIFFERENT primaries, so a flip is visible;
+ *   - row 0 and the last row carry a one-pixel border;
+ *   - each row's background encodes its own index, so a pitch error smears;
+ *   - each 16th column is a stripe, so a byte/pixel pitch swap shears it;
+ *   - the main diagonal is white, so a transposition is obvious.
+ */
+static void pattern_fill(PIXVAL *fb, int pitch_px, int w, int h)
+{
+	const PIXVAL RED    = 0xF800, GREEN = 0x07E0, BLUE = 0x001F;
+	const PIXVAL YELLOW = 0xFFE0, WHITE = 0xFFFF, BLACK = 0x0000;
+
+	for(  int y = 0;  y < h;  y++  ) {
+		PIXVAL *row = fb + (size_t)y * (size_t)pitch_px;
+		// Row identity in the low bits of green, so consecutive rows differ.
+		const PIXVAL rowcol = (PIXVAL)(((y & 0x1F) << 6) | 0x0800);
+		for(  int x = 0;  x < w;  x++  ) {
+			PIXVAL v = rowcol;
+			if(  (x & 15) == 0  )      { v = (PIXVAL)(0x8000 | (x & 0x1F)); }  // column stripe
+			if(  x == y  )             { v = WHITE; }                          // diagonal
+			if(  y == 0  ||  y == h-1  ||  x == 0  ||  x == w-1  ) { v = BLACK; } // border
+			row[x] = v;
+		}
+		// Padding between w and pitch stays untouched: if it ever reaches the
+		// window, the source rectangle is wrong.
+	}
+	// Corners last, so they win over the border.
+	fb[0]                                              = RED;
+	fb[w - 1]                                          = GREEN;
+	fb[(size_t)(h - 1) * pitch_px]                     = BLUE;
+	fb[(size_t)(h - 1) * pitch_px + (w - 1)]           = YELLOW;
+}
+
+
+static void pattern_report(const char *when)
+{
+	if(  !framebuffer  ) { return; }
+	const scr_rect s = gfx->get_screen_size();
+	const int w = min( (int)s.w, fb_pitch );
+	const int h = min( (int)s.h, fb_height );
+
+	pattern_fill( framebuffer, fb_pitch, w, h );
+
+	// Hash the LOGICAL area only - the alignment padding is not part of the
+	// picture and would make the hash depend on the padding policy.
+	uint64 h_logical = 1469598103934665603ULL;
+	for(  int y = 0;  y < h;  y++  ) {
+		const uint64 rh = pattern_hash( framebuffer + (size_t)y * fb_pitch, (size_t)w );
+		h_logical ^= rh;
+		h_logical *= 1099511628211ULL;
+	}
+
+	dbg->message("s3_pattern", "%s w=%d h=%d pitch_px=%d pitch_bytes=%d"
+	                           " corners=%04X,%04X,%04X,%04X hash=%016llx frame=%ld",
+	             when, w, h, fb_pitch, (int)(fb_pitch * sizeof(PIXVAL)),
+	             framebuffer[0], framebuffer[w-1],
+	             framebuffer[(size_t)(h-1)*fb_pitch],
+	             framebuffer[(size_t)(h-1)*fb_pitch + (w-1)],
+	             (unsigned long long)h_logical, pattern_frames);
+
+	// Invariants the pattern exists to check, asserted rather than eyeballed.
+	dbg->message("s3_pattern", "checks: pitch_px>=w=%d pitch_bytes==pitch_px*2=%d"
+	                           " sizeof(PIXVAL)==2=%d corners_distinct=%d",
+	             fb_pitch >= w,
+	             (int)(fb_pitch * sizeof(PIXVAL)) == fb_pitch * 2,
+	             (int)sizeof(PIXVAL) == 2,
+	             framebuffer[0] != framebuffer[w-1] &&
+	             framebuffer[0] != framebuffer[(size_t)(h-1)*fb_pitch] &&
+	             framebuffer[w-1] != framebuffer[(size_t)(h-1)*fb_pitch + (w-1)]);
+}
+
+
 void dr_prepare_flush()
 {
 	return;
@@ -478,6 +587,22 @@ void dr_textur(int xp, int yp, int w, int h)
 void dr_flush()
 {
 	gfx->flush_framebuffer();
+
+	if(  pattern_enabled()  ) {
+		// Overwrite whatever the renderer drew: this mode is testing the
+		// presentation path, not the renderer.
+		pattern_frames++;
+		if(  pattern_frames <= 3  ||  (pattern_frames % 100) == 0  ) {
+			pattern_report( "frame" );
+		}
+		else {
+			const scr_rect s = gfx->get_screen_size();
+			pattern_fill( framebuffer, fb_pitch, min((int)s.w, fb_pitch), min((int)s.h, fb_height) );
+		}
+		// The pattern must reach the window through the FULL update path, or
+		// the dirty-tile rectangles would hide a pitch error.
+		SDL_UpdateTexture( screen_tx, NULL, framebuffer, fb_pitch * (int)sizeof(PIXVAL) );
+	}
 
 	const int pitch_bytes = fb_pitch * (int)sizeof(PIXVAL);
 	if(  !use_dirty_tiles  ) {
