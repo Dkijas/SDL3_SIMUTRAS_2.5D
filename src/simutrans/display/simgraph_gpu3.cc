@@ -19,11 +19,18 @@
  *   - draw_color_img, and draw_rect because a scene needs a background;
  *   - a ledger of every callback that is not implemented.
  *
- * What is NOT here, on purpose: text, GUI, the map, atlases, batching, a sprite
- * store, blends other than the one draw_color_img needs, and the other eighty
- * callbacks. Adding any of them to make a counter go to zero would turn a
- * vertical slice into a half-finished renderer, which is the one outcome worth
- * avoiding.
+ * Q17 adds text, and only the part of it the engine actually asked for:
+ * draw_text_clipped_n, the font metrics it needs, and the two primitives the
+ * loading screen draws around it (draw_box3d, tint_rect). The font is font_t -
+ * the SAME class, the same FreeType rasterisation and the same 0..32 coverage
+ * bitmaps simgraph16 uses - so nothing about how Simutrans measures or shapes
+ * text changed. What changed is where the coverage is composed.
+ *
+ * What is NOT here, on purpose: the GUI, the map, atlases, batching, a sprite
+ * store, a glyph store, blends other than the ones draw_color_img and the tint
+ * need, and the other seventy-odd callbacks. Adding any of them to make a
+ * counter go to zero would turn a vertical slice into a half-finished renderer,
+ * which is the one outcome worth avoiding.
  *
  * Everything SDL_GPU lives in gpu3_renderer.cc. This file never sees an
  * SDL_Window, a device or a command buffer.
@@ -42,11 +49,14 @@
 #include "../sys/simsys.h"
 #include "../descriptor/image.h"
 #include "../dataobj/environment.h"
+#include "../simloadingscreen.h"
 
+#include "font.h"
 #include "simgraph.h"
 #include "simgraph16.h"
 #include "simgraph_gpu3.h"
 #include "gpu3_renderer.h"
+#include "../utils/unicode.h"
 
 
 #define RGBMAPSIZE      (0x8000 + LIGHT_COUNT + MAX_PLAYER_COUNT + 1024 /* 343 transparent */)
@@ -91,7 +101,7 @@
 	GPU3_X(is_display_init,             IMPLEMENTED) \
 	GPU3_X(exit,                        IMPLEMENTED) \
 	GPU3_X(on_window_resized,           IMPLEMENTED) \
-	GPU3_X(load_font,                   MINIMAL) \
+	GPU3_X(load_font,                   IMPLEMENTED) \
 	GPU3_X(get_image_count,             IMPLEMENTED) \
 	GPU3_X(register_image,              IMPLEMENTED) \
 	GPU3_X(free_all_images_above,       IMPLEMENTED) \
@@ -119,7 +129,7 @@
 	GPU3_X(draw_stretch_map,            UNSUPPORTED) \
 	GPU3_X(draw_stretch_map_blend,      UNSUPPORTED) \
 	GPU3_X(blend_colors,                IMPLEMENTED) \
-	GPU3_X(tint_rect,                   UNSUPPORTED) \
+	GPU3_X(tint_rect,                   MINIMAL) \
 	GPU3_X(draw_rect,                   IMPLEMENTED) \
 	GPU3_X(draw_rect_clipped,           IMPLEMENTED) \
 	GPU3_X(draw_rect_colors_clipped,    UNSUPPORTED) \
@@ -130,21 +140,21 @@
 	GPU3_X(set_default_cursor,          MINIMAL) \
 	GPU3_X(set_show_load_cursor,        MINIMAL) \
 	GPU3_X(draw_array,                  UNSUPPORTED) \
-	GPU3_X(font_has_character,          MINIMAL) \
-	GPU3_X(get_char_width,              MINIMAL) \
-	GPU3_X(get_number_width,            MINIMAL) \
-	GPU3_X(get_next_char_with_metrics,  MINIMAL) \
-	GPU3_X(get_prev_char_with_metrics,  MINIMAL) \
-	GPU3_X(calc_text_width_n,           MINIMAL) \
-	GPU3_X(calc_multiline_text_size,    MINIMAL) \
-	GPU3_X(calc_text_index_for_width,   MINIMAL) \
-	GPU3_X(draw_text_clipped_n,         UNSUPPORTED) \
+	GPU3_X(font_has_character,          IMPLEMENTED) \
+	GPU3_X(get_char_width,              IMPLEMENTED) \
+	GPU3_X(get_number_width,            IMPLEMENTED) \
+	GPU3_X(get_next_char_with_metrics,  IMPLEMENTED) \
+	GPU3_X(get_prev_char_with_metrics,  IMPLEMENTED) \
+	GPU3_X(calc_text_width_n,           IMPLEMENTED) \
+	GPU3_X(calc_multiline_text_size,    IMPLEMENTED) \
+	GPU3_X(calc_text_index_for_width,   IMPLEMENTED) \
+	GPU3_X(draw_text_clipped_n,         IMPLEMENTED) \
 	GPU3_X(draw_multiline_text,         UNSUPPORTED) \
 	GPU3_X(draw_text_ellipsis_shadowed, UNSUPPORTED) \
 	GPU3_X(draw_text_outlined,          UNSUPPORTED) \
 	GPU3_X(draw_text_shadowed,          UNSUPPORTED) \
-	GPU3_X(draw_box3d,                  UNSUPPORTED) \
-	GPU3_X(draw_box3d_clipped,          UNSUPPORTED) \
+	GPU3_X(draw_box3d,                  MINIMAL) \
+	GPU3_X(draw_box3d_clipped,          MINIMAL) \
 	GPU3_X(draw_textbox3d_clipped,      UNSUPPORTED) \
 	GPU3_X(draw_line,                   UNSUPPORTED) \
 	GPU3_X(draw_line_dotted,            UNSUPPORTED) \
@@ -914,12 +924,66 @@ static void gpu3_on_window_resized(scr_size new_window_size)
 }
 
 
-static bool gpu3_load_font(const char *, bool)
+/* ======================================================================= */
+/* Q17: the font                                                           */
+/* ======================================================================= */
+
+/*
+ * The same font_t simgraph16 uses, loaded from the same file by the same code.
+ * That is the §7 rule made structural: the parser, the metrics, the advances,
+ * the fallback glyph and the rasterisation are not reimplemented here, they are
+ * called. A second instance rather than a shared one because simgraph16's is
+ * static to its own file - and because two renderers must not be able to leave
+ * each other a half-loaded font.
+ */
+static font_t gpu3_font;
+static scr_coord_val gpu3_number_width = 0;
+/// Bumped on every successful load. It is in the cache key so a font change
+/// invalidates every coverage texture without anything having to remember to.
+static uint32 gpu3_font_gen = 0;
+
+/// §26: the text counters that belong on this side of the seam, because this is
+/// the side that knows what a string and a codepoint are.
+static long tx_strings_requested = 0;
+static long tx_strings_drawn = 0;
+static long tx_strings_invisible = 0;   ///< trunk's early-out: nothing to display
+static long tx_glyphs = 0;
+static long tx_clip_rejects = 0;        ///< drawn, but the scissor removed part of it
+static long tx_overlaps = 0;
+static long tx_missing_glyphs = 0;
+static long tx_composes = 0;
+
+
+static bool gpu3_load_font(const char *fname, bool reload)
 {
 	note( CB_load_font );
-	// MINIMAL: accepted so nothing upstream treats a missing font as fatal, but
-	// no glyph is ever loaded and no text is ever drawn. Every metric below
-	// answers zero, and every text draw is counted as UNSUPPORTED.
+	if(  !reload  &&  gpu3_font.is_loaded()  &&  strcmp( gpu3_font.get_fname(), fname ) == 0  ) {
+		return true;
+	}
+
+	font_t loaded;
+	if(  !loaded.load_from_file( fname )  ) {
+		dbg->warning( "gpu3_load_font", "cannot load %s", fname );
+		return gpu3_font.is_loaded();
+	}
+	gpu3_font = loaded;
+	gpu3_font_gen++;
+
+	// These two globals are simgraph.cc's, shared by every renderer, and every
+	// layout in the engine reads them through LINEASCENT/LINESPACE. Setting them
+	// is what simgraph16 does here too; it is not a change to common code.
+	default_font_ascent    = gpu3_font.get_ascent();
+	default_font_linespace = gpu3_font.get_linespace();
+
+	gpu3_number_width = 0;
+	for(  const char *d = "0123456789";  *d;  d++  ) {
+		const scr_coord_val px = gpu3_font.get_glyph_advance( (utf32)*d );
+		if(  px > gpu3_number_width  ) { gpu3_number_width = px; }
+	}
+
+	dbg->message( "gpu3_font", "loaded %s ascent=%d linespace=%d number_width=%d generation=%u",
+	              fname, (int)default_font_ascent, (int)default_font_linespace,
+	              (int)gpu3_number_width, (unsigned)gpu3_font_gen );
 	return true;
 }
 
@@ -1301,7 +1365,35 @@ static void gpu3_draw_base_img_blend(const image_id, scr_coord_val, scr_coord_va
 static void gpu3_draw_base_img_alpha(const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img_alpha ); }
 static void gpu3_draw_stretch_map(const stretch_map_t &, scr_rect) { note( CB_draw_stretch_map ); }
 static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect, FLAGGED_PIXVAL) { note( CB_draw_stretch_map_blend ); }
-static void gpu3_tint_rect(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, int) { note( CB_tint_rect ); }
+/*
+ * Q17, §19: MINIMAL SUPPORT. The loading screen darkens the whole screen before
+ * it draws anything, so without this there is no background for the text to be
+ * read against and §18 cannot be answered.
+ *
+ * trunk turns the percentage into (percent*64)/100 and then has four exact
+ * cases and one slow general one. Only the case the loading screen uses is
+ * implemented - alpha 32, which is blend50_t, rgb_shr1(dest) + rgb_shr1(colour).
+ * The others are refused where they are asked for. This is not a general
+ * tint_rect and is not reported as one.
+ */
+static void gpu3_tint_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h,
+                           PIXVAL colval, int percent_blend)
+{
+	note( CB_tint_rect );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+
+	const int alpha = (percent_blend * 64) / 100;
+	if(  alpha == 0  ) { return; }
+	if(  alpha == 64  ) { gpu3_draw_rect( xp, yp, w, h, colval, false ); return; }
+	if(  alpha != 32  ) {
+		dbg->error( "gpu3_tint_rect", "only the 50%% case is implemented; %d%% gives alpha %d."
+		                              " Refused rather than approximated.", percent_blend, alpha );
+		return;
+	}
+	gpu3_draw_tint( xp, yp, w, h, colval, 2,
+	                clip_rect.x, clip_rect.y, clip_rect.xx, clip_rect.yy );
+}
 static void gpu3_draw_rect_colors_clipped(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL*, scr_coord_val, bool, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rect_colors_clipped ); }
 static void gpu3_draw_rounded_rect_clipped(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool) { note( CB_draw_rounded_rect_clipped ); }
 static void gpu3_draw_vline_clipped(scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_vline_clipped ); }
@@ -1311,37 +1403,517 @@ static void gpu3_set_cursor_visible(bool) { note( CB_set_cursor_visible ); }
 static void gpu3_set_default_cursor(int) { note( CB_set_default_cursor ); }
 static void gpu3_set_show_load_cursor(bool) { note( CB_set_show_load_cursor ); }
 
-static bool gpu3_font_has_character(utf16) { note( CB_font_has_character ); return false; }
-static scr_coord_val gpu3_get_char_width(utf32) { note( CB_get_char_width ); return 0; }
-static scr_coord_val gpu3_get_number_width() { note( CB_get_number_width ); return 0; }
+/* ======================================================================= */
+/* Q17: metrics                                                            */
+/* ======================================================================= */
+
+/*
+ * Every one of these is trunk's function with `default_font` replaced by
+ * `gpu3_font`. They are copied rather than called because simgraph16's are
+ * static, and they are copied LITERALLY - including the fact that
+ * get_next_char_with_metrics stops at '\n' and returns zero width, which the
+ * callers rely on. §7 says not to redefine how Simutrans measures text, and the
+ * cheapest way to keep that promise is to not have an opinion.
+ */
+
+static bool gpu3_font_has_character(utf16 char_code)
+{
+	note( CB_font_has_character );
+	return gpu3_font.is_valid_glyph( char_code );
+}
+
+static scr_coord_val gpu3_get_char_width(utf32 c)
+{
+	note( CB_get_char_width );
+	return gpu3_font.get_glyph_advance( c );
+}
+
+static scr_coord_val gpu3_get_number_width()
+{
+	note( CB_get_number_width );
+	return gpu3_number_width;
+}
 
 static utf32 gpu3_get_next_char_with_metrics(const char* &text, unsigned char &byte_length, unsigned char &pixel_width)
 {
 	note( CB_get_next_char_with_metrics );
-	if(  *text == 0  ) { byte_length = 0; pixel_width = 0; return 0; }
-	byte_length = 1; pixel_width = 0;
-	return (utf32)(unsigned char)*text++;
+	size_t len = 0;
+	const utf32 char_code = utf8_decoder_t::decode( (utf8 const *)text, len );
+
+	if(  char_code == UNICODE_NUL  ||  char_code == '\n'  ) {
+		byte_length = 0;
+		pixel_width = 0;
+		return 0;
+	}
+	text += len;
+	byte_length = (uint8)len;
+	pixel_width = (unsigned char)gpu3_font.get_glyph_advance( char_code );
+	return char_code;
 }
 
 static utf32 gpu3_get_prev_char_with_metrics(const char* &text, const char *const text_start, unsigned char &byte_length, unsigned char &pixel_width)
 {
 	note( CB_get_prev_char_with_metrics );
 	if(  text <= text_start  ) { byte_length = 0; pixel_width = 0; return 0; }
-	--text;
-	byte_length = 1; pixel_width = 0;
-	return (utf32)(unsigned char)*text;
+
+	do {
+		--text;
+	} while(  text > text_start  &&  (*text & 0xC0) == 0x80  );
+
+	size_t len = 0;
+	const utf32 char_code = utf8_decoder_t::decode( (utf8 const *)text, len );
+	byte_length = (uint8)len;
+	pixel_width = (unsigned char)gpu3_font.get_glyph_advance( char_code );
+	return char_code;
 }
 
-static scr_coord_val gpu3_calc_text_width_n(const char *, size_t) { note( CB_calc_text_width_n ); return 0; }
-static scr_size gpu3_calc_multiline_text_size(const char *) { note( CB_calc_multiline_text_size ); return scr_size( 0, 0 ); }
-static size_t gpu3_calc_text_index_for_width(const char *, scr_coord_val) { note( CB_calc_text_index_for_width ); return 0; }
-static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val, scr_coord_val, const char*, control_alignment_t, const PIXVAL, bool, sint32  CLIP_NUM_DEF_NOUSE) { note( CB_draw_text_clipped_n ); return 0; }
+static scr_coord_val gpu3_calc_text_width_n(const char *text, size_t len)
+{
+	note( CB_calc_text_width_n );
+	unsigned char byte_length = 0;
+	unsigned char pixel_width = 0;
+	size_t idx = 0;
+	scr_coord_val width = 0;
+
+	while(  gpu3_get_next_char_with_metrics( text, byte_length, pixel_width )  &&  idx < len  ) {
+		width += pixel_width;
+		idx += byte_length;
+	}
+	return width;
+}
+
+static scr_size gpu3_calc_multiline_text_size(const char *text)
+{
+	note( CB_calc_multiline_text_size );
+	int width = 0;
+	bool last_cr = false;
+	scr_size size{ 0, 0 };
+
+	const utf8 *p = reinterpret_cast<const utf8 *>( text );
+	while(  const utf32 iUnicode = utf8_decoder_t::decode( p )  ) {
+		if(  iUnicode == '\n'  ) {
+			size.w = max( size.w, width );
+			size.h += LINESPACE;
+			width = 0;
+			last_cr = true;
+			continue;
+		}
+		last_cr = false;
+		width += gpu3_font.get_glyph_advance( iUnicode );
+	}
+
+	size.w = max( size.w, width );
+	if(  !last_cr  ) { size.h += LINESPACE; }
+	return size;
+}
+
+static size_t gpu3_calc_text_index_for_width(const char *text, scr_coord_val max_width)
+{
+	note( CB_calc_text_index_for_width );
+	size_t max_idx = 0;
+	unsigned char byte_length = 0;
+	unsigned char pixel_width = 0;
+	scr_coord_val current_offset = 0;
+
+	const char *tmp_text = text;
+	while(  gpu3_get_next_char_with_metrics( tmp_text, byte_length, pixel_width )
+	        &&  max_width > (current_offset + pixel_width)  ) {
+		current_offset += pixel_width;
+		max_idx += byte_length;
+	}
+	return max_idx;
+}
+
+
+/* ======================================================================= */
+/* Q17: composing a string into coverage                                   */
+/* ======================================================================= */
+
+/*
+ * One texture per drawn string, and the reason it can be one texture is a
+ * measured property of this font rather than an assumption:
+ *
+ *   trunk composes GLYPH BY GLYPH against the framebuffer as it changes. Where
+ *   two glyphs of the same string cover the same texel with non-zero alpha,
+ *   blend(blend(bg,c,a1),c,a2) is not blend(bg,c,A) for any A - the >>5 in
+ *   colors_blend_alpha32 truncates twice, and no single coverage value can
+ *   reproduce it.
+ *
+ * So the composer counts those collisions, and a run with any of them is a HARD
+ * ERROR rather than a picture that is quietly a little different. If it ever
+ * fires, the fix is a draw per glyph for that string; until it does, the fast
+ * path is exact and says so.
+ *
+ * Texels where one of the two alphas is zero are NOT collisions: trunk's rule
+ * for alpha 0 is a blend that returns the background unchanged, so writing only
+ * the non-zero one reproduces both orders.
+ */
+
+#define GPU3_TEXT_MAX_COV (512 * 512)
+
+static uint8 tx_cov[GPU3_TEXT_MAX_COV];
+
+struct gpu3_text_run_t {
+	uint64 key;
+	int    bx0, by0, bw, bh;    ///< bounding box, PEN-relative: no position in it
+	scr_coord_val advance;      ///< what draw_text_clipped_n returns
+	int    glyphs;
+	bool   empty;               ///< nothing with a body: spaces only
+};
+
+
+/// Walks the string exactly as trunk's draw loop does and reports what it would
+/// have drawn. @p compose == NULL measures; otherwise it fills the coverage.
+static bool gpu3_text_walk(const char *txt, sint32 len, gpu3_text_run_t *out, uint8 *compose)
+{
+	const gpu3_control_t ctl = gpu3_control();
+	if(  ctl == GPU3_CTL_T_IGNORE_LEN  ) { len = 0x7FFF; }
+
+	utf8_decoder_t decoder( (utf8 const *)txt );
+	size_t iTextPos = 0;
+
+	int pen = 0;
+	int bx0 = 0x7FFFFFF, by0 = 0x7FFFFFF, bx1 = -0x7FFFFFF, by1 = -0x7FFFFFF;
+	int nglyph = 0;
+	uint64 key = 1469598103934665603ULL;
+	key ^= (uint64)gpu3_font_gen; key *= 1099511628211ULL;
+
+	// Two passes need the same glyph sequence, so the geometry is measured on
+	// the first and the second is told where the box starts.
+	const bool writing = (compose != NULL);
+	const int ox = writing ? out->bx0 : 0;
+	const int oy = writing ? out->by0 : 0;
+	const int ow = writing ? out->bw : 0;
+
+	while(  iTextPos < (size_t)len  &&  decoder.has_next()  ) {
+		utf32 c;
+		// Control 6: read one BYTE per character, which is what a text walk
+		// written against ASCII does. It has to mis-decode, not merely miscount:
+		// a version that only moved the byte cursor changed nothing at all,
+		// because almost every string here is drawn with no length limit.
+		if(  ctl == GPU3_CTL_T_UTF8_TRUNC  ) {
+			c = (utf32)(unsigned char)txt[iTextPos];
+			iTextPos++;
+			if(  c == 0  ) { break; }
+			decoder = utf8_decoder_t( (utf8 const *)(txt + iTextPos) );
+		}
+		else {
+			c = decoder.next();
+			iTextPos = decoder.get_position() - (utf8 const *)txt;
+		}
+
+		if(  c == '\n'  ) { break; }
+		if(  !gpu3_font.is_valid_glyph( c )  ) {
+			if(  !writing  ) { tx_missing_glyphs++; }
+			c = 0;
+		}
+
+		if(  !writing  ) {
+			key ^= (uint64)c; key *= 1099511628211ULL;
+		}
+
+		const font_t::glyph_t &glyph = gpu3_font.get_glyph( c );
+		const int gtop = glyph.top + ((ctl == GPU3_CTL_T_BASELINE) ? 1 : 0);
+
+		if(  glyph.width > 0  &&  glyph.height > 0  &&  glyph.bitmap  ) {
+			const int gx0 = pen + glyph.left;
+			const int gy0 = gtop;
+			if(  writing  ) {
+				for(  int gy = 0;  gy < glyph.height;  gy++  ) {
+					uint8 *row = compose + (size_t)(gy0 + gy - oy) * (size_t)ow + (gx0 - ox);
+					const uint8 *src = glyph.bitmap + (size_t)gy * (size_t)glyph.width;
+					for(  int gx = 0;  gx < glyph.width;  gx++  ) {
+						if(  src[gx] == 0  ) { continue; }
+						if(  row[gx] != 0  ) { tx_overlaps++; }
+						row[gx] = src[gx];
+					}
+				}
+			}
+			else {
+				bx0 = min( bx0, gx0 ); by0 = min( by0, gy0 );
+				bx1 = max( bx1, gx0 + glyph.width );
+				by1 = max( by1, gy0 + glyph.height );
+			}
+		}
+
+		pen += gpu3_font.get_glyph_advance( c ) + ((ctl == GPU3_CTL_T_ADVANCE) ? 1 : 0);
+		nglyph++;
+	}
+
+	if(  !writing  ) {
+		out->advance = (scr_coord_val)pen;
+		out->glyphs = nglyph;
+		out->key = key;
+		out->empty = (bx1 <= bx0  ||  by1 <= by0);
+		if(  out->empty  ) { out->bx0 = out->by0 = out->bw = out->bh = 0; }
+		else {
+			out->bx0 = bx0; out->by0 = by0;
+			out->bw = bx1 - bx0; out->bh = by1 - by0;
+		}
+	}
+	return true;
+}
+
+
+/*
+ * The measured half of the design, and the reason the fast path is allowed to
+ * exist.
+ *
+ * Q17 set out to draw one texture per string. That is only exact while no two
+ * glyphs of a string write the same texel, and the very first run of the scene
+ * found strings where they do - so this is not a precaution, it is a fix for
+ * something that happened.
+ *
+ * A colliding string is drawn glyph by glyph instead: one coverage texture per
+ * GLYPH, one draw each, each reading the target the previous glyph just wrote.
+ * That is trunk's own order, so it is exact by construction rather than by
+ * argument. It costs a copy pass and a render pass per glyph, which is why it
+ * is not the path everything takes.
+ */
+#define GPU3_MAX_SPLIT 512
+
+static uint64 tx_split[GPU3_MAX_SPLIT];
+static int    tx_n_split = 0;
+static long   tx_split_draws = 0;
+static long   tx_split_glyphs = 0;
+
+static bool gpu3_text_is_split(uint64 key)
+{
+	for(  int i = 0;  i < tx_n_split;  i++  ) {
+		if(  tx_split[i] == key  ) { return true; }
+	}
+	return false;
+}
+
+static void gpu3_text_split_key(uint64 key, const char *txt, long collisions)
+{
+	if(  tx_n_split < GPU3_MAX_SPLIT  ) { tx_split[tx_n_split++] = key; }
+	if(  tx_n_split <= 8  ) {
+		dbg->message( "gpu3_text", "glyph collision: %ld texels in \"%.60s\" - drawing it per"
+		                           " glyph, which is what trunk does anyway", collisions, txt );
+	}
+}
+
+
+/// One draw per glyph, in trunk's order, each against the target as it stands.
+static void gpu3_draw_text_per_glyph(scr_coord_val x, scr_coord_val y, const char *txt, sint32 len,
+                                     PIXVAL color,
+                                     scr_coord_val cL, scr_coord_val cT,
+                                     scr_coord_val cR, scr_coord_val cB)
+{
+	const gpu3_control_t ctl = gpu3_control();
+	// The same mutations as the composed path. Leaving them out here is how
+	// control 7 first came back reporting no effect at all: the one string with
+	// a length limit happened to be a per-glyph string, so the mutation was
+	// applied to a walk whose result was then thrown away.
+	if(  ctl == GPU3_CTL_T_IGNORE_LEN  ) { len = 0x7FFF; }
+	utf8_decoder_t decoder( (utf8 const *)txt );
+	size_t iTextPos = 0;
+	int pen = 0;
+	tx_split_draws++;
+
+	while(  iTextPos < (size_t)len  &&  decoder.has_next()  ) {
+		utf32 c;
+		if(  ctl == GPU3_CTL_T_UTF8_TRUNC  ) {
+			c = (utf32)(unsigned char)txt[iTextPos];
+			iTextPos++;
+			if(  c == 0  ) { break; }
+			decoder = utf8_decoder_t( (utf8 const *)(txt + iTextPos) );
+		}
+		else {
+			c = decoder.next();
+			iTextPos = decoder.get_position() - (utf8 const *)txt;
+		}
+
+		if(  c == '\n'  ) { break; }
+		if(  !gpu3_font.is_valid_glyph( c )  ) { c = 0; }
+
+		const font_t::glyph_t &glyph = gpu3_font.get_glyph( c );
+		const int gtop = glyph.top + ((ctl == GPU3_CTL_T_BASELINE) ? 1 : 0);
+
+		if(  glyph.width > 0  &&  glyph.height > 0  &&  glyph.bitmap  ) {
+			// A different key namespace from the string entries: same cache, no
+			// chance of a glyph and a string colliding on a hash.
+			uint64 gkey = 1469598103934665603ULL;
+			gkey ^= (uint64)gpu3_font_gen; gkey *= 1099511628211ULL;
+			gkey ^= 0x47u;                 gkey *= 1099511628211ULL;   // 'G'
+			gkey ^= (uint64)c;             gkey *= 1099511628211ULL;
+
+			const int gx = x + pen + glyph.left;
+			const int gy = y + gtop;
+
+			const bool have = gpu3_text_resident( gkey );
+			if(  !gpu3_bind_text( gkey, glyph.width, glyph.height,
+			                      have ? NULL : glyph.bitmap,
+			                      color, gx, gy, cL, cT, cR, cB )  ) {
+				return;
+			}
+
+			gpu3_text_params_t p;
+			memset( &p, 0, sizeof(p) );
+			p.colour = color;
+			p.cov_x = gx;            p.cov_y = gy;
+			p.cov_w = glyph.width;   p.cov_h = glyph.height;
+			p.clip_x0 = cL;          p.clip_y0 = cT;
+			p.clip_x1 = cR;          p.clip_y1 = cB;
+			gpu3_draw_text_run( &p );
+			tx_split_glyphs++;
+		}
+
+		pen += gpu3_font.get_glyph_advance( c ) + ((ctl == GPU3_CTL_T_ADVANCE) ? 1 : 0);
+	}
+}
+
+
+static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, const char *txt,
+                                              control_alignment_t flags, const PIXVAL color,
+                                              bool, sint32 len  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_text_clipped_n );
+	tx_strings_requested++;
+	if(  !txt  ||  !gpu3_font.is_loaded()  ) { return 0; }
+	ensure_frame();
+	if(  !frame_open  ) { return 0; }
+
+	// trunk, verbatim: the clip rectangle, then the alignment, then the
+	// early-out. The order matters - the early-out tests the ALIGNED x.
+	scr_coord_val cL, cR, cT, cB;
+	if(  (flags & DT_CLIP)  ) {
+		cL = clip_rect.x;  cR = clip_rect.xx;
+		cT = clip_rect.y;  cB = clip_rect.yy;
+	}
+	else {
+		cL = 0;  cR = disp_width;
+		cT = 0;  cB = disp_height;
+	}
+
+	if(  len < 0  ) { len = 0x7FFF; }
+
+	switch(  flags & (ALIGN_LEFT | ALIGN_CENTER_H | ALIGN_RIGHT)  ) {
+		case ALIGN_LEFT:                                                    break;
+		case ALIGN_CENTER_H: x -= gpu3_calc_text_width_n( txt, len ) / 2;   break;
+		case ALIGN_RIGHT:    x -= gpu3_calc_text_width_n( txt, len );       break;
+	}
+
+	if(  x >= cR  ||  y >= cB  ||  y + gpu3_font.get_linespace() <= cT  ) {
+		tx_strings_invisible++;
+		// Control 12: trunk returns here without touching the buffer. Carrying
+		// on is the mistake - and the check has to be bypassed HERE, because a
+		// control that only lived in the renderer never saw these strings: they
+		// were already gone.
+		if(  gpu3_control() != GPU3_CTL_T_DRAW_OUTSIDE  ) { return 0; }
+	}
+
+	const uint64 t0 = gpu3_now_ns();
+	gpu3_text_run_t run;
+	gpu3_text_walk( txt, len, &run, NULL );
+	tx_glyphs += run.glyphs;
+
+	if(  run.empty  ) {
+		// Spaces only. trunk writes nothing and returns the advance; so do we,
+		// and no cache entry is created for a texture with no texels.
+		tx_strings_drawn++;
+		return run.advance;
+	}
+
+	const int cov_x = x + run.bx0;
+	const int cov_y = y + run.by0;
+
+	// The exact path, for strings whose glyphs overlap. Measured, not assumed:
+	// see gpu3_text_split_key().
+	if(  gpu3_text_is_split( run.key )  ) {
+		gpu3_draw_text_per_glyph( x, y, txt, len, color, cL, cT, cR, cB );
+		gpu3_text_cpu_add( gpu3_now_ns() - t0 );
+		tx_composes++;
+		tx_strings_drawn++;
+		return run.advance;
+	}
+
+	if(  !gpu3_text_resident( run.key )  ) {
+		if(  (size_t)run.bw * (size_t)run.bh > GPU3_TEXT_MAX_COV  ) {
+			dbg->error( "gpu3_text", "string coverage %dx%d exceeds the %d texel budget",
+			            run.bw, run.bh, GPU3_TEXT_MAX_COV );
+			return run.advance;
+		}
+		memset( tx_cov, 0, (size_t)run.bw * (size_t)run.bh );
+		const long before = tx_overlaps;
+		gpu3_text_walk( txt, len, &run, tx_cov );
+		if(  tx_overlaps > before  ) {
+			// Not a tolerance and not a shrug: this string cannot be drawn from
+			// one coverage texture without changing what trunk computes, so it
+			// is remembered and drawn glyph by glyph from here on.
+			gpu3_text_split_key( run.key, txt, tx_overlaps - before );
+			gpu3_draw_text_per_glyph( x, y, txt, len, color, cL, cT, cR, cB );
+			gpu3_text_cpu_add( gpu3_now_ns() - t0 );
+			tx_composes++;
+			tx_strings_drawn++;
+			return run.advance;
+		}
+		if(  !gpu3_bind_text( run.key, run.bw, run.bh, tx_cov, color, cov_x, cov_y,
+		                      cL, cT, cR, cB )  ) {
+			return run.advance;
+		}
+	}
+	else if(  !gpu3_bind_text( run.key, run.bw, run.bh, NULL, color, cov_x, cov_y,
+	                           cL, cT, cR, cB )  ) {
+		return run.advance;
+	}
+	gpu3_text_cpu_add( gpu3_now_ns() - t0 );
+	tx_composes++;
+
+	gpu3_text_params_t p;
+	memset( &p, 0, sizeof(p) );
+	p.colour = color;
+	p.breaks = 0;
+	p.cov_x = cov_x;  p.cov_y = cov_y;
+	p.cov_w = run.bw; p.cov_h = run.bh;
+	p.clip_x0 = cL;   p.clip_y0 = cT;
+	p.clip_x1 = cR;   p.clip_y1 = cB;
+
+	if(  cov_x < cL  ||  cov_y < cT  ||  cov_x + run.bw > cR  ||  cov_y + run.bh > cB  ) {
+		tx_clip_rejects++;
+	}
+
+	gpu3_draw_text_run( &p );
+	tx_strings_drawn++;
+	return run.advance;
+}
 static scr_coord_val gpu3_draw_multiline_text(scr_coord_val, scr_coord_val, const char *, PIXVAL) { note( CB_draw_multiline_text ); return 0; }
 static void gpu3_draw_text_ellipsis_shadowed(scr_rect, const char *, int, PIXVAL, bool, bool, PIXVAL) { note( CB_draw_text_ellipsis_shadowed ); }
 static void gpu3_draw_text_outlined(scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, const char *, int) { note( CB_draw_text_outlined ); }
 static void gpu3_draw_text_shadowed(scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, const char *, int) { note( CB_draw_text_shadowed ); }
-static void gpu3_draw_box3d(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, bool) { note( CB_draw_box3d ); }
-static void gpu3_draw_box3d_clipped(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, PIXVAL) { note( CB_draw_box3d_clipped ); }
+/*
+ * Q17, §19: MINIMAL SUPPORT. The loading screen draws two of these around the
+ * progress bar, so without them the text sits on nothing. trunk's version is
+ * four solid one-pixel rectangles and nothing else - two draw_rect calls and two
+ * unclipped vertical lines, which are one-pixel-wide rectangles. Reproducing it
+ * needs no new machinery at all: the same draw_rect Q16b already validated.
+ *
+ * This is not a widget system and is not reported as one.
+ */
+static void gpu3_draw_box3d(scr_coord_val x1, scr_coord_val y1, scr_coord_val w, scr_coord_val h,
+                            PIXVAL tl_color, PIXVAL rd_color, bool dirty)
+{
+	note( CB_draw_box3d );
+	gpu3_draw_rect( x1, y1,         w, 1, tl_color, dirty );
+	gpu3_draw_rect( x1, y1 + h - 1, w, 1, rd_color, dirty );
+
+	h -= 2;
+	gpu3_draw_rect( x1,         y1 + 1, 1, h, tl_color, dirty );
+	gpu3_draw_rect( x1 + w - 1, y1 + 1, 1, h, rd_color, dirty );
+}
+
+static void gpu3_draw_box3d_clipped(scr_coord_val x1, scr_coord_val y1, scr_coord_val w, scr_coord_val h,
+                                    PIXVAL tl_color, PIXVAL rd_color)
+{
+	note( CB_draw_box3d_clipped );
+	gpu3_draw_rect_clipped( x1, y1,         w, 1, tl_color, true  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( x1, y1 + h - 1, w, 1, rd_color, true  CLIP_NUM_DEFAULT );
+
+	h -= 2;
+	gpu3_draw_rect_clipped( x1,         y1 + 1, 1, h, tl_color, true  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( x1 + w - 1, y1 + 1, 1, h, rd_color, true  CLIP_NUM_DEFAULT );
+}
 static void gpu3_draw_textbox3d_clipped(scr_coord_val, scr_coord_val, FLAGGED_PIXVAL, FLAGGED_PIXVAL, const char *, int  CLIP_NUM_DEF_NOUSE) { note( CB_draw_textbox3d_clipped ); }
 static void gpu3_draw_line(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL) { note( CB_draw_line ); }
 static void gpu3_draw_line_dotted(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL) { note( CB_draw_line_dotted ); }
@@ -1399,6 +1971,33 @@ static void gpu3_report()
 	              "  reuse player=%ld night=%ld composition=%ld",
 	              s->reuploads_player, s->reuploads_night, s->reuploads_composition,
 	              s->reuse_player, s->reuse_night, s->reuse_composition );
+
+	// §26. The text counters, separate from the sprite ones. The three
+	// "reuploads by" are the point of the whole cache design and are printed
+	// even when they are zero - a counter that only appears when it is non-zero
+	// cannot be shown to have been measured.
+	dbg->message( "gpu3_report", "text strings requested=%ld drawn=%ld invisible=%ld"
+	              " glyphs=%ld missing_glyphs=%ld clip_rejects=%ld composes=%ld overlaps=%ld",
+	              tx_strings_requested, tx_strings_drawn, tx_strings_invisible,
+	              tx_glyphs, tx_missing_glyphs, tx_clip_rejects, tx_composes, tx_overlaps );
+
+	dbg->message( "gpu3_report", "text per-glyph path: distinct strings=%d draws=%ld glyphs=%ld",
+	              tx_n_split, tx_split_draws, tx_split_glyphs );
+
+	dbg->message( "gpu3_report", "text cache entries=%ld created=%ld destroyed=%ld alive=%ld"
+	              " hits=%ld misses=%ld uploads=%ld upload_bytes=%llu texture_bytes=%llu"
+	              " evictions=%ld",
+	              gpu3_text_entries(), s->tx_entries_created, s->tx_entries_destroyed,
+	              s->tx_entries_alive, s->tx_hits, s->tx_misses, s->tx_uploads,
+	              (unsigned long long)s->tx_upload_bytes,
+	              (unsigned long long)s->tx_texture_bytes, s->tx_evictions );
+
+	dbg->message( "gpu3_report", "text reuploads colour=%ld position=%ld clipping=%ld"
+	              "  reuse colour=%ld position=%ld clipping=%ld"
+	              "  text_draws=%ld tint_draws=%ld pipeline_binds=%ld",
+	              s->tx_reuploads_colour, s->tx_reuploads_position, s->tx_reuploads_clip,
+	              s->tx_reuse_colour, s->tx_reuse_position, s->tx_reuse_clip,
+	              s->tx_draws, s->tint_draws, s->tx_pipeline_binds );
 
 	dbg->message( "gpu3_report", "resources created/destroyed: devices %ld/%ld pipelines %ld/%ld"
 	              " samplers %ld/%ld textures %ld/%ld transfer %ld/%ld swapchain claims %ld/%ld"
@@ -1626,7 +2225,185 @@ static image_id gpu3_pick_transparent()
 bool gpu3_scene_requested()
 {
 	const char *e = getenv( "SIMUTRANS_Q16B_SCENE" );
+	if(  e != NULL && *e != 0 && *e != '0'  ) { return true; }
+	e = getenv( "SIMUTRANS_Q17_SCENE" );
 	return e != NULL && *e != 0 && *e != '0';
+}
+
+
+/* ======================================================================= */
+/* Q17: the text scene                                                     */
+/* ======================================================================= */
+
+/*
+ * §15. Deterministic, drawn through gfx-> so the SAME code runs on the software
+ * renderer and on gpu3, and containing at least one string that Simutrans
+ * itself emitted rather than one this file made up.
+ *
+ * Two modes:
+ *   text    - the controlled cases: ASCII, UTF-8, digits, signs, colours, the
+ *             eight clip cases of §24, a length-n case, text over a sprite and
+ *             text over a rectangle.
+ *   loading - loadingscreen_t driven at a fixed progress. That is the real
+ *             route: it is the code that emitted Q16b's 104 draw_text_clipped_n
+ *             and 104 draw_box3d, unchanged, and it draws and flushes itself.
+ */
+
+struct q17_case_t {
+	const char *s;
+	int x, y;
+	int colour_idx;
+	int clipmode;     ///< 0 full, 1 left, 2 right, 3 top, 4 bottom, 5 empty, 6 one pixel, 7 outside
+	sint32 len;       ///< -1 for the whole string
+	const char *what;
+};
+
+/// The eight clip cases of §24, expressed against the string's own box so each
+/// one really cuts. Placing them by eye is how Q16b once produced a "clipped"
+/// case that was simply invisible.
+static void q17_clip_for(int mode, int tx, int ty, int tw, int th, int sw, int sh,
+                         scr_coord_val *cx, scr_coord_val *cy, scr_coord_val *cw, scr_coord_val *ch)
+{
+	switch(  mode  ) {
+		case 1: *cx = tx + tw / 2; *cy = 0;  *cw = sw - (tx + tw / 2); *ch = sh; break;  // cuts the left
+		case 2: *cx = 0; *cy = 0;  *cw = tx + tw / 2; *ch = sh;                  break;  // cuts the right
+		case 3: *cx = 0; *cy = ty + th / 2; *cw = sw; *ch = sh - (ty + th / 2);  break;  // cuts the top
+		case 4: *cx = 0; *cy = 0;  *cw = sw; *ch = ty + th / 2;                  break;  // cuts the bottom
+		case 5: *cx = 0; *cy = 0;  *cw = 0;  *ch = 0;                            break;  // empty
+		case 6: *cx = tx + tw / 2; *cy = ty; *cw = 1; *ch = th;                  break;  // one pixel wide
+		case 7: *cx = 0; *cy = 0;  *cw = 8;  *ch = 8;                            break;  // string fully outside
+		default: *cx = 0; *cy = 0; *cw = sw; *ch = sh;                           break;
+	}
+}
+
+
+static void gpu3_q17_text_block(int sw, int sh, image_id img_vehicle)
+{
+	// The colours. Four from the palette by name and two raw PIXVALs, so the
+	// "no texture per colour" claim is tested against values that are not all
+	// near each other.
+	const PIXVAL col[6] = {
+		gfx->palette_lookup( COL_WHITE ),
+		gfx->palette_lookup( COL_RED ),
+		gfx->palette_lookup( COL_YELLOW ),
+		gfx->palette_lookup( COL_BLACK ),
+		(PIXVAL)0x07E0,
+		(PIXVAL)0x001F
+	};
+
+	static const char *const LONG_STR =
+		"The quick brown fox jumps over the lazy dog 0123456789 and keeps going a while";
+
+	const int LS = LINESPACE;
+
+	// --- the plain cases, on the background -------------------------------
+	const q17_case_t plain[] = {
+		{ "Simutrans",                    8,   4, 0, 0, -1, "multi-character ASCII" },
+		{ "A",                            8,   4 + LS, 1, 0, -1, "one character" },
+		{ "\xC3\xA1\xC3\xA9\xC3\xAD\xC3\xB3\xC3\xBA \xC3\xB1 \xC3\xBC",
+		                                  8,   4 + 2*LS, 2, 0, -1, "UTF-8 aeiou-acute, n-tilde, u-diaeresis" },
+		{ "0123456789 +-.,:;!?%()[]{}",   8,   4 + 3*LS, 0, 0, -1, "digits and signs" },
+		{ LONG_STR,                       8,   4 + 4*LS, 4, 0, -1, "long string" },
+		{ "Simutrans",                  200,   4, 3, 0, -1, "same bytes, different position" },
+		{ "Simutrans",                  320,   4, 1, 0, -1, "same bytes, different colour" },
+		{ "truncated to five",            8,   4 + 5*LS, 5, 0, 5, "length n in BYTES" },
+		{ "edge",                         0,   0, 0, 0, -1, "top-left corner" }
+	};
+
+	// §17. The typographic metrics, printed by whichever renderer is running, so
+	// the two files can be diffed instead of eyeballed. Every number comes from
+	// a gfx-> call: nothing here reads gpu3's own font.
+	const bool metrics = getenv( "SIMUTRANS_Q17_METRICS" ) != NULL;
+
+	for(  size_t i = 0;  i < lengthof( plain );  i++  ) {
+		gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+		const scr_coord_val adv = gfx->draw_text_clipped_n( plain[i].x, plain[i].y, plain[i].s,
+		                                                    ALIGN_LEFT | DT_CLIP,
+		                                                    col[plain[i].colour_idx], false,
+		                                                    plain[i].len  CLIP_NUM_DEFAULT );
+		if(  metrics  ) {
+			size_t bytes = strlen( plain[i].s );
+			if(  plain[i].len >= 0  &&  (size_t)plain[i].len < bytes  ) { bytes = (size_t)plain[i].len; }
+			int cps = 0;
+			{
+				const char *p = plain[i].s;
+				unsigned char bl = 0, pw = 0;
+				size_t idx = 0;
+				while(  gfx->get_next_char_with_metrics( p, bl, pw )  &&  idx < bytes  ) {
+					cps++; idx += bl;
+				}
+			}
+			const scr_size ml = gfx->calc_multiline_text_size( plain[i].s );
+			dbg->message( "q17_metrics", "case=%s text=\"%s\" utf8_bytes=%u codepoints=%d"
+			              " width=%d height=%d linespace=%d ascent=%d advance=%d"
+			              " multiline_w=%d multiline_h=%d x=%d y=%d len=%d",
+			              plain[i].what, plain[i].s, (unsigned)bytes, cps,
+			              (int)gfx->calc_text_width_n( plain[i].s, bytes ), (int)LINESPACE,
+			              (int)LINESPACE, (int)LINEASCENT, (int)adv,
+			              (int)ml.w, (int)ml.h, plain[i].x, plain[i].y, (int)plain[i].len );
+		}
+	}
+
+	// right and bottom edges, where a string runs off the target
+	gfx->draw_text_clipped_n( sw - 24, 4 + 6*LS, "overflow", ALIGN_LEFT | DT_CLIP, col[2], false, -1  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped_n( 8, sh - LS / 2, "bottom", ALIGN_LEFT | DT_CLIP, col[0], false, -1  CLIP_NUM_DEFAULT );
+
+	// alignment: the same string three ways around the same x
+	gfx->draw_text_clipped_n( sw / 2, 4 + 7*LS, "centre", ALIGN_CENTER_H | DT_CLIP, col[0], false, -1  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped_n( sw / 2, 4 + 8*LS, "right",  ALIGN_RIGHT | DT_CLIP,    col[1], false, -1  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped_n( sw / 2, 4 + 9*LS, "left",   ALIGN_LEFT | DT_CLIP,     col[2], false, -1  CLIP_NUM_DEFAULT );
+
+	// --- over a rectangle --------------------------------------------------
+	gfx->draw_rect( 420, 120, 220, 3 * LS + 8, gfx->palette_lookup( COL_GREY4 ), true );
+	gfx->draw_text_clipped_n( 428, 124, "over a rectangle", ALIGN_LEFT | DT_CLIP, col[3], false, -1  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped_n( 428, 124 + LS, "\xC3\xB1o\xC3\xB1o", ALIGN_LEFT | DT_CLIP, col[0], false, -1  CLIP_NUM_DEFAULT );
+
+	// --- over a real sprite -------------------------------------------------
+	if(  img_vehicle != IMG_EMPTY  ) {
+		gfx->draw_color_img( img_vehicle, 120, 200, 0, true, true  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped_n( 124, 208, "on a sprite", ALIGN_LEFT | DT_CLIP, col[2], false, -1  CLIP_NUM_DEFAULT );
+	}
+
+	// --- the eight clip cases -----------------------------------------------
+	// Each one is measured against the string's own box, so "clipped" means a
+	// scissor that actually removed pixels rather than a string that happened
+	// to be somewhere else.
+	static const char *const CLIP_STR = "clip me here";
+	for(  int mode = 0;  mode <= 7;  mode++  ) {
+		const int tx = (mode == 7) ? 300 : 40 + (mode % 4) * 180;
+		const int ty = 300 + (mode / 4) * (LS + 12);
+		const int tw = gfx->calc_text_width( CLIP_STR );
+		scr_coord_val cx, cy, cw, ch;
+		q17_clip_for( mode, tx, ty, tw, LS, sw, sh, &cx, &cy, &cw, &ch );
+		gfx->set_clip_rect( cx, cy, cw, ch  CLIP_NUM_DEFAULT, false );
+		gfx->draw_text_clipped_n( tx, ty, CLIP_STR, ALIGN_LEFT | DT_CLIP, col[mode % 6], false, -1  CLIP_NUM_DEFAULT );
+	}
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// --- 100 repeated labels, for §21 and §22 -------------------------------
+	// One cache entry, a hundred draws. If the key carried the position this
+	// would be a hundred entries, which is exactly what control 4 shows.
+	if(  getenv( "SIMUTRANS_Q17_REPEAT" )  ) {
+		const int n = atoi( getenv( "SIMUTRANS_Q17_REPEAT" ) );
+		for(  int i = 0;  i < n;  i++  ) {
+			gfx->draw_text_clipped_n( 8 + (i % 10) * 70, 420 + (i / 10) * LS, "label",
+			                          ALIGN_LEFT | DT_CLIP, col[i % 6], false, -1  CLIP_NUM_DEFAULT );
+		}
+	}
+
+	// §22. The other half of the memory question: n DISTINCT strings, which is
+	// the case that makes the cache grow. The repeat loop above cannot answer it
+	// - a hundred draws of the same bytes are one entry, which is the point of
+	// the cache and not a measurement of its size.
+	if(  getenv( "SIMUTRANS_Q17_DISTINCT" )  ) {
+		const int n = atoi( getenv( "SIMUTRANS_Q17_DISTINCT" ) );
+		char buf[32];
+		for(  int i = 0;  i < n;  i++  ) {
+			sprintf( buf, "distinct %d", i );
+			gfx->draw_text_clipped_n( 8 + (i % 10) * 70, 420 + (i / 10) * LS, buf,
+			                          ALIGN_LEFT | DT_CLIP, col[i % 6], false, -1  CLIP_NUM_DEFAULT );
+		}
+	}
 }
 
 
@@ -1681,6 +2458,13 @@ int gpu3_scene_main()
 	const char *tag      = (e = getenv( "SIMUTRANS_Q16B_TAG" ))     ? e : "q16b";
 	const char *ctl      = getenv( "SIMUTRANS_GPU3_CONTROL" );
 	const bool  synthetic = ctl != NULL && atoi( ctl ) == 19;
+
+	// Q17. "text" adds the controlled text block to the Q16b scene; "loading"
+	// replaces the scene with loadingscreen_t at a fixed progress, which is the
+	// real route rather than a reconstruction of it.
+	const char *q17 = getenv( "SIMUTRANS_Q17_SCENE" );
+	const bool q17_text    = q17 != NULL  &&  strcmp( q17, "loading" ) != 0  &&  *q17 != 0  &&  *q17 != '0';
+	const bool q17_loading = q17 != NULL  &&  strcmp( q17, "loading" ) == 0;
 
 	// One fixed logical state per run. Control 20 is what happens when the two
 	// sides of a comparison are run with different values here, so both sides
@@ -1861,6 +2645,29 @@ int gpu3_scene_main()
 			// patch to be clamped and the patch origin to differ from the
 			// sprite origin
 			gfx->draw_color_img( img_vehicle, -g.x - g.w / 2, 320, (sint8)st_player, st_daynight != 0, true  CLIP_NUM_DEFAULT );
+		}
+
+		// 6. Q17. Drawn last, so every string composes over whatever the sprites
+		//    left - which is the case the uniform background of Q14/Q15 could
+		//    not have covered.
+		if(  q17_text  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			// §16 wants the differences inside the text region separated from the
+			// ones outside it. Drawing the same scene WITHOUT the text gives that
+			// region by measurement - it is exactly the set of pixels the text
+			// changed - instead of by a hand-drawn list of rectangles that could
+			// quietly leave a difference out.
+			if(  getenv( "SIMUTRANS_Q17_NOTEXT" ) == NULL  ) {
+				gpu3_q17_text_block( screen.w, screen.h, img_vehicle );
+			}
+		}
+		if(  q17_loading  ) {
+			// The real route. loadingscreen_t draws AND flushes on its own, so
+			// it is driven here and the loop's own flush below finds nothing
+			// changed. The progress is fixed, which is what makes a screen that
+			// normally depends on load timing comparable at all.
+			loadingscreen_t ls( "Q17 loading screen", 100, true, false );
+			ls.set_progress( 60 );
 		}
 
 #ifdef Q16A_CAPTURE
