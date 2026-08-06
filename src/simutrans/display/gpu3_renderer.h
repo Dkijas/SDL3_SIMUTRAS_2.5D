@@ -76,6 +76,21 @@ struct gpu3_stats_t {
 	long table_uploads;
 	uint64 table_bytes;
 
+	// Q17: the text cache. Separate counters from the sprite cache on purpose -
+	// the two have different keys, different formats and different lifetimes,
+	// and one shared "cache_hits" would hide which of them is behaving.
+	long tx_entries_created, tx_entries_destroyed, tx_entries_alive;
+	long tx_hits, tx_misses;
+	long tx_uploads;
+	uint64 tx_upload_bytes;
+	uint64 tx_texture_bytes;      ///< bytes held by the live coverage textures
+	long tx_reuploads_colour, tx_reuploads_position, tx_reuploads_clip;
+	long tx_reuse_colour, tx_reuse_position, tx_reuse_clip;
+	long tx_evictions;
+	long tx_draws, f_tx_draws;
+	long tint_draws;
+	long tx_pipeline_binds;
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -112,7 +127,32 @@ enum gpu3_control_t {
 	GPU3_CTL_LEAK_ON_CLOSE   = 14,
 	/// §19: fail AFTER the first sprite texture exists, so the teardown has
 	/// something real to release rather than a null pointer to skip.
-	GPU3_CTL_FAIL_TEXTURE    = 21
+	GPU3_CTL_FAIL_TEXTURE    = 21,
+
+	/*
+	 * Q17. Ids from 31 so nothing collides with Q16b's, which stay valid: a run
+	 * can still be broken in exactly one way and the log always names which.
+	 * Numbers 17-20 of the §25 list are not here because they are not code -
+	 * they are a swapped shader file and two ways of misusing the comparison
+	 * tool, and putting them in the binary would be inventing a mistake the
+	 * binary cannot make.
+	 */
+	GPU3_CTL_T_COV_SCALE16   = 31,   ///< 1: read R8 coverage on the R16 scale
+	GPU3_CTL_T_ALPHA_INV     = 32,   ///< 2: 32 - alpha
+	GPU3_CTL_T_KEY_COLOUR    = 33,   ///< 3: colour in the cache key
+	GPU3_CTL_T_KEY_POSITION  = 34,   ///< 4: position in the cache key
+	GPU3_CTL_T_KEY_CLIP      = 35,   ///< 5: clip rect in the cache key
+	GPU3_CTL_T_UTF8_TRUNC    = 36,   ///< 6: every codepoint is one byte
+	GPU3_CTL_T_IGNORE_LEN    = 37,   ///< 7: draw the whole string, ignore n
+	GPU3_CTL_T_BASELINE      = 38,   ///< 8: glyph top off by one
+	GPU3_CTL_T_ADVANCE       = 39,   ///< 9: advance off by one
+	GPU3_CTL_T_NO_CLIP_LEFT  = 40,   ///< 10: left clip edge dropped
+	GPU3_CTL_T_NO_CLIP_RIGHT = 41,   ///< 11: right clip edge dropped
+	GPU3_CTL_T_DRAW_OUTSIDE  = 42,   ///< 12: draw strings that are fully outside
+	GPU3_CTL_T_UPLOAD_ALWAYS = 43,   ///< 13: upload the coverage every frame
+	GPU3_CTL_T_FAKE_HIT      = 44,   ///< 14: count a hit and re-upload anyway
+	GPU3_CTL_T_LEAK_TEXT     = 45,   ///< 15: one coverage texture alive at exit
+	GPU3_CTL_T_RESIZE_FLUSH  = 46    ///< 16: resize empties the text cache
 };
 
 
@@ -145,6 +185,54 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 /// mutation as bind does, control 10 still turns into real extra misses instead
 /// of a crash on a null pointer.
 bool gpu3_sprite_resident(uint32 key);
+
+/*
+ * Q17: text.
+ *
+ * The split is the same one the rest of this file keeps. simgraph_gpu3 owns the
+ * font, the layout and the UTF-8 walk, and hands down a finished COVERAGE
+ * rectangle - width, height and one byte of alpha (0..32) per texel, exactly
+ * what font_t's glyph bitmaps carry. This file never sees a string.
+ *
+ * @p key must be built from the font and the drawn bytes and NOTHING else. The
+ * colour is a uniform, the position is the draw origin and the clip is the
+ * scissor, so none of the three may appear in it - controls 3, 4 and 5 put them
+ * in on purpose and the re-upload counters below say what that costs.
+ */
+struct gpu3_text_params_t {
+	PIXVAL colour;
+	int breaks;                        ///< shader-side control bits, 0 normally
+	int cov_x, cov_y;                  ///< where the coverage's top-left lands
+	int cov_w, cov_h;
+	int clip_x0, clip_y0, clip_x1, clip_y1;
+};
+
+/// True when gpu3_bind_text() would hit. Always false under a control, so the
+/// caller always brings the coverage along and never arrives with a null.
+bool gpu3_text_resident(uint64 key);
+
+/// Makes the coverage resident, uploading only on a miss. @p colour, @p x,
+/// @p y and the clip rectangle are passed ONLY so controls 3-5 can fold them
+/// into the key; a normal run ignores them entirely.
+bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
+                    PIXVAL colour, int x, int y,
+                    int clip_x0, int clip_y0, int clip_x1, int clip_y1);
+
+bool gpu3_draw_text_run(const gpu3_text_params_t *p);
+
+/// trunk's tint_rect. @p blend_kind is the (percent*64)/100 case: only 32
+/// (blend50_t) is implemented, and anything else is refused rather than
+/// approximated - see §19.
+bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
+                    int clip_x0, int clip_y0, int clip_x1, int clip_y1);
+
+long gpu3_text_entries();
+
+/// A nanosecond clock and a sample sink, so the CPU side of the text path can
+/// be timed on the same scale as the GPU side. dr_time() is milliseconds, which
+/// rounds every single string to zero.
+uint64 gpu3_now_ns();
+void gpu3_text_cpu_add(uint64 ns);
 
 bool gpu3_begin_frame();
 /// Fills a rectangle with one PIXVAL, using the sprite shader with sprite_w = 0

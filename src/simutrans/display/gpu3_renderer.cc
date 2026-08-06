@@ -29,6 +29,26 @@ struct gpu3_sprite_t {
 };
 
 
+/*
+ * Q17. One coverage texture per drawn string. The entry remembers the colour,
+ * the position and the clip rectangle it was uploaded under, and NONE of the
+ * three is in the key: that is what makes "reuploads by colour = 0" a measured
+ * statement rather than a definition. When one of them changes and the texture
+ * is reused, the matching reuse counter moves; if a texture ever were re-made
+ * because of one of them, the matching reupload counter would.
+ */
+#define GPU3_MAX_TEXT 8192
+
+struct gpu3_text_t {
+	uint64          key;
+	SDL_GPUTexture *tex;
+	int             w, h;
+	PIXVAL          up_colour;
+	int             up_x, up_y;
+	int             up_clip[4];
+};
+
+
 static SDL_Window    *g_window   = NULL;
 static SDL_GPUDevice *g_dev      = NULL;
 static bool           g_claimed  = false;
@@ -52,6 +72,11 @@ static gpu3_sprite_t g_sprites[GPU3_MAX_SPRITES];
 static int  g_n_sprites = 0;
 static int  g_cur_sprite = -1;
 static Uint32 g_player_off[MAX_PLAYER_COUNT];
+
+static SDL_GPUGraphicsPipeline *g_text_pipe = NULL;
+static gpu3_text_t g_text[GPU3_MAX_TEXT];
+static int g_n_text = 0;
+static int g_cur_text = -1;
 
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
@@ -102,6 +127,13 @@ static gpu3_timing_t t_up      = { "upload",       {}, 0, 0 };
 static gpu3_timing_t t_fr_up   = { "frame_upload", {}, 0, 0 };
 static gpu3_timing_t t_fr_noup = { "frame_noupload", {}, 0, 0 };
 static gpu3_timing_t t_rz      = { "resize",       {}, 0, 0 };
+// Q17. §21 asks for the text phases apart from the sprite ones, because a text
+// frame that uploads and a text frame that hits the cache differ by exactly the
+// upload and there is no way to see that from a frame total.
+static gpu3_timing_t t_tx_look = { "text_lookup",  {}, 0, 0 };
+static gpu3_timing_t t_tx_up   = { "text_upload",  {}, 0, 0 };
+static gpu3_timing_t t_tx_rec  = { "text_record",  {}, 0, 0 };
+static gpu3_timing_t t_tx_cpu  = { "text_cpu",     {}, 0, 0 };
 
 static void t_add(gpu3_timing_t *t, Uint64 ns)
 {
@@ -326,6 +358,36 @@ static SDL_GPUTexture *make_r16(int w, int h, SDL_GPUTextureUsageFlags u)
 }
 
 
+/*
+ * Q17. The coverage format. R8_UNORM, one byte per texel, holding font_t's
+ * alpha 0..32 raw - five bits of range in eight, so the round trip through
+ * UNORM is an integer that comes back an integer.
+ *
+ * R16_UNORM would have been the safe answer: it is the sprite path's format and
+ * 480 000 byte-exact pixels already went through it. R8 was chosen anyway
+ * because the text cache is the only thing in Q17 that can grow without bound,
+ * and halving it is worth having to prove the round trip. Control 1 is what
+ * proves it: it reads the same texture on the wrong scale, and if the two were
+ * indistinguishable the control would be inert.
+ */
+static SDL_GPUTexture *make_r8(int w, int h)
+{
+	SDL_GPUTextureCreateInfo ci;
+	SDL_zero( ci );
+	ci.type = SDL_GPU_TEXTURETYPE_2D;
+	ci.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+	ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+	ci.width = (Uint32)w;
+	ci.height = (Uint32)h;
+	ci.layer_count_or_depth = 1;
+	ci.num_levels = 1;
+	ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	SDL_GPUTexture *t = SDL_CreateGPUTexture( g_dev, &ci );
+	if(  t  ) { g_stats.textures_created++; }
+	return t;
+}
+
+
 static void release_texture(SDL_GPUTexture *&t)
 {
 	if(  t  ) {
@@ -396,6 +458,63 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	g_stats.f_upload_bytes += bytes;
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
+
+	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	g_stats.transfer_buffers_destroyed++;
+	return true;
+}
+
+
+/// Q17. The same shape as upload_r16, one byte per texel, and counted into the
+/// text totals rather than the sprite ones so §11's numbers stay separable.
+static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
+{
+	const size_t bytes = (size_t)w * (size_t)h;
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size = (Uint32)bytes;
+	SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !tb  ) { fail( "text transfer buffer: %s", SDL_GetError() ); return false; }
+	g_stats.transfer_buffers_created++;
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+	if(  !map  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+		g_stats.transfer_buffers_destroyed++;
+		fail( "map text transfer buffer: %s", SDL_GetError() );
+		return false;
+	}
+	memcpy( map, data, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, tb );
+
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	SDL_GPUTextureTransferInfo si;
+	SDL_zero( si );
+	si.transfer_buffer = tb;
+	si.pixels_per_row = (Uint32)w;
+	si.rows_per_layer = (Uint32)h;
+	SDL_GPUTextureRegion dr;
+	SDL_zero( dr );
+	dr.texture = tex;
+	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
+	SDL_UploadToGPUTexture( cp, &si, &dr, false );
+	SDL_EndGPUCopyPass( cp );
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	if(  f  ) {
+		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		SDL_ReleaseGPUFence( g_dev, f );
+	}
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.command_buffers++;
+	g_stats.copy_passes++;
+	g_stats.submits++;
+	g_stats.tx_uploads++;
+	g_stats.tx_upload_bytes += bytes;
+	t_add( &t_tx_up, t1 - t0 );
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -575,6 +694,33 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	}
 	g_stats.pipelines_created++;
 
+	// Q17: the text pipeline. Same vertex stage, same R16_UNORM target - the
+	// only differences are the fragment shader and that it binds two textures
+	// instead of three, because text never touches the palette.
+	SDL_GPUShader *tf = load_shader( shader_dir, "text.frag", 2, 1 );
+	if(  !tf  ) { SDL_ReleaseGPUShader( g_dev, vs ); gpu3_destroy(); return false; }
+	{
+		SDL_GPUColorTargetDescription ct;
+		SDL_zero( ct );
+		ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+		SDL_GPUGraphicsPipelineCreateInfo pci;
+		SDL_zero( pci );
+		pci.vertex_shader = vs;
+		pci.fragment_shader = tf;
+		pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+		pci.target_info.num_color_targets = 1;
+		pci.target_info.color_target_descriptions = &ct;
+		g_text_pipe = SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+	}
+	SDL_ReleaseGPUShader( g_dev, tf );
+	if(  !g_text_pipe  ) {
+		fail( "text pipeline: %s", SDL_GetError() );
+		SDL_ReleaseGPUShader( g_dev, vs );
+		gpu3_destroy();
+		return false;
+	}
+	g_stats.pipelines_created++;
+
 	SDL_GPUShader *pf = load_shader( shader_dir, "present.frag", 1, 1 );
 	if(  !pf  ) { SDL_ReleaseGPUShader( g_dev, vs ); gpu3_destroy(); return false; }
 	{
@@ -643,6 +789,22 @@ void gpu3_destroy()
 	g_n_sprites = keep;
 	g_cur_sprite = -1;
 
+	// Q17 control 15: keep one coverage texture alive on purpose, so the ledger
+	// has to report a non-zero and cannot pass by never being tested.
+	const int t_keep = (g_control == GPU3_CTL_T_LEAK_TEXT  &&  g_n_text > 0) ? 1 : 0;
+	for(  int i = t_keep;  i < g_n_text;  i++  ) {
+		if(  g_text[i].tex  ) {
+			SDL_ReleaseGPUTexture( g_dev, g_text[i].tex );
+			g_stats.tx_texture_bytes -= (uint64)g_text[i].w * (uint64)g_text[i].h;
+			g_text[i].tex = NULL;
+			g_stats.textures_destroyed++;
+			g_stats.tx_entries_destroyed++;
+			g_stats.tx_entries_alive--;
+		}
+	}
+	g_n_text = t_keep;
+	g_cur_text = -1;
+
 	if(  g_download  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, g_download );
 		g_download = NULL;
@@ -657,6 +819,7 @@ void gpu3_destroy()
 	if(  g_nearest  ) { SDL_ReleaseGPUSampler( g_dev, g_nearest ); g_nearest = NULL; g_stats.samplers_destroyed++; }
 	if(  g_present_pipe  ) { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_present_pipe ); g_present_pipe = NULL; g_stats.pipelines_destroyed++; }
 	if(  g_sprite_pipe  )  { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_sprite_pipe );  g_sprite_pipe = NULL;  g_stats.pipelines_destroyed++; }
+	if(  g_text_pipe  )    { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_text_pipe );    g_text_pipe = NULL;    g_stats.pipelines_destroyed++; }
 
 	if(  g_claimed  &&  g_window  ) {
 		SDL_ReleaseWindowFromGPUDevice( g_dev, g_window );
@@ -695,12 +858,32 @@ bool gpu3_resize(int w, int h)
 		return ok;
 	}
 
+	// Q17 control 16: empty the text cache because the window changed size. It
+	// is the plausible mistake - the coverage looks size-dependent and is not:
+	// a string's glyphs do not change when the window does.
+	if(  g_control == GPU3_CTL_T_RESIZE_FLUSH  &&  g_n_text > 0  ) {
+		dbg->message( "gpu3_control", "control 16: dropping %d text entries on resize", g_n_text );
+		for(  int i = 0;  i < g_n_text;  i++  ) {
+			if(  g_text[i].tex  ) {
+				SDL_ReleaseGPUTexture( g_dev, g_text[i].tex );
+				g_stats.tx_texture_bytes -= (uint64)g_text[i].w * (uint64)g_text[i].h;
+				g_stats.textures_destroyed++;
+				g_stats.tx_entries_destroyed++;
+				g_stats.tx_entries_alive--;
+				g_stats.tx_evictions++;
+			}
+		}
+		g_n_text = 0;
+		g_cur_text = -1;
+	}
+
 	release_texture( g_target );
 	if(  !make_size_dependent( w, h )  ) { return false; }
 	g_stats.swapchain_recreations++;   // SDL recreates it internally on the next acquire
 	{ const Uint64 dt = SDL_GetTicksNS() - t0; g_stats.t_resize_us += (double)dt / 1000.0; t_add( &t_rz, dt ); }
-	dbg->message( "gpu3", "resize to %dx%d: device kept, pipelines kept, %ld sprite textures kept",
-	              w, h, g_stats.sprite_textures_alive );
+	dbg->message( "gpu3", "resize to %dx%d: device kept, pipelines kept, %ld sprite textures kept,"
+	              " %ld text entries kept",
+	              w, h, g_stats.sprite_textures_alive, g_stats.tx_entries_alive );
 	return true;
 }
 
@@ -998,6 +1181,257 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* Q17: text                                                                  */
+/* ------------------------------------------------------------------------ */
+
+long gpu3_text_entries() { return (long)g_n_text; }
+
+uint64 gpu3_now_ns() { return (uint64)SDL_GetTicksNS(); }
+void gpu3_text_cpu_add(uint64 ns) { t_add( &t_tx_cpu, (Uint64)ns ); }
+
+
+bool gpu3_text_resident(uint64 key)
+{
+	if(  g_control != GPU3_CTL_NONE  ) { return false; }
+	const Uint64 t0 = SDL_GetTicksNS();
+	bool found = false;
+	for(  int i = 0;  i < g_n_text;  i++  ) {
+		if(  g_text[i].key == key  ) { found = true; break; }
+	}
+	t_add( &t_tx_look, SDL_GetTicksNS() - t0 );
+	return found;
+}
+
+
+/// Controls 3, 4 and 5 fold something into the key that has no business being
+/// there. Each is a real design mistake someone could make while reasoning that
+/// "the picture depends on it, so the cache must too" - which is true of the
+/// picture and false of the texture.
+static uint64 mutate_text_key(uint64 key, PIXVAL colour, int x, int y, const int *clip)
+{
+	switch(  g_control  ) {
+		case GPU3_CTL_T_KEY_COLOUR:
+			return key * 1099511628211ULL + (uint64)colour;
+		case GPU3_CTL_T_KEY_POSITION:
+			return key * 1099511628211ULL + ((uint64)(uint32)x << 20) + (uint64)(uint32)y;
+		case GPU3_CTL_T_KEY_CLIP:
+			return key * 1099511628211ULL + ((uint64)(uint32)clip[0] << 40)
+			       + ((uint64)(uint32)clip[1] << 27) + ((uint64)(uint32)clip[2] << 13)
+			       + (uint64)(uint32)clip[3];
+		default:
+			return key;
+	}
+}
+
+
+bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
+                    PIXVAL colour, int x, int y,
+                    int clip_x0, int clip_y0, int clip_x1, int clip_y1)
+{
+	if(  !g_dev  ) { return false; }
+	if(  w <= 0  ||  h <= 0  ) { return false; }
+
+	const int clip[4] = { clip_x0, clip_y0, clip_x1, clip_y1 };
+	const uint64 real_key = mutate_text_key( key, colour, x, y, clip );
+
+	const Uint64 tl0 = SDL_GetTicksNS();
+	int hit = -1;
+	for(  int i = 0;  i < g_n_text;  i++  ) {
+		if(  g_text[i].key == real_key  ) { hit = i; break; }
+	}
+	t_add( &t_tx_look, SDL_GetTicksNS() - tl0 );
+
+	if(  hit >= 0  ) {
+		gpu3_text_t *e = &g_text[hit];
+
+		// Control 13: upload every frame anyway. The entry is found, the texture
+		// is fine, and the bytes go over the bus again regardless.
+		// Control 14: the same thing, but ALSO counted as a hit - which is the
+		// version that looks healthy in a report. What gives it away is that
+		// uploads keep climbing while misses do not.
+		if(  (g_control == GPU3_CTL_T_UPLOAD_ALWAYS  ||  g_control == GPU3_CTL_T_FAKE_HIT)  &&  coverage  ) {
+			upload_r8( e->tex, e->w, e->h, coverage );
+			if(  g_control == GPU3_CTL_T_FAKE_HIT  ) { g_stats.tx_hits++; }
+			g_cur_text = hit;
+			return true;
+		}
+
+		// The three counters §11 asks for. They move when the texture is REUSED
+		// under a changed colour, position or clip - which is the whole point of
+		// keeping them out of the key.
+		if(  e->up_colour != colour  ) { g_stats.tx_reuse_colour++; }
+		if(  e->up_x != x  ||  e->up_y != y  ) { g_stats.tx_reuse_position++; }
+		if(  memcmp( e->up_clip, clip, sizeof(clip) ) != 0  ) { g_stats.tx_reuse_clip++; }
+		g_stats.tx_hits++;
+		g_cur_text = hit;
+		return true;
+	}
+
+	if(  !coverage  ) { fail( "text cache miss with no coverage supplied" ); return false; }
+	if(  g_n_text >= GPU3_MAX_TEXT  ) { fail( "text cache full (%d)", GPU3_MAX_TEXT ); return false; }
+	g_stats.tx_misses++;
+
+	SDL_GPUTexture *t = make_r8( w, h );
+	if(  !t  ) { fail( "coverage texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+	if(  !upload_r8( t, w, h, coverage )  ) {
+		SDL_ReleaseGPUTexture( g_dev, t );
+		g_stats.textures_destroyed++;
+		return false;
+	}
+
+	gpu3_text_t *e = &g_text[g_n_text];
+	e->key = real_key; e->tex = t; e->w = w; e->h = h;
+	e->up_colour = colour; e->up_x = x; e->up_y = y;
+	memcpy( e->up_clip, clip, sizeof(clip) );
+	g_cur_text = g_n_text;
+	g_n_text++;
+	g_stats.tx_entries_created++;
+	g_stats.tx_entries_alive++;
+	g_stats.tx_texture_bytes += (uint64)w * (uint64)h;
+	return true;
+}
+
+
+/// The copy pass that puts the target's own pixels under the draw. Shared by
+/// the text draw and the tint, because both are read-modify-write and neither
+/// is expressible as fixed-function blend state over RGB565 integers.
+static bool copy_background(int px, int py, int pw, int ph)
+{
+	if(  pw <= 0  ||  ph <= 0  ) { return false; }
+	if(  !ensure_scratch( pw, ph )  ) { return false; }
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+	SDL_GPUTextureLocation src, dst;
+	SDL_zero( src ); SDL_zero( dst );
+	src.texture = g_target; src.x = (Uint32)px; src.y = (Uint32)py;
+	dst.texture = g_scratch; dst.x = 0; dst.y = 0;
+	SDL_CopyGPUTextureToTexture( cp, &src, &dst, (Uint32)pw, (Uint32)ph, 1, false );
+	SDL_EndGPUCopyPass( cp );
+	g_stats.copy_passes++; g_stats.f_copy_passes++;
+	return true;
+}
+
+
+static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0, int x1, int y1)
+{
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	cti.load_op = g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { x0, y0, x1 - x0, y1 - y0 };
+	SDL_SetGPUScissor( rp, &sc );
+
+	SDL_BindGPUGraphicsPipeline( rp, g_text_pipe );
+	g_stats.tx_pipeline_binds++;
+	SDL_GPUTextureSamplerBinding b[2];
+	b[0].texture = cov ? cov : g_null;  b[0].sampler = g_nearest;
+	b[1].texture = g_scratch;           b[1].sampler = g_nearest;
+	SDL_BindGPUFragmentSamplers( rp, 0, b, 2 );
+	SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)(sizeof(Sint32) * 12) );
+	SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+
+	g_stats.render_passes++; g_stats.f_render_passes++;
+	g_stats.draws++;         g_stats.f_draws++;
+	g_target_loaded = true;
+}
+
+
+bool gpu3_draw_text_run(const gpu3_text_params_t *p)
+{
+	if(  !g_in_frame  ) { return false; }
+	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
+	if(  !g_text_pipe  ) { fail( "text draw with no pipeline" ); return false; }
+	const Uint64 t0 = SDL_GetTicksNS();
+
+	// The scissor is the clipping, and it is the whole of it. Controls 10 and 11
+	// drop one edge each; control 12 keeps a draw that trunk would have returned
+	// from before touching the buffer.
+	int cx0 = p->clip_x0, cy0 = p->clip_y0, cx1 = p->clip_x1, cy1 = p->clip_y1;
+	if(  g_control == GPU3_CTL_T_NO_CLIP_LEFT  )  { cx0 = 0; }
+	if(  g_control == GPU3_CTL_T_NO_CLIP_RIGHT  ) { cx1 = g_tw; }
+
+	int x0 = max( cx0, p->cov_x );
+	int y0 = max( cy0, p->cov_y );
+	int x1 = min( cx1, p->cov_x + p->cov_w );
+	int y1 = min( cy1, p->cov_y + p->cov_h );
+	x0 = max( x0, 0 ); y0 = max( y0, 0 );
+	x1 = min( x1, g_tw ); y1 = min( y1, g_th );
+	if(  x1 <= x0  ||  y1 <= y0  ) {
+		if(  g_control != GPU3_CTL_T_DRAW_OUTSIDE  ) { return true; }
+		// Control 12: draw it anyway, over the whole target.
+		x0 = 0; y0 = 0; x1 = g_tw; y1 = g_th;
+	}
+
+	const int px = max( p->cov_x, 0 );
+	const int py = max( p->cov_y, 0 );
+	const int pw = min( p->cov_x + p->cov_w, g_tw ) - px;
+	const int ph = min( p->cov_y + p->cov_h, g_th ) - py;
+	if(  !copy_background( px, py, pw, ph )  ) { return true; }
+
+	Sint32 params[12];
+	memset( params, 0, sizeof(params) );
+	params[0] = (Sint32)p->colour;
+	params[1] = 0;              // MODE_COVERAGE
+	params[2] = p->breaks
+	            | ((g_control == GPU3_CTL_T_COV_SCALE16) ? 1 : 0)
+	            | ((g_control == GPU3_CTL_T_ALPHA_INV)   ? 2 : 0);
+	params[4] = p->cov_x;
+	params[5] = p->cov_y;
+	params[6] = p->cov_w;
+	params[7] = p->cov_h;
+	params[8] = px;
+	params[9] = py;
+
+	text_pass( g_text[g_cur_text].tex, params, x0, y0, x1, y1 );
+	g_stats.tx_draws++; g_stats.f_tx_draws++;
+	t_add( &t_tx_rec, SDL_GetTicksNS() - t0 );
+	return true;
+}
+
+
+bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
+                    int clip_x0, int clip_y0, int clip_x1, int clip_y1)
+{
+	if(  !g_in_frame  ) { return false; }
+	if(  !g_text_pipe  ) { fail( "tint with no pipeline" ); return false; }
+
+	// §19 allows a minimal tint_rect, not an approximate one. trunk has four
+	// exact cases and a slow general one; only the case the loading screen uses
+	// is implemented, and the rest are refused where they are asked for rather
+	// than rounded to the nearest thing this shader can do.
+	if(  blend_kind != 2  ) {
+		fail( "tint_rect: only the 50%% case is implemented, got blend kind %d", blend_kind );
+		return false;
+	}
+
+	int x0 = max( max( x, clip_x0 ), 0 );
+	int y0 = max( max( y, clip_y0 ), 0 );
+	int x1 = min( min( x + w, clip_x1 ), g_tw );
+	int y1 = min( min( y + h, clip_y1 ), g_th );
+	if(  x1 <= x0  ||  y1 <= y0  ) { return true; }
+
+	if(  !copy_background( x0, y0, x1 - x0, y1 - y0 )  ) { return true; }
+
+	Sint32 params[12];
+	memset( params, 0, sizeof(params) );
+	params[0] = (Sint32)colour;
+	params[1] = 1;              // MODE_TINT
+	params[8] = x0;
+	params[9] = y0;
+	params[10] = 2;             // blend50_t
+
+	text_pass( NULL, params, x0, y0, x1, y1 );
+	g_stats.tint_draws++;
+	return true;
+}
+
+
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
@@ -1124,6 +1558,10 @@ void gpu3_report_timing()
 	t_report( &t_acquire );
 	t_report( &t_up );
 	t_report( &t_rz );
+	t_report( &t_tx_look );
+	t_report( &t_tx_up );
+	t_report( &t_tx_rec );
+	t_report( &t_tx_cpu );
 }
 
 
