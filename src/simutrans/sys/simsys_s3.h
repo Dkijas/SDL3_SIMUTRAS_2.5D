@@ -28,13 +28,34 @@ struct simsys_s3_unsupported_t {
 	unsigned long restore_fullscreen;
 	unsigned long untranslated_events;
 	unsigned long unknown_event_types;
+	unsigned int  first_unknown_type;
+	unsigned int  last_unknown_type;
 };
 
 extern simsys_s3_unsupported_t simsys_s3_unsupported;
 
-/* Resource ledger, so "no resource left alive" is a measurement. */
+/* Resource ledger, so "no resource left alive" is a measurement.
+ *
+ * Every resource is counted three times: created, destroyed, and alive. Only
+ * the pair proves anything - a net count of zero is also what you get when
+ * nothing was ever created, and a process that exited is not evidence that it
+ * cleaned up. "alive" must be zero AND "created" must be non-zero. */
 struct simsys_s3_resources_t {
+	// alive == created - destroyed, kept separately so a mismatch is visible
 	long windows, renderers, textures, framebuffers, cursors;
+
+	long windows_created,      windows_destroyed;
+	long renderers_created,    renderers_destroyed;
+	long textures_created,     textures_destroyed;
+	long framebuffers_created, framebuffers_destroyed;
+	long cursors_created,      cursors_destroyed;
+	long textinput_starts,     textinput_stops;
+
+	// Attempts to free a framebuffer that was already released. Not fatal here
+	// (the pointer is nulled), but it must never be silently zero by accident.
+	long double_free_attempts;
+
+	unsigned long long framebuffer_bytes_alive;
 };
 
 extern simsys_s3_resources_t simsys_s3_resources;
