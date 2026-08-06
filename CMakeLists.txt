@@ -228,8 +228,12 @@ elseif (SIMUTRANS_BACKEND STREQUAL "sdl3")
 	# Q16a, EXPERIMENTAL: SDL3 platform + the existing software renderer.
 	# Sound and music deliberately use the non-SDL Windows routines, so this
 	# build can be checked for SDL2 at runtime without audio muddying the answer.
+	# Q16b adds simgraph_gpu3 beside simgraph16, not instead of it: BOTH renderers
+	# are in the SDL3 binary and SIMUTRANS_RENDERER picks between them at runtime.
 	target_sources(simutrans PRIVATE src/simutrans/display/simgraph16.cc src/simutrans/sys/simsys_s3.cc
+		src/simutrans/display/simgraph_gpu3.cc src/simutrans/display/gpu3_renderer.cc
 		${BACKUP_SOUND} ${BACKUP_MUSIC})
+	target_compile_definitions(simutrans PRIVATE USE_SIMGRAPH_GPU3=1)
 	target_include_directories(simutrans PRIVATE ${SDL3_INCLUDE_DIRS})
 	if (MINGW)
 		# The static libSDL3.a pulls in a long tail of Windows libraries

@@ -723,6 +723,11 @@ endif
 # not part of Q16a.
 ifeq ($(BACKEND),sdl3)
   SOURCES += src/simutrans/sys/simsys_s3.cc
+  # Q16b: simgraph_gpu3 sits BESIDE simgraph16 in the same binary. The runtime
+  # selector picks; there is no second executable and no second backend value.
+  SOURCES += src/simutrans/display/simgraph_gpu3.cc
+  SOURCES += src/simutrans/display/gpu3_renderer.cc
+  CFLAGS  += -DUSE_SIMGRAPH_GPU3=1
   ifeq ($(OSTYPE),mingw)
     SOURCES += src/simutrans/sound/win32_sound_xa.cc
     LDFLAGS += -lxaudio2_8

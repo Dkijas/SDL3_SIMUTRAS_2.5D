@@ -47,6 +47,9 @@
 
 #include "sys/simsys.h"
 #include "display/simgraph.h"
+#ifdef USE_SIMGRAPH_GPU3
+#include "display/simgraph_gpu3.h"
+#endif
 #include "simevent.h"
 
 #include "simversion.h"
@@ -923,6 +926,32 @@ int simu_main(int argc, char** argv)
 		SIMGRAPH_TYPE_SOFTWARE;
 #endif
 
+#ifdef USE_SIMGRAPH_GPU3
+	// Q16b, EXPERIMENTAL and SDL3-only. There is deliberately no fallback: if
+	// gpu3 is asked for and cannot start, the process fails instead of quietly
+	// becoming the software renderer.
+	if (const char *r = getenv("SIMUTRANS_RENDERER")) {
+		if (strcmp(r, "gpu3") == 0) {
+			preferred_renderer_type = SIMGRAPH_TYPE_GPU3;
+		}
+		else if (strcmp(r, "software") != 0) {
+			dbg->error("simu_main()", "SIMUTRANS_RENDERER=%s is not a renderer (software, gpu3)", r);
+			return EXIT_FAILURE;
+		}
+	}
+#else
+	// A build without gpu3 must SAY that gpu3 is unavailable. Ignoring the
+	// request would be a silent fallback to the software renderer, which is
+	// the one thing this phase is not allowed to do.
+	if (const char *r = getenv("SIMUTRANS_RENDERER")) {
+		if (strcmp(r, "gpu3") == 0) {
+			dbg->error("simu_main()", "SIMUTRANS_RENDERER=gpu3, but this build has no GPU renderer"
+			                          " (it is only compiled for BACKEND=sdl3)");
+			return EXIT_FAILURE;
+		}
+	}
+#endif
+
 	gfx = simgraph_select(preferred_renderer_type);
 
 	DBG_MESSAGE("simu_main()", "simgraph_init disp_width=%d, disp_height=%d, fullscreen=%d", disp_width, disp_height, fullscreen);
@@ -1214,6 +1243,16 @@ int simu_main(int argc, char** argv)
 	DBG_DEBUG("simmain", "Loading paksets took %u ms", pakload_time);
 #endif
 	skinverwaltung_t::save_all_skins(); // save pakset default
+
+#ifdef USE_SIMGRAPH_GPU3
+	// Q16b research route: every pakset image is registered by now, and nothing
+	// past this point is reachable without text and a GUI.
+	if (gpu3_scene_requested()) {
+		const int rc = gpu3_scene_main();
+		gfx->exit();
+		return rc;
+	}
+#endif
 
 	// load tool scripts
 	dbg->message("simu_main()","Reading tool scripts ...");
