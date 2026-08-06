@@ -92,6 +92,7 @@ enum simgraph_type_t
 {
 	SIMGRAPH_TYPE_NULL     = 0, // Dummy renderer, used for headless servers
 	SIMGRAPH_TYPE_SOFTWARE = 1, // 16 bit software (CPU) renderer, default
+	SIMGRAPH_TYPE_GPU3     = 2, // Q16b, EXPERIMENTAL: SDL_GPU, SDL3 builds only
 };
 
 
