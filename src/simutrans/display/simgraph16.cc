@@ -4507,8 +4507,178 @@ static inline uint32 get_lowest_set_bit(uint32 val)
  * copies only the changed areas to the screen using the "tile dirty buffer"
  * To get large changes, actually the current and the previous one is used.
  */
+#ifdef Q16A_CAPTURE
+/* ------------------------------------------------------- Q16a capture ----
+ *
+ * RESEARCH ONLY, and compiled out unless Q16A_CAPTURE is defined.
+ *
+ * Dumps the PIXVAL framebuffer just before the platform layer presents it, so
+ * two different platform backends can be compared on what the SOFTWARE
+ * renderer produced rather than on what ended up in a window. It lives here,
+ * in simgraph16, precisely so that both backends run the identical code: a
+ * capture written into simsys_s2 and another into simsys_s3 would be two
+ * implementations, and comparing them would prove nothing about the platform.
+ *
+ * The scene is drawn here too, for the same reason. The intro banner cannot be
+ * compared as it stands - its scroll text advances every 70 ms of wall clock,
+ * so two runs disagree with themselves - and masking a moving region is a
+ * weaker answer than not having one.
+ *
+ *   SIMUTRANS_Q16A_CAPTURE=<frame>   dump on this frame
+ *   SIMUTRANS_Q16A_DIR=<path>        where to write
+ *   SIMUTRANS_Q16A_TAG=<name>        file name stem
+ *   SIMUTRANS_Q16A_SCENE=1           draw the deterministic scene first
+ *   SIMUTRANS_Q16A_IMAGES=<n>        how many pakset images the scene draws
+ */
+static long q16a_frame = 0;
+
+static uint64 q16a_fnv(const PIXVAL *p, size_t n)
+{
+	// Same offset basis as the rest of the research traces, so the numbers are
+	// comparable with the other phases. It is NOT the standard FNV-1a basis.
+	uint64 h = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < n;  i++  ) {
+		h ^= (uint8)(p[i] & 0xFF);  h *= 1099511628211ULL;
+		h ^= (uint8)(p[i] >> 8);    h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+
+/* A scene with no clock in it. Everything below is a pure function of the
+ * width, the height and the pakset - no timers, no mouse, no random, no
+ * simulation state - so the same build must produce the same pixels every run,
+ * and any difference between two platform backends is the platform's. */
+static void q16a_draw_scene(int w, int h)
+{
+	gfx->set_clip_rect( 0, 0, w, h  CLIP_NUM_DEFAULT, false );
+
+	// 1. flat ground, so an untouched pixel is obvious
+	gfx->draw_rect( 0, 0, w, h, 0x18E3, true );
+
+	// 2. a ramp of rectangles: every one a different RGB565 value
+	for(  int i = 0;  i < 32;  i++  ) {
+		const PIXVAL c = (PIXVAL)((i << 11) | ((31 - i) << 6) | (i >> 1));
+		gfx->draw_rect( 4 + i * 12, 4, 10, 40, c, true );
+	}
+
+	// 3. lines at every slope the line drawer has a case for
+	for(  int i = 0;  i < 16;  i++  ) {
+		gfx->draw_line( 8, 60 + i * 4, 8 + i * 24, 60 + i * 9, (PIXVAL)(0xF800 - i * 0x0400) );
+		gfx->draw_line( w - 8, 60 + i * 4, w - 8 - i * 24, 60 + i * 9, (PIXVAL)(0x001F + i * 0x0140) );
+	}
+
+	// 4. text, which pulls in the font raster and the clipping path
+	for(  int i = 0;  i < 6;  i++  ) {
+		gfx->draw_text_clipped( 10, 220 + i * LINESPACE, "Simutrans Q16a deterministic scene 0123456789",
+		                        ALIGN_LEFT, (PIXVAL)(0xFFFF - i * 0x1084), false );
+	}
+
+	// 5. real pakset sprites, which is where the interesting code is. Drawn by
+	//    index in a grid; the same pakset loaded the same way gives the same
+	//    indices, and the count actually drawn is recorded rather than assumed.
+	const char *e = getenv( "SIMUTRANS_Q16A_IMAGES" );
+	const int want = (e && *e) ? atoi( e ) : 240;
+	int drawn = 0;
+	for(  image_id n = 0;  n < anz_images  &&  drawn < want;  n++  ) {
+		const int col = drawn % 24;
+		const int row = drawn / 24;
+		const scr_coord_val x = 8 + col * 32;
+		const scr_coord_val y = 320 + row * 40;
+		if(  y > h - 40  ) { break; }
+		gfx->draw_color_img( n, x, y, 0, false, true  CLIP_NUM_DEFAULT );
+		drawn++;
+	}
+	dbg->message("q16a_scene", "w=%d h=%d images_available=%u images_drawn=%d",
+	             w, h, (unsigned)anz_images, drawn);
+}
+
+
+static void q16a_capture_hook()
+{
+	static int  at_frame = -2;
+	static bool scene = false;
+	if(  at_frame == -2  ) {
+		const char *e = getenv( "SIMUTRANS_Q16A_CAPTURE" );
+		at_frame = (e && *e) ? atoi( e ) : -1;
+		scene    = getenv( "SIMUTRANS_Q16A_SCENE" ) != NULL;
+	}
+	q16a_frame++;
+	if(  at_frame < 0  ||  q16a_frame != at_frame  ||  !textur  ) { return; }
+
+	const int vis_w = disp_actual_width;
+	const int pitch = disp_width;
+	const int hgt   = disp_height;
+
+	if(  scene  ) { q16a_draw_scene( vis_w, hgt ); }
+
+	const char *dir = getenv( "SIMUTRANS_Q16A_DIR" );
+	const char *tag = getenv( "SIMUTRANS_Q16A_TAG" );
+	if(  !dir  ) { dir = "."; }
+	if(  !tag  ) { tag = "capture"; }
+
+	// Visible pixels and alignment padding hashed SEPARATELY. If they were
+	// hashed together, a backend that scribbles in the padding would look like
+	// a backend that draws differently, and the padding is not part of the
+	// picture.
+	uint64 h_vis = 1469598103934665603ULL;
+	uint64 h_pad = 1469598103934665603ULL;
+	long   pad_nonzero = 0;
+	for(  int y = 0;  y < hgt;  y++  ) {
+		const PIXVAL *row = textur + (size_t)y * pitch;
+		h_vis ^= q16a_fnv( row, (size_t)vis_w );
+		h_vis *= 1099511628211ULL;
+		if(  pitch > vis_w  ) {
+			h_pad ^= q16a_fnv( row + vis_w, (size_t)(pitch - vis_w) );
+			h_pad *= 1099511628211ULL;
+			for(  int x = vis_w;  x < pitch;  x++  ) {
+				if(  row[x] != 0  ) { pad_nonzero++; }
+			}
+		}
+	}
+
+	char path[512];
+	sprintf( path, "%s/%s.bin", dir, tag );
+	FILE *f = fopen( path, "wb" );
+	if(  f  ) {
+		// The WHOLE framebuffer, padding included, so the comparison tool can
+		// split it itself and SHA-256 of the file is SHA-256 of the buffer.
+		fwrite( textur, sizeof(PIXVAL), (size_t)pitch * (size_t)hgt, f );
+		fclose( f );
+	}
+	else {
+		dbg->error("q16a_capture", "cannot write %s", path);
+	}
+
+	sprintf( path, "%s/%s.txt", dir, tag );
+	f = fopen( path, "w" );
+	if(  f  ) {
+		fprintf( f, "tag %s\nframe %ld\nwidth %d\nheight %d\npitch_px %d\npitch_bytes %d\n"
+		            "pixval_bytes %d\nvisible_pixels %ld\npadding_pixels %ld\n"
+		            "padding_nonzero %ld\nfnv1a_visible %016llx\nfnv1a_padding %016llx\n"
+		            "images_available %u\nscene %d\n",
+		         tag, q16a_frame, vis_w, hgt, pitch, (int)(pitch * sizeof(PIXVAL)),
+		         (int)sizeof(PIXVAL), (long)vis_w * hgt, (long)(pitch - vis_w) * hgt,
+		         pad_nonzero, (unsigned long long)h_vis, (unsigned long long)h_pad,
+		         (unsigned)anz_images, (int)scene );
+		fclose( f );
+	}
+
+	dbg->message("q16a_capture", "%s frame=%ld %dx%d pitch=%d visible=%016llx padding=%016llx"
+	                             " padding_nonzero=%ld",
+	             tag, q16a_frame, vis_w, hgt, pitch,
+	             (unsigned long long)h_vis, (unsigned long long)h_pad, pad_nonzero);
+}
+#endif
+
+
 static void simgraph16_flush_framebuffer()
 {
+#ifdef Q16A_CAPTURE
+	// Before the software pointer, if this build has one, and before anything
+	// the platform layer does.
+	q16a_capture_hook();
+#endif
 #ifdef USE_SOFTPOINTER
 	ex_ord_update_mx_my();
 
