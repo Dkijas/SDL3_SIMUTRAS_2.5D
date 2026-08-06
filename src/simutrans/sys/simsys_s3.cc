@@ -350,6 +350,58 @@ resolution dr_query_screen_resolution()
 }
 
 
+/* ---- phase timing -----------------------------------------------
+ *
+ * One number for "the frame" hides which layer costs what. These four are
+ * measured separately so the platform's share can be told from the renderer's:
+ * the row copy into the texture, the render, the present, and the whole flush.
+ * Nanosecond clock, and every sample is kept so a median and a p95 can be
+ * reported rather than a mean that one stall can move.
+ */
+#define TIMING_MAX 4096
+struct timing_t {
+	const char *name;
+	uint64      s[TIMING_MAX];
+	int         n;
+	int         overflow;
+};
+static timing_t t_copy    = { "copy",    {}, 0, 0 };
+static timing_t t_render  = { "render",  {}, 0, 0 };
+static timing_t t_present = { "present", {}, 0, 0 };
+static timing_t t_flush   = { "flush",   {}, 0, 0 };
+static bool     timing_on = false;
+
+static void timing_add(timing_t *t, uint64 ns)
+{
+	if(  t->n < TIMING_MAX  ) { t->s[t->n++] = ns; } else { t->overflow++; }
+}
+
+static int timing_cmp(const void *a, const void *b)
+{
+	const uint64 x = *(const uint64 *)a, y = *(const uint64 *)b;
+	return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+static void timing_report(timing_t *t)
+{
+	if(  t->n == 0  ) {
+		dbg->message("s3_timing", "%-8s samples=0", t->name);
+		return;
+	}
+	qsort( t->s, (size_t)t->n, sizeof(uint64), timing_cmp );
+	uint64 sum = 0;
+	for(  int i = 0;  i < t->n;  i++  ) { sum += t->s[i]; }
+	dbg->message("s3_timing", "%-8s samples=%d dropped=%d min=%llu median=%llu mean=%llu"
+	                          " p95=%llu max=%llu (ns)",
+	             t->name, t->n, t->overflow,
+	             (unsigned long long)t->s[0],
+	             (unsigned long long)t->s[t->n / 2],
+	             (unsigned long long)(sum / (uint64)t->n),
+	             (unsigned long long)t->s[(t->n * 95) / 100],
+	             (unsigned long long)t->s[t->n - 1]);
+}
+
+
 /* ---- the resource ledger (§12) ----------------------------------
  *
  * Printed at every interesting boundary. "alive" must reach zero, but only in
@@ -667,6 +719,7 @@ int dr_os_open(const scr_size window_size, sint16 fs)
 	if(  hourglass  ) { simsys_s3_resources.cursors++; simsys_s3_resources.cursors_created++; }
 	if(  blank  )     { simsys_s3_resources.cursors++; simsys_s3_resources.cursors_created++; }
 
+	timing_on     = env_on( "SIMUTRANS_S3_TIMING" );
 	pitch_control = (int)env_num( "SIMUTRANS_S3_PITCH_CONTROL", 0 );
 	if(  pitch_control  ) {
 		dbg->message("s3_control", "pitch control P%d active - the presentation path is"
@@ -781,6 +834,12 @@ void dr_os_close()
 
 	resource_report( "after dr_os_close" );
 	fb_gen_report( "after dr_os_close" );
+	if(  timing_on  ) {
+		timing_report( &t_copy );
+		timing_report( &t_render );
+		timing_report( &t_present );
+		timing_report( &t_flush );
+	}
 	dbg->message("dr_os_close(SDL3)",
 	             "presentation: full=%lu rect=%lu bytes=%llu presents=%lu frames=%ld",
 	             stat_full_updates, stat_rect_updates, stat_bytes_copied, stat_presents, frame_no);
@@ -1627,8 +1686,103 @@ static void quit_driver()
 }
 
 
+/* ---- fullscreen and window states (Q16a cut 4) ------------------
+ *
+ * SIMUTRANS_S3_FULLSCREEN=1 walks the states without anyone touching the
+ * window. Each step reports what SDL actually did, not what was asked for -
+ * the two are allowed to differ, and a window manager that quietly refuses is
+ * exactly what this is looking for.
+ */
+static void window_state_report(const char *when)
+{
+	if(  !window  ) { return; }
+	int lw = 0, lh = 0, pw = 0, ph = 0;
+	SDL_GetWindowSize( window, &lw, &lh );
+	SDL_GetWindowSizeInPixels( window, &pw, &ph );
+	const SDL_WindowFlags fl = SDL_GetWindowFlags( window );
+	const SDL_DisplayID   di = SDL_GetDisplayForWindow( window );
+	const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode( di );
+	const scr_size s = gfx->get_screen_size();
+	dbg->message("s3_window", "%-22s requested=%s effective=%s flags=0x%llX"
+	                          " logical=%dx%d pixels=%dx%d screen=%dx%d display=%u"
+	                          " refresh=%.2f scale=%.2f renderer=%p texture=%p tex_dims=%dx%d"
+	                          " fb=%p pitch=%d bytes=%zu",
+	             when,
+	             fullscreen == WINDOWED ? "windowed" : "borderless",
+	             (fl & SDL_WINDOW_FULLSCREEN) ? "fullscreen" : "windowed",
+	             (unsigned long long)fl, lw, lh, pw, ph, (int)s.w, (int)s.h,
+	             (unsigned)di, dm ? dm->refresh_rate : 0.0f,
+	             SDL_GetWindowDisplayScale( window ),
+	             (void *)renderer, (void *)screen_tx, tex_w_created, tex_h_created,
+	             (void *)framebuffer, fb_pitch, fb_bytes);
+}
+
+
+static int  fs_step = -2;
+static int  fs_wait = 0;
+
+static void fullscreen_driver()
+{
+	if(  fs_step == -2  ) { fs_step = env_on("SIMUTRANS_S3_FULLSCREEN") ? 0 : -1; }
+	if(  fs_step < 0  ||  !window  ) { return; }
+	// Let each transition settle: a fullscreen change is asynchronous and the
+	// resize event that follows it has to be processed first.
+	if(  ++fs_wait < (int)env_num("SIMUTRANS_S3_FULLSCREEN_HOLD", 45)  ) { return; }
+	fs_wait = 0;
+
+	const long ren_before = simsys_s3_resources.renderers_created;
+	const long win_before = simsys_s3_resources.windows_created;
+	const long tex_before = simsys_s3_resources.textures_created;
+
+	switch(  fs_step  ) {
+		case 0: window_state_report( "0 initial windowed" ); break;
+		case 1: dr_toggle_borderless();   window_state_report( "1 after toggle->borderless" ); break;
+		case 2: pattern_report( "in borderless" );
+		        window_state_report( "2 pattern in borderless" ); break;
+		case 3: SDL_SetWindowSize( window, 1024, 768 );
+		        window_state_report( "3 resize while borderless" ); break;
+		case 4: dr_toggle_borderless();   window_state_report( "4 after toggle->windowed" ); break;
+		case 5: { const sint16 was = dr_suspend_fullscreen();
+		          dbg->message("s3_window", "suspend_fullscreen returned %d", (int)was);
+		          window_state_report( "5 after suspend (minimized)" ); break; }
+		case 6: dr_restore_fullscreen( 0 ); window_state_report( "6 after restore" ); break;
+		case 7: dr_toggle_borderless();   window_state_report( "7 borderless again" ); break;
+		case 8: { const sint16 was = dr_suspend_fullscreen();
+		          dbg->message("s3_window", "suspend_fullscreen from borderless returned %d", (int)was);
+		          window_state_report( "8 suspend from borderless" ); break; }
+		case 9: dr_restore_fullscreen( 1 ); window_state_report( "9 restore to borderless" ); break;
+		case 10: pattern_report( "after restore" );
+		         readback_verify( "after fullscreen cycle",
+		                          min((int)gfx->get_screen_size().w, fb_pitch),
+		                          min((int)gfx->get_screen_size().h, fb_height) );
+		         resource_report( "after fullscreen cycle" );
+		         break;
+		case 11: dr_toggle_borderless(); window_state_report( "11 back to windowed" ); break;
+		default:
+			dbg->message("s3_window", "fullscreen walk complete, %s",
+			             "renderer/window recreations are in the resource ledger");
+			pattern_summary();
+			fs_step = -1;
+			{ SDL_Event q; SDL_zero( q ); q.type = SDL_EVENT_QUIT; SDL_PushEvent( &q ); }
+			return;
+	}
+
+	if(  simsys_s3_resources.renderers_created != ren_before  ) {
+		dbg->error("s3_window", "step %d RECREATED THE RENDERER", fs_step);
+	}
+	if(  simsys_s3_resources.windows_created != win_before  ) {
+		dbg->error("s3_window", "step %d RECREATED THE WINDOW", fs_step);
+	}
+	if(  simsys_s3_resources.textures_created != tex_before  ) {
+		dbg->message("s3_window", "step %d recreated the texture (expected on a size change)", fs_step);
+	}
+	fs_step++;
+}
+
+
 void dr_flush()
 {
+	const uint64 t_frame0 = timing_on ? SDL_GetTicksNS() : 0;
 	frame_no++;
 	gfx->flush_framebuffer();
 
@@ -1653,12 +1807,15 @@ void dr_flush()
 	const int cw = min( pw, fb_pitch );
 	const int ch = min( ph, fb_height );
 
-	if(  pattern_control_active()  ) {
+	if(  pattern_control_active()  ||  timing_on  ) {
 		// The pattern must reach the window through the FULL upload path, or the
 		// dirty-tile rectangles would hide a pitch error. The hand-written row
-		// copy is used so the destination pitch is observable and so the pitch
-		// controls have somewhere to act.
+		// copy is used so the destination pitch is observable, so the pitch
+		// controls have somewhere to act, and so the copy can be timed on its
+		// own rather than as part of "the frame".
+		const uint64 t0 = timing_on ? SDL_GetTicksNS() : 0;
 		present_rows( cw, ch );
+		if(  timing_on  ) { timing_add( &t_copy, SDL_GetTicksNS() - t0 ); }
 	}
 	else if(  !use_dirty_tiles  ) {
 		SDL_UpdateTexture( screen_tx, NULL, framebuffer, fb_pitch * (int)sizeof(PIXVAL) );
@@ -1670,7 +1827,9 @@ void dr_flush()
 	// are floats. The source rect is the LOGICAL screen, not the padded pitch,
 	// so the alignment padding never reaches the window.
 	const SDL_FRect src = { 0.0f, 0.0f, (float)cw, (float)ch };
+	const uint64 t_r0 = timing_on ? SDL_GetTicksNS() : 0;
 	SDL_RenderTexture( renderer, screen_tx, &src, NULL );
+	if(  timing_on  ) { timing_add( &t_render, SDL_GetTicksNS() - t_r0 ); }
 
 	if(  pattern_control_active()  &&
 	     (pattern_frames <= 3  ||  rb_force > 0  ||  (pattern_frames % 200) == 0)  ) {
@@ -1679,12 +1838,17 @@ void dr_flush()
 		if(  rb_force > 0  ) { rb_force--; }
 	}
 
+	const uint64 t_p0 = timing_on ? SDL_GetTicksNS() : 0;
 	SDL_RenderPresent( renderer );
+	if(  timing_on  ) { timing_add( &t_present, SDL_GetTicksNS() - t_p0 ); }
 	stat_presents++;
 
 	resize_driver();
 	input_driver();
+	fullscreen_driver();
 	quit_driver();
+
+	if(  timing_on  ) { timing_add( &t_flush, SDL_GetTicksNS() - t_frame0 ); }
 }
 
 
