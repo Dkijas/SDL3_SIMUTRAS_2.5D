@@ -4594,6 +4594,29 @@ static void q16a_draw_scene(int w, int h)
 }
 
 
+/* Q16b addition to the same research-only block.
+ *
+ * Counting flushes from process start does not work for a comparison: the
+ * loading screen flushes an unknown number of times before the scene begins,
+ * and asking the two renderers to capture "flush number 72" would be asking
+ * them to capture two different moments. So the Q16b scene route ARMS the
+ * capture for the next flush instead, and both sides then capture the same
+ * logical frame. The frame-number form still works and is untouched.
+ */
+static bool q16a_armed = false;
+static long q16a_logical_frame = -1;
+
+void q16a_capture_arm(long logical_frame)
+{
+	// The LOGICAL frame is written into the metadata, not the flush count. That
+	// is what lets the comparison tool refuse two captures taken at different
+	// moments - control 20 - while still accepting two renderers that reached
+	// the same moment after a different number of flushes.
+	q16a_armed = true;
+	q16a_logical_frame = logical_frame;
+}
+
+
 static void q16a_capture_hook()
 {
 	static int  at_frame = -2;
@@ -4604,7 +4627,10 @@ static void q16a_capture_hook()
 		scene    = getenv( "SIMUTRANS_Q16A_SCENE" ) != NULL;
 	}
 	q16a_frame++;
-	if(  at_frame < 0  ||  q16a_frame != at_frame  ||  !textur  ) { return; }
+	const bool armed = q16a_armed;
+	q16a_armed = false;
+	if(  (!armed  &&  (at_frame < 0  ||  q16a_frame != at_frame))  ||  !textur  ) { return; }
+	const long report_frame = armed ? q16a_logical_frame : q16a_frame;
 
 	const int vis_w = disp_actual_width;
 	const int pitch = disp_width;
@@ -4657,7 +4683,7 @@ static void q16a_capture_hook()
 		            "pixval_bytes %d\nvisible_pixels %ld\npadding_pixels %ld\n"
 		            "padding_nonzero %ld\nfnv1a_visible %016llx\nfnv1a_padding %016llx\n"
 		            "images_available %u\nscene %d\n",
-		         tag, q16a_frame, vis_w, hgt, pitch, (int)(pitch * sizeof(PIXVAL)),
+		         tag, report_frame, vis_w, hgt, pitch, (int)(pitch * sizeof(PIXVAL)),
 		         (int)sizeof(PIXVAL), (long)vis_w * hgt, (long)(pitch - vis_w) * hgt,
 		         pad_nonzero, (unsigned long long)h_vis, (unsigned long long)h_pad,
 		         (unsigned)anz_images, (int)scene );
@@ -4666,7 +4692,7 @@ static void q16a_capture_hook()
 
 	dbg->message("q16a_capture", "%s frame=%ld %dx%d pitch=%d visible=%016llx padding=%016llx"
 	                             " padding_nonzero=%ld",
-	             tag, q16a_frame, vis_w, hgt, pitch,
+	             tag, report_frame, vis_w, hgt, pitch,
 	             (unsigned long long)h_vis, (unsigned long long)h_pad, pad_nonzero);
 }
 #endif
