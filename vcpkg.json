@@ -6,6 +6,7 @@
         "pthread",
         "zstd",
         "sdl2",
+        "sdl3",
         "zlib"
     ],
 	"builtin-baseline": "c5a15727ee70fddf0296f0d8aafc3f58916fefac"
