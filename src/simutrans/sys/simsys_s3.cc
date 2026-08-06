@@ -1736,6 +1736,11 @@ static uint16 conv_mouse_buttons(SDL_MouseButtonFlags state)
 }
 
 
+/* Where a multi-character text payload lives until Simutrans has read it. Its
+ * address is handed out in sys_event.ptr, so it has to outlive the event. */
+static char textinput[64];
+
+
 /* Names for the log, so a line reads as something other than a hex number. */
 static const char *sdl_event_name(Uint32 t)
 {
@@ -1878,8 +1883,13 @@ static void internal_GetEvents()
 				simsys_s3_unsupported.untranslated_events++;
 				break;
 			}
+			// The system can report the wheel reversed, and then SDL sets
+			// direction to FLIPPED rather than changing the sign. simsys_s2
+			// compensates; without this line SDL3 would scroll the wrong way on
+			// exactly the machines whose users asked for it.
+			const bool is_up = (dy > 0) ^ (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED);
 			sys_event.type    = SIM_MOUSE_BUTTONS;
-			sys_event.code    = dy > 0 ? SIM_MOUSE_WHEELUP : SIM_MOUSE_WHEELDOWN;
+			sys_event.code    = is_up ? SIM_MOUSE_WHEELUP : SIM_MOUSE_WHEELDOWN;
 			sys_event.mx      = SCREEN_TO_TEX_X( (int)event.wheel.mouse_x );
 			sys_event.my      = SCREEN_TO_TEX_Y( (int)event.wheel.mouse_y );
 			sys_event.key_mod = ModifierKeys();
@@ -1968,8 +1978,23 @@ static void internal_GetEvents()
 			const utf8 *const in = (const utf8 *)event.text.text;
 			if(  in  &&  in[0]  ) {
 				const utf32 uc = utf8_decoder_t::decode( in, len );
-				sys_event.type = SIM_KEYBOARD;
-				sys_event.code = (unsigned long)uc;
+				if(  in[len] == 0  ) {
+					// One code point: it travels as a key.
+					sys_event.type = SIM_KEYBOARD;
+					sys_event.code = (unsigned long)uc;
+				}
+				else {
+					// More than one: it travels as a string, exactly as
+					// simsys_s2 does. Without this branch a paste or an IME
+					// commit would silently arrive as its first character only.
+					// The copy is bounded; simsys_s2's strcpy is not.
+					const size_t n = min( strlen( (const char *)in ), lengthof( textinput ) - 1 );
+					memcpy( textinput, in, n );
+					textinput[n] = 0;
+					sys_event.type = SIM_STRING;
+					sys_event.ptr  = (void *)textinput;
+				}
+				sys_event.key_mod = ModifierKeys();
 				if(  log_it  ) {
 					// The whole payload is logged, not just what was consumed:
 					// decode() returns ONE code point, so a multi-character text
@@ -1980,9 +2005,11 @@ static void internal_GetEvents()
 						sprintf( bytes + strlen( bytes ), "%02X ", (unsigned)in[i] );
 					}
 					dbg->message("s3_input", "TEXT_INPUT payload '%s' bytes=[ %s] consumed=%u"
-					                         " first_codepoint=U+%04lX total_bytes=%d",
+					                         " first_codepoint=U+%04lX total_bytes=%d"
+					                         " delivered_as=%s",
 					             (const char *)in, bytes, (unsigned)len,
-					             (unsigned long)uc, (int)strlen( (const char *)in ));
+					             (unsigned long)uc, (int)strlen( (const char *)in ),
+					             sys_event.type == SIM_STRING ? "SIM_STRING" : "SIM_KEYBOARD");
 				}
 			}
 			break;
