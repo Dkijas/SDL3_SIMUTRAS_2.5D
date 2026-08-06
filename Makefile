@@ -23,11 +23,16 @@ HOSTCXX ?=$(CXX)
 
 SDL2_CONFIG      ?= pkg-config sdl2
 #SDL2_CONFIG     ?= sdl2-config
+# Q16a, EXPERIMENTAL: SDL3 as the platform layer with the existing software
+# renderer. SDL3 dropped sdl3-config, so pkg-config is the only spelling.
+SDL3_CONFIG      ?= pkg-config sdl3
 FREETYPE_CONFIG  ?= pkg-config freetype2
 # FREETYPE_CONFIG ?= freetype-config
 FONTCONFIG_CONFIG  ?= pkg-config fontconfig
 
-BACKENDS  := gdi sdl2 mixer_sdl2 posix
+# sdl3 is listed last of the graphical backends on purpose: nothing here picks a
+# default from this list, but anyone reading it should see the order of intent.
+BACKENDS  := gdi sdl2 mixer_sdl2 sdl3 posix
 OSTYPES   := amiga freebsd haiku linux mac mingw openbsd
 
 
@@ -63,6 +68,9 @@ ifdef MULTI_THREAD
         LDFLAGS += -lpthread
       endif
       ifeq ($(BACKEND),mixer_sdl2)
+        LDFLAGS += -lpthread
+      endif
+      ifeq ($(BACKEND),sdl3)
         LDFLAGS += -lpthread
       endif
     endif
@@ -702,6 +710,47 @@ ifeq ($(BACKEND),sdl2)
     ifeq ($(shell expr $(STATIC) \>= 1), 1)
       ifeq ($(OSTYPE),mingw)
         SDL_LDFLAGS = $(shell $(SDL2_CONFIG) --static --libs)
+      endif
+    endif
+  endif
+  CFLAGS += $(SDL_CFLAGS)
+  LIBS   += $(SDL_LDFLAGS)
+endif
+
+# Q16a, EXPERIMENTAL. Deliberately NOT a copy of the sdl2 block: this backend
+# uses SDL for the platform layer only, so sound, MIDI and the clipboard stay on
+# the same native code the gdi backend uses. sdl3_sound.cc does not exist and is
+# not part of Q16a.
+ifeq ($(BACKEND),sdl3)
+  SOURCES += src/simutrans/sys/simsys_s3.cc
+  ifeq ($(OSTYPE),mingw)
+    SOURCES += src/simutrans/sound/win32_sound_xa.cc
+    LDFLAGS += -lxaudio2_8
+    ifneq ($(shell expr $(USE_FLUIDSYNTH_MIDI) \>= 1), 1)
+      SOURCES += src/simutrans/music/w32_midi.cc
+    endif
+  else
+    SOURCES += src/simutrans/sound/no_sound.cc
+    ifneq ($(shell expr $(USE_FLUIDSYNTH_MIDI) \>= 1), 1)
+      SOURCES += src/simutrans/music/no_midi.cc
+    endif
+  endif
+
+  ifeq ($(SDL3_CONFIG),)
+    ifeq ($(OSTYPE),mac)
+      SDL_CFLAGS  := -F /Library/Frameworks -I/Library/Frameworks/SDL3.framework/Headers
+      SDL_LDFLAGS := -framework SDL3 -F /Library/Frameworks -I /Library/Frameworks/SDL3.framework/Headers
+    else
+      # SDL3 has no SDL_main library to link and no main() macro to define.
+      SDL_CFLAGS  := -I$(MINGDIR)/include/SDL3
+      SDL_LDFLAGS := -lSDL3
+    endif
+  else
+    SDL_CFLAGS    := $(shell $(SDL3_CONFIG) --cflags)
+    SDL_LDFLAGS   := $(DYNAMICSTART) $(shell $(SDL3_CONFIG) --libs) $(DYNAMICEND)
+    ifeq ($(shell expr $(STATIC) \>= 1), 1)
+      ifeq ($(OSTYPE),mingw)
+        SDL_LDFLAGS = $(shell $(SDL3_CONFIG) --static --libs)
       endif
     endif
   endif
