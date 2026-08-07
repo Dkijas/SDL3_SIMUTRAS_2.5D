@@ -42,7 +42,7 @@ struct gpu3_shader_entry_t {
 
 #define GPU3_SHADER_COMPILER      "dxcompiler.dll: 1.9(5402-0d3ee6b5)(1.9.0.5402) - 1.9.0.5402 (0d3ee6b55-dirty)"
 #define GPU3_SHADER_BUILD_COMMAND "dxc -T <profile> -E <entry> [-spirv] -Fo <out> <src>"
-#define GPU3_SHADER_COUNT         8
+#define GPU3_SHADER_COUNT         10
 
 static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	{ "fullscreen.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "fullscreen.vert.hlsl",
@@ -61,7 +61,7 @@ static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	  "fe63af76e887cc58c312e51186830ff537718fe92387945ab5f3546960a763c6",
 	  4172u, 1716u },
 	{ "text.frag", GPU3_STAGE_FRAGMENT, "main", "ps_6_0", "text.frag.hlsl",
-	  "318b5ac096a6262c507df48eb61484469ab3c5c9d4f3fcfc3cc6b4eaa4393126",
+	  "22daa6efe2f6b3adb9e0daa57c152ae6c50f41c54f1ddaad7150b9b2ad1b344f",
 	  "e0020caf25dcaad5d9b8f4bcf1f1c24fa9016d88b4fe2f882d82805b8cce0316",
 	  "e1faaae51ec90a850a4c8ef1e988b17dc452195321c43c0c2f0de9f5e6a90b93",
 	  4584u, 4472u },
@@ -76,7 +76,7 @@ static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	  "7bfccf4773d49599403b6c6f773ebed1245c472268108a00c7c178416ef04781",
 	  3740u, 1736u },
 	{ "sprite_batch.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "sprite_batch.vert.hlsl",
-	  "b5f57c5de75eb56a1be1741ce414ca3cfe636e87496aff05b70a4234f94bc4ce",
+	  "09728c9beda53c1a4709f2904fad16a2cbacdc559ef402b8accc14dcd759407a",
 	  "73b70b0cf1cba40d6e05e9ec56c852f8615c5fac12cb94045d33500859bf8bde",
 	  "36b84d9811d003492a7b7f1ec5ba10204503262a892b3736eafda9a46a738828",
 	  4260u, 1372u },
@@ -85,6 +85,16 @@ static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	  "5da22a8569e037277aa9018204440d5e694cf81f7b94012a7d51d10bdbb20a75",
 	  "761b665cb367a642b54464fc786dcb75449bc0bb2f45f2fe39e044c6443af2cc",
 	  7616u, 16364u },
+	{ "text_batch.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "text_batch.vert.hlsl",
+	  "3e5ff96b8d274210a029fdc441a3e70855df965797f65890d4deb473c18661de",
+	  "73b70b0cf1cba40d6e05e9ec56c852f8615c5fac12cb94045d33500859bf8bde",
+	  "36b84d9811d003492a7b7f1ec5ba10204503262a892b3736eafda9a46a738828",
+	  4260u, 1372u },
+	{ "text_batch.frag", GPU3_STAGE_FRAGMENT, "main_batch", "ps_6_0", "text.frag.hlsl",
+	  "22daa6efe2f6b3adb9e0daa57c152ae6c50f41c54f1ddaad7150b9b2ad1b344f",
+	  "a1684abc0455fd058a756f7f14cf1637ef929f64451d8636803600671b8a3775",
+	  "dc983e9c01e019721d2ea5aa5c31effb66a2e2f65f91ad69a0bff356388fe33a",
+	  4916u, 3888u },
 };
 
 
