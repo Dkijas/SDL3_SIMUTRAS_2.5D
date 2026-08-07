@@ -1888,6 +1888,23 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 	// draw_stretch_map changes the clip in the middle of drawing a window.
 	prim_clip_changes++;
 	gpu3_flush_batch( GPU3_FLUSH_CLIP );
+	/*
+	 * Control 12: capture the clip one call late. Every command records the
+	 * PREVIOUS clip rectangle instead of its own, which is exactly the mistake a
+	 * deferred renderer invites - reading the clip when the draw happens rather
+	 * than when it was asked for. The rectangle is right, just one draw stale,
+	 * which is why nothing about the counters moves.
+	 */
+	if(  gpu3_control() == GPU3_CTL_U_CLIP_LATE  ) {
+		static bool have = false;
+		static scr_coord_val px, py, pw, ph;
+		static bool pfit = false;
+		const scr_coord_val nx = x, ny = y, nw = w, nh = h;
+		const bool nfit = fit;
+		if(  !have  ) { have = true; px = nx; py = ny; pw = nw; ph = nh; pfit = nfit; return; }
+		x = px; y = py; w = pw; h = ph; fit = pfit;
+		px = nx; py = ny; pw = nw; ph = nh; pfit = nfit;
+	}
 	if(  !fit  ) {
 		clip_rect.x = max( 0, x );
 		clip_rect.y = max( 0, y );
@@ -1910,14 +1927,41 @@ static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF_NOUSE0)
 	return clip_rect;
 }
 
-static clip_dimension clip_stack[8];
-static int clip_sp = 0;
+/*
+ * Q21 §26. This was an eight-deep stack that INTERSECTED on push, and it was
+ * wrong in both halves. trunk does not have a stack at all:
+ *
+ *   push   assert(!swap_active); save the current rect; REPLACE it with the
+ *          parameters - set_clip_rect(..., fit = FALSE), not an intersection;
+ *   swap   exchange the live rect with the saved one;
+ *   pop    put the saved one back and clear the flag.
+ *
+ * One slot, one boolean, and a second push is an assertion rather than a deeper
+ * stack. Five phases went by without noticing because no scene had ever called
+ * these three - Q20 listed all three as UNTESTED and said the clip stack was the
+ * highest-risk kind left on the list, which turned out to be exactly right.
+ *
+ * The divergence shows the moment a pushed rectangle is not contained in the
+ * live one: trunk widens the clip, this file used to narrow it. Nothing in the
+ * GUI happens to do that, which is why the pictures agreed until a scene asked
+ * the question on purpose.
+ */
+static clip_dimension clip_rect_swap;
+static bool clip_swap_active = false;
 
 static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_push_clip_rect );
-	if(  clip_sp < 8  ) { clip_stack[clip_sp++] = clip_rect; }
-	gpu3_set_clip_rect( x, y, w, h  CLIP_NUM_DEFAULT, true );
+	assert( !clip_swap_active );
+	clip_rect_swap = clip_rect;
+	clip_swap_active = true;
+	// Control 14: save the old rectangle and then do not apply the new one.
+	// Everything drawn inside the push keeps the wrong clip, and under a
+	// scheduler that captures the clip at record time that is the failure nobody
+	// would look for here - it looks like a drawing bug three functions away.
+	if(  gpu3_control() == GPU3_CTL_U_PUSH_NO_APPLY  ) { return; }
+	// fit = FALSE. trunk REPLACES the clip rectangle here; it does not intersect.
+	gpu3_set_clip_rect( x, y, w, h  CLIP_NUM_DEFAULT, false );
 }
 
 static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
@@ -1925,10 +1969,13 @@ static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
 	note( CB_swap_clip_rect );
 	prim_clip_changes++;
 	gpu3_flush_batch( GPU3_FLUSH_CLIP );
-	if(  clip_sp > 0  ) {
+	if(  clip_swap_active  ) {
 		const clip_dimension t = clip_rect;
-		clip_rect = clip_stack[clip_sp - 1];
-		clip_stack[clip_sp - 1] = t;
+		clip_rect = clip_rect_swap;
+		// Control 16: swap one way and not back. trunk's swap is an exchange, so a
+		// second call has to undo the first; this one loses the live rectangle
+		// instead, and every later swap returns the same thing.
+		if(  gpu3_control() != GPU3_CTL_U_SWAP_WRONG  ) { clip_rect_swap = t; }
 	}
 }
 
@@ -1937,7 +1984,14 @@ static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
 	note( CB_pop_clip_rect );
 	prim_clip_changes++;
 	gpu3_flush_batch( GPU3_FLUSH_CLIP );
-	if(  clip_sp > 0  ) { clip_rect = clip_stack[--clip_sp]; }
+	// Control 15: clear the flag but keep the live rectangle. Nothing underflows
+	// and nothing warns; what is wrong is only which rectangle is in force, for
+	// everything drawn after the pop.
+	if(  gpu3_control() == GPU3_CTL_U_POP_WRONG  ) { clip_swap_active = false; return; }
+	if(  clip_swap_active  ) {
+		clip_rect = clip_rect_swap;
+		clip_swap_active = false;
+	}
 }
 
 
@@ -2936,6 +2990,41 @@ static void gpu3_report()
 
 	gpu3_report_text_batch();
 
+	/*
+	 * Q21 §38. The four things the phases before this one all called a "flush",
+	 * printed apart. A run closing, a batch break, a render-pass break and a
+	 * submit have four different costs, and one number for all four is how that
+	 * stayed invisible for three phases.
+	 */
+	dbg->message( "gpu3_report", "unified: runs=%ld draws=%ld passes=%ld pass_breaks=%ld"
+	              " (snapshot=%ld legacy=%ld frame=%ld target=%ld)"
+	              " pipeline_switches_in_pass=%ld snapshots=%ld/%ld/%ld/%ld texels=%llu"
+	              " executions=%ld sched_high_water=%ld barriers=%ld",
+	              s->u_runs, s->u_draws, s->u_passes, s->u_pass_breaks,
+	              s->u_pass_break_snapshot, s->u_pass_break_legacy,
+	              s->u_pass_break_frame, s->u_pass_break_target,
+	              s->u_pipeline_switches,
+	              s->u_snap_created, s->u_snap_reused,
+	              s->u_snap_inval_write, s->u_snap_inval_bounds,
+	              (unsigned long long)s->u_snap_texels,
+	              s->u_executions, s->u_sched_high_water, s->u_barriers );
+
+	/*
+	 * §40 asks legacy and unified to be compared on the same field, so the
+	 * "inter-resource" line is printed on BOTH paths and means the same thing on
+	 * both: a batch that ended because a different KIND of thing arrived, not
+	 * because anything depended on anything.
+	 */
+	dbg->message( "gpu3_report", "inter-resource cuts: sprite_by_text=%ld sprite_by_prim=%ld"
+	              " text_by_sprite=%ld text_by_prim=%ld prim_by_sprite=%ld prim_by_text=%ld total=%ld",
+	              s->sb_flush_text, s->sb_flush_prim,
+	              s->tb_flush_sprite, s->tb_flush_prim,
+	              s->pr_flush_sprite, s->pr_flush_text,
+	              s->sb_flush_text + s->sb_flush_prim + s->tb_flush_sprite
+	              + s->tb_flush_prim + s->pr_flush_sprite + s->pr_flush_text );
+
+	gpu3_report_commands();
+
 	// §26. The text counters, separate from the sprite ones. The three
 	// "reuploads by" are the point of the whole cache design and are printed
 	// even when they are zero - a counter that only appears when it is non-zero
@@ -3508,6 +3597,242 @@ static void gpu3_q19_sprite_block(int sw, int sh, int count)
 
 
 /* ======================================================================= */
+/* Q21: the interleaved scene, and the clip stack                          */
+/* ======================================================================= */
+
+/*
+ * §34. Sprite, text, sprite, text, solid, sprite, text, solid - and the whole
+ * question of the phase is whether those eight have to become eight separate
+ * trips to the GPU. So the scene exists in five variants, and the variant is
+ * WHERE the rectangles are, never what is drawn:
+ *
+ *   nooverlap  every command in its own cell. The ideal case: the type changes
+ *              eight times and nothing depends on anything
+ *   waw        overlapping writers only - sprites and rectangles on top of each
+ *              other. Order matters, dependencies do not
+ *   raw        a panel, then a label ON the panel, repeatedly. Every label is a
+ *              real read-after-write and no scheduler can remove it
+ *   war        a label, then a rectangle over where it was. The reverse, and
+ *              the one that decides whether a snapshot may be reused
+ *   mixed      all four, interleaved
+ *
+ * Keeping the drawn things identical across the five is the point: if the
+ * pictures differ only where the phase says they should, the difference is the
+ * dependency structure and not the content.
+ */
+static void gpu3_q21_block(int sw, int sh, int count, int mode)
+{
+	if(  q19_n_img <= 0  ) { return; }
+	const PIXVAL cols[6] = {
+		gfx->palette_lookup( COL_WHITE ), gfx->palette_lookup( COL_RED ),
+		gfx->palette_lookup( COL_YELLOW ), gfx->palette_lookup( COL_GREY4 ),
+		gfx->palette_lookup( COL_BLUE ), gfx->palette_lookup( COL_GREEN )
+	};
+	static const char *const q21_str[4] = { "Q21", "label", "0123", "ab" };
+
+	const int cw = 84, ch = 26;
+	const int per_row = max( 1, (sw - 16) / cw );
+	const int rows    = max( 1, (sh - 150) / ch );
+
+	for(  int i = 0;  i < count;  i++  ) {
+		const int cell = i % (per_row * rows);
+		const int cx = 8 + (cell % per_row) * cw;
+		const int cy = 8 + (cell / per_row) * ch;
+		const int kind = i & 3;
+		const image_id im = q19_img[i % q19_n_img];
+		const char *s = q21_str[i & 3];
+
+		int m = mode;
+		if(  mode == 4  ) { m = (i / 8) & 3; }   // mixed: rotate every eight
+
+		switch(  m  ) {
+			case 0:
+				// Disjoint by construction: three lanes inside the cell, and the
+				// cell is wide enough that a 16-pixel sprite, a short string and a
+				// small rectangle never touch.
+				if(       kind == 0  ) { gfx->draw_color_img( im, cx, cy, 0, true, false  CLIP_NUM_DEFAULT ); }
+				else if(  kind == 1  ) { gfx->draw_text_clipped( cx + 22, cy + 2, s, ALIGN_LEFT, cols[i % 6], true ); }
+				else if(  kind == 2  ) { gfx->draw_rect_clipped( cx + 64, cy + 4, 14, 10, cols[(i + 2) % 6], false  CLIP_NUM_DEFAULT ); }
+				else                   { gfx->draw_color_img( im, cx + 4, cy + 12, 0, true, false  CLIP_NUM_DEFAULT ); }
+				break;
+
+			case 1:
+				// Writers only, stacked. A sprite over a rectangle over a sprite:
+				// the last one has to win, and nothing has to be materialised for
+				// that to be true.
+				gfx->draw_rect_clipped( cx + 2, cy + 2, 40, 18, cols[i % 6], false  CLIP_NUM_DEFAULT );
+				gfx->draw_color_img( im, cx + 6, cy + 4, 0, true, false  CLIP_NUM_DEFAULT );
+				gfx->draw_rect_clipped( cx + 10, cy + 6, 20, 10, cols[(i + 3) % 6], false  CLIP_NUM_DEFAULT );
+				break;
+
+			case 2:
+				// The panel-and-label shape a real GUI is made of. Every label reads
+				// the panel underneath it.
+				gfx->draw_rect_clipped( cx + 2, cy + 2, 74, 20, cols[3], false  CLIP_NUM_DEFAULT );
+				gfx->draw_text_clipped( cx + 4, cy + 4, s, ALIGN_LEFT, cols[i % 3], true );
+				break;
+
+			case 3:
+				// The reverse: the reader first, then a writer over the same pixels.
+				// A snapshot taken for the label must not be reused after this.
+				gfx->draw_text_clipped( cx + 4, cy + 4, s, ALIGN_LEFT, cols[i % 3], true );
+				gfx->draw_rect_clipped( cx + 2, cy + 2, 30, 10, cols[(i + 1) % 6], false  CLIP_NUM_DEFAULT );
+				gfx->draw_text_clipped( cx + 40, cy + 4, s, ALIGN_LEFT, cols[(i + 2) % 3], true );
+				break;
+		}
+	}
+
+	/*
+	 * §45: the clip stack, drawn rather than only called. Q20 left
+	 * push/pop/swap_clip_rect UNTESTED because no scene had ever used them - five
+	 * phases of scenes that all set the clip rectangle directly. Under a
+	 * scheduler that captures the clip at record time and draws later, that is
+	 * the single most dangerous gap on the list.
+	 */
+	const int gy = sh - 130;
+	gfx->set_clip_rect( 20, gy, 200, 40  CLIP_NUM_DEFAULT, false );
+	/*
+	 * ONE push, because that is what trunk supports: its clip stack is one saved
+	 * rectangle and a boolean, and a second push is an assert. The first version
+	 * of this scene nested two and produced 720 differing pixels against the
+	 * software renderer - which was not a scheduling bug but this file's clip
+	 * stack being an eight-deep intersecting one. See gpu3_push_clip_rect.
+	 *
+	 * The pushed rectangle deliberately is NOT contained in the live one. That is
+	 * the case where "replace" and "intersect" disagree, and a scene that pushed
+	 * a smaller rectangle every time would never have found the difference.
+	 */
+	gfx->push_clip_rect( 60, gy + 10, 300, 20  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( 0, gy - 10, sw, 60, cols[4], false  CLIP_NUM_DEFAULT );   // A: the pushed clip
+	gfx->draw_text_clipped( 24, gy + 12, "clip stack", ALIGN_LEFT, cols[0], true );   // A: text under it
+	gfx->draw_color_img( q19_img[0], 70, gy + 8, 0, true, false  CLIP_NUM_DEFAULT );  // A: a sprite too
+	gfx->swap_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	gfx->draw_rect_clipped( 0, gy + 4, sw, 12, cols[1], false  CLIP_NUM_DEFAULT );    // B: the saved one
+	gfx->draw_text_clipped( 24, gy + 24, "after swap", ALIGN_LEFT, cols[2], true );   // B
+	gfx->swap_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	gfx->draw_rect_clipped( 100, gy + 14, 300, 12, cols[3], false  CLIP_NUM_DEFAULT );// C: the pushed one again
+	gfx->pop_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	gfx->draw_rect_clipped( 0, gy + 4, sw, 12, cols[5], false  CLIP_NUM_DEFAULT );    // D: back to the outer
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	/*
+	 * §29/§30. A target replacement while commands are pending, at the SAME size
+	 * so the capture stays comparable. It is the only way this harness can reach
+	 * the case headlessly - a real resize needs a window event - and it exercises
+	 * exactly what the two controls are about: whether the list is materialised
+	 * before the target it draws into is thrown away. Twice in a row is the
+	 * shape a fullscreen transition has.
+	 */
+	if(  const char *rz = getenv( "SIMUTRANS_Q21_RESIZE" )  ) {
+		gpu3_resize( gpu3_target_width(), gpu3_target_height() );
+		if(  *rz == '2'  ) { gpu3_resize( gpu3_target_width(), gpu3_target_height() ); }
+		gfx->draw_rect_clipped( 200, sh - 100, 80, 16, cols[2], false  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped( 202, sh - 98, "after", ALIGN_LEFT, cols[0], true );
+	}
+
+	/*
+	 * §43. A day/night change in the MIDDLE of a frame, in its own variant
+	 * because it is a known limitation rather than a supported case: the palette
+	 * is a resource, not a rectangle, and getting it to land in order needs a
+	 * submit boundary this frame model cannot give it. Q19 measured 360 pixels
+	 * and took the call out of its scene; this puts it back where it can be
+	 * measured on purpose instead of by accident.
+	 */
+	if(  getenv( "SIMUTRANS_Q21_DAYNIGHT" )  ) {
+		gfx->draw_color_img( q19_img[2], 600, 40, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->set_daynight_level( 4 );
+		gfx->draw_color_img( q19_img[2], 600, 70, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped( 600, 100, "night", ALIGN_LEFT, cols[0], true );
+		gfx->set_daynight_level( 0 );
+	}
+
+	/*
+	 * A tint and a draw_array, so the two kinds that cannot join a run are
+	 * exercised in the middle of a frame that has runs open. §22 and §23.
+	 */
+	static PIXVAL blk[16 * 8];
+	for(  int k = 0;  k < 16 * 8;  k++  ) { blk[k] = (PIXVAL)(0x0821 * (k % 31)); }
+	/*
+	 * A label directly ON an icon. It is the one interleave a real GUI does NOT
+	 * do - sound_frame_t puts its labels BESIDE its icons - and without it the
+	 * control that lets a sprite stay pending under a text has nothing to break:
+	 * it reported zero differing pixels while working perfectly, on the window
+	 * and on the synthetic scene both.
+	 */
+	gfx->draw_color_img( q19_img[0], 250, sh - 62, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped( 250, sh - 60, "on icon", ALIGN_LEFT, cols[0], true );
+
+	gfx->draw_rect_clipped( 420, sh - 60, 60, 20, cols[3], false  CLIP_NUM_DEFAULT );
+	gfx->tint_rect( 424, sh - 56, 52, 12, cols[1], 50 );
+	gfx->draw_array( 500, sh - 60, 16, 8, blk );
+	gfx->draw_text_clipped( 420, sh - 58, "tinted", ALIGN_LEFT, cols[0], true );
+	gfx->draw_rect_clipped( 540, sh - 60, 60, 20, cols[2], false  CLIP_NUM_DEFAULT );
+}
+
+
+/*
+ * §26. The clip stack, checked by VALUE and not by picture.
+ *
+ * Q20 turned four UNTESTED callbacks into four with evidence behind them by
+ * calling them on both renderers and diffing the returned values. These three
+ * return nothing at all - they mutate state - so what gets printed is the state
+ * itself, before and after each operation. A clip stack that is wrong by one
+ * pixel mis-clips everything after it and looks like a drawing bug somewhere
+ * else entirely, which is exactly why a picture is not enough.
+ */
+static void gpu3_q21_probe_clip_stack(int sw, int sh)
+{
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	clip_dimension c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	dbg->message( "q21_clip", "start                    %d,%d..%d,%d w=%d h=%d", c.x, c.y, c.xx, c.yy, c.w, c.h );
+
+	/*
+	 * Four push/swap/swap/pop cycles, never nested - trunk asserts on a nested
+	 * push and this probe is here to compare the two renderers, not to find out
+	 * what an assertion does in a release build.
+	 *
+	 * The four rectangles are chosen so that each says something different:
+	 * contained, overlapping, disjoint, and larger than the live one. The last
+	 * two are the ones that separate "replace" from "intersect", and they are the
+	 * reason this probe found anything at all.
+	 */
+	static const int px[4][4] = {
+		{  40,  40, 100,  30 },   // contained in the live rectangle
+		{  20,  30, 200,  40 },   // overlapping it
+		{ 400, 300,  60,  20 },   // disjoint from it
+		{ -10, -10, 900, 900 }    // larger than it, and off two edges
+	};
+	for(  int i = 0;  i < 4;  i++  ) {
+		gfx->set_clip_rect( 30, 35, 150, 35  CLIP_NUM_DEFAULT, false );
+		c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		dbg->message( "q21_clip", "%d live                   %d,%d..%d,%d w=%d h=%d", i, c.x, c.y, c.xx, c.yy, c.w, c.h );
+		gfx->push_clip_rect( px[i][0], px[i][1], px[i][2], px[i][3]  CLIP_NUM_DEFAULT );
+		c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		dbg->message( "q21_clip", "%d push %4d,%4d %3dx%3d %d,%d..%d,%d w=%d h=%d",
+		              i, px[i][0], px[i][1], px[i][2], px[i][3], c.x, c.y, c.xx, c.yy, c.w, c.h );
+		gfx->swap_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		dbg->message( "q21_clip", "%d swap                   %d,%d..%d,%d w=%d h=%d", i, c.x, c.y, c.xx, c.yy, c.w, c.h );
+		gfx->swap_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		dbg->message( "q21_clip", "%d swap back              %d,%d..%d,%d w=%d h=%d", i, c.x, c.y, c.xx, c.yy, c.w, c.h );
+		gfx->pop_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+		dbg->message( "q21_clip", "%d pop                    %d,%d..%d,%d w=%d h=%d", i, c.x, c.y, c.xx, c.yy, c.w, c.h );
+	}
+	// A pop with nothing pushed. Both renderers guard it; a renderer that did not
+	// would take the rest of the frame with it.
+	gfx->pop_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	dbg->message( "q21_clip", "pop with nothing pushed  %d,%d..%d,%d w=%d h=%d", c.x, c.y, c.xx, c.yy, c.w, c.h );
+	// A swap with nothing pushed, for the same reason.
+	gfx->swap_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	c = gfx->get_clip_rect( CLIP_NUM_DEFAULT_VALUE );
+	dbg->message( "q21_clip", "swap with nothing pushed %d,%d..%d,%d w=%d h=%d", c.x, c.y, c.xx, c.yy, c.w, c.h );
+}
+
+
+/* ======================================================================= */
 /* Q18: the controlled primitive scene                                     */
 /* ======================================================================= */
 
@@ -3972,6 +4297,23 @@ int gpu3_scene_main()
 	// so 10 / 100 / 1 000 are the same scene three times.
 	const bool q20_strings = q18 != NULL  &&  strcmp( q18, "strings" ) == 0;
 	const long q20_count = (e = getenv( "SIMUTRANS_Q20_STRINGS" )) && *e ? atol( e ) : 100;
+	// Q21 §34. "interleaved" is the scheduler's scene; the variant says where the
+	// rectangles are and the count says how many, and neither changes what is
+	// drawn - see gpu3_q21_block.
+	const bool q21_inter = q18 != NULL  &&  strcmp( q18, "interleaved" ) == 0;
+	const long q21_count = (e = getenv( "SIMUTRANS_Q21_COMMANDS" )) && *e ? atol( e ) : 100;
+	int q21_mode = 4;
+	if(  (e = getenv( "SIMUTRANS_Q21_MODE" )) != NULL  &&  *e  ) {
+		if(       strcmp( e, "nooverlap" ) == 0  ) { q21_mode = 0; }
+		else if(  strcmp( e, "waw" ) == 0        ) { q21_mode = 1; }
+		else if(  strcmp( e, "raw" ) == 0        ) { q21_mode = 2; }
+		else if(  strcmp( e, "war" ) == 0        ) { q21_mode = 3; }
+		else if(  strcmp( e, "mixed" ) == 0      ) { q21_mode = 4; }
+		else {
+			dbg->error( "gpu3_scene", "SIMUTRANS_Q21_MODE=%s is not nooverlap/waw/raw/war/mixed", e );
+			return EXIT_FAILURE;
+		}
+	}
 	const long q18_click  = (e = getenv( "SIMUTRANS_Q18_CLICK" )) ? atol( e ) : -1;
 	const long q18_cycle  = (e = getenv( "SIMUTRANS_Q18_CYCLE" )) ? atol( e ) : 0;
 	long q18_cycles_done = 0;
@@ -4220,6 +4562,11 @@ int gpu3_scene_main()
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q20_text_block( screen.w, screen.h, (int)q20_count );
 			if(  f == 1  &&  getenv( "SIMUTRANS_Q20_PROBE" )  ) { gpu3_q20_probe_callbacks(); }
+		}
+		if(  q21_inter  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q21_block( screen.w, screen.h, (int)q21_count, q21_mode );
+			if(  f == 1  &&  getenv( "SIMUTRANS_Q21_PROBE" )  ) { gpu3_q21_probe_clip_stack( screen.w, screen.h ); }
 		}
 		if(  q17_loading  ) {
 			// The real route. loadingscreen_t draws AND flushes on its own, so
