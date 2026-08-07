@@ -57,6 +57,8 @@ compile_one "$VS_PROFILE" "$SRC/fullscreen.vert.hlsl" fullscreen.vert VERTEX
 compile_one "$PS_PROFILE" "$SRC/sprite.frag.hlsl"     sprite.frag     FRAGMENT
 compile_one "$PS_PROFILE" "$SRC/present.frag.hlsl"    present.frag    FRAGMENT
 compile_one "$PS_PROFILE" "$SRC/text.frag.hlsl"       text.frag       FRAGMENT
+compile_one "$VS_PROFILE" "$SRC/solid.vert.hlsl"      solid.vert      VERTEX
+compile_one "$PS_PROFILE" "$SRC/solid.frag.hlsl"      solid.frag      FRAGMENT
 
 # Negative control 18 needs a shader that differs between the two backends while
 # claiming to be the same one. Built from the SAME source with a define, so the
@@ -68,6 +70,10 @@ echo "--- sprite-stale.frag (negative control 5/18)"
 echo "--- text-stale.frag (Q17 negative control 17)"
 "$DXC" -T "$PS_PROFILE" -E main -D Q17_TEXT_STALE=1 -Fo "$OUT/text-stale.frag.dxil" "$SRC/text.frag.hlsl"
 "$DXC" -T "$PS_PROFILE" -E main -D Q17_TEXT_STALE=1 -spirv -Fo "$OUT/text-stale.frag.spv" "$SRC/text.frag.hlsl"
+
+echo "--- solid-stale.frag (Q18 negative control 22)"
+"$DXC" -T "$PS_PROFILE" -E main -D Q18_SOLID_STALE=1 -Fo "$OUT/solid-stale.frag.dxil" "$SRC/solid.frag.hlsl"
+"$DXC" -T "$PS_PROFILE" -E main -D Q18_SOLID_STALE=1 -spirv -Fo "$OUT/solid-stale.frag.spv" "$SRC/solid.frag.hlsl"
 
 if command -v spirv-val.exe >/dev/null 2>&1 || command -v spirv-val >/dev/null 2>&1; then
 	SPIRV_VAL=$(command -v spirv-val.exe 2>/dev/null || command -v spirv-val)
