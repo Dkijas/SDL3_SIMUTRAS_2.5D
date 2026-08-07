@@ -66,6 +66,9 @@ struct gpu3_text_t {
 	PIXVAL          up_colour;
 	int             up_x, up_y;
 	int             up_clip[4];
+	/// Q20: where the coverage lives when the batch path is in force. tex stays
+	/// NULL then - the page belongs to the atlas, not to the entry.
+	int             page, ax, ay;
 };
 
 
@@ -178,6 +181,55 @@ static SDL_GPUTexture *g_atlas[GPU3_ATLAS_MAX_PAGES];
 static int  g_atlas_size = 0;
 static gpu3_sprite_path_t g_sprite_path = GPU3_SPRITE_ATLAS;
 
+/*
+ * Q20: the coverage atlas and the text batch.
+ *
+ * The same structure as Q19's, with the rule made STRICTER in exactly one
+ * place, and that difference is the whole of what Q20 had to think about:
+ *
+ *   a sprite may be opaque, and an opaque sprite reads nothing;
+ *   TEXT ALWAYS READS. blend_alpha32 takes the background as an operand, and
+ *   even alpha 0 goes through it.
+ *
+ * So where the sprite batch admits a reader when it overlaps nothing already
+ * written, the text batch has no non-readers to admit: EVERY run is a reader,
+ * and the rule collapses to "no two runs in a batch may overlap". §11 asks for
+ * exactly that conservative rule first, and it turns out to be the right one -
+ * a string's glyphs mostly do not overlap, which is why the collision path
+ * batches at all.
+ */
+#define GPU3_MAX_TEXT_BATCH 16384
+
+struct gpu3_tbi_t {
+	Sint32 qx, qy, qw, qh;    ///< the quad, clipped, in target pixels
+	Sint16 ax, ay;            ///< the coverage's corner inside its page
+	Sint16 ox, oy;            ///< the coverage's UNCLIPPED origin in the target
+	Uint16 w, h;              ///< the coverage's own size
+	Uint16 colour;
+};
+
+struct gpu3_tvertex_t {
+	float  x, y;
+	Sint16 ax, ay, ox, oy;
+	Uint16 w, h, colour, pad;
+};
+
+static SDL_GPUTexture *g_cov[GPU3_ATLAS_MAX_PAGES];
+static int  g_cov_size = 0;
+static gpu3_text_path_t g_text_path = GPU3_TEXT_BATCH;
+
+static SDL_GPUGraphicsPipeline *g_tbatch_pipe = NULL;
+static gpu3_tbi_t     g_tbatch[GPU3_MAX_TEXT_BATCH];
+static int            g_n_tbatch = 0;
+static int            g_tbatch_page = -1;
+static Sint32 g_tb_dirty_x0 = 0, g_tb_dirty_y0 = 0, g_tb_dirty_x1 = 0, g_tb_dirty_y1 = 0;
+static gpu3_tvertex_t *g_tverts = NULL;
+static int             g_tverts_cap = 0;
+static SDL_GPUBuffer  *g_tbuf = NULL;
+static Uint32          g_tbuf_bytes = 0;
+static SDL_GPUTransferBuffer *g_txfer = NULL;
+static Uint32          g_txfer_bytes = 0;
+
 static SDL_GPUGraphicsPipeline *g_sbatch_pipe = NULL;
 static gpu3_sbi_t     g_sbatch[GPU3_MAX_SPRITE_BATCH];
 static int            g_n_sbatch = 0;
@@ -263,6 +315,14 @@ static gpu3_timing_t t_sb_build = { "sprite_build",  {}, 0, 0 };
 static gpu3_timing_t t_sb_up    = { "sprite_upload", {}, 0, 0 };
 static gpu3_timing_t t_sb_rec   = { "sprite_record", {}, 0, 0 };
 static gpu3_timing_t t_sb_bg    = { "sprite_bgcopy", {}, 0, 0 };
+// Q20. §27 asks for the same four phases for text, and they are separate from
+// the sprite ones for the same reason those were separate from the frame: the
+// background copy is the thing the old path did per RUN and the new path does
+// per flush, and that is the number the whole phase turns on.
+static gpu3_timing_t t_tb_build = { "text_build",  {}, 0, 0 };
+static gpu3_timing_t t_tb_up    = { "text_upload_v", {}, 0, 0 };
+static gpu3_timing_t t_tb_rec   = { "text_batch_record", {}, 0, 0 };
+static gpu3_timing_t t_tb_bg    = { "text_bgcopy", {}, 0, 0 };
 
 static void t_add(gpu3_timing_t *t, Uint64 ns)
 {
@@ -619,6 +679,59 @@ static bool create_sprite_batch_pipeline(const char *shader_dir)
 }
 
 
+/// Q20: the batched text pipeline. The same 24-byte vertex shape as Q19's, with
+/// a colour where the sprite had its packed state - text has no player, no
+/// night and no blend mode, and the colour arrives already resolved.
+static bool create_text_batch_pipeline(const char *shader_dir)
+{
+	SDL_GPUShader *sv = load_shader( shader_dir, "text_batch.vert", 0, 1 );
+	SDL_GPUShader *sf = load_shader( shader_dir, "text_batch.frag", 2, 1 );
+	if(  !sv  ||  !sf  ) {
+		if(  sv  ) { SDL_ReleaseGPUShader( g_dev, sv ); }
+		if(  sf  ) { SDL_ReleaseGPUShader( g_dev, sf ); }
+		return false;
+	}
+
+	SDL_GPUVertexBufferDescription vbd;
+	SDL_zero( vbd );
+	vbd.slot = 0;
+	vbd.pitch = (Uint32)sizeof(gpu3_tvertex_t);
+	vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+	SDL_GPUVertexAttribute attrs[3];
+	SDL_zero( attrs );
+	attrs[0].location = 0; attrs[0].buffer_slot = 0;
+	attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;  attrs[0].offset = 0;
+	attrs[1].location = 1; attrs[1].buffer_slot = 0;
+	attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_SHORT4;  attrs[1].offset = 8;
+	attrs[2].location = 2; attrs[2].buffer_slot = 0;
+	attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_USHORT4; attrs[2].offset = 16;
+
+	SDL_GPUColorTargetDescription ct;
+	SDL_zero( ct );
+	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+
+	SDL_GPUGraphicsPipelineCreateInfo pci;
+	SDL_zero( pci );
+	pci.vertex_shader = sv;
+	pci.fragment_shader = sf;
+	pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	pci.vertex_input_state.num_vertex_buffers = 1;
+	pci.vertex_input_state.vertex_buffer_descriptions = &vbd;
+	pci.vertex_input_state.num_vertex_attributes = 3;
+	pci.vertex_input_state.vertex_attributes = attrs;
+	pci.target_info.num_color_targets = 1;
+	pci.target_info.color_target_descriptions = &ct;
+	g_tbatch_pipe = SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+
+	SDL_ReleaseGPUShader( g_dev, sv );
+	SDL_ReleaseGPUShader( g_dev, sf );
+	if(  !g_tbatch_pipe  ) { fail( "text batch pipeline: %s", SDL_GetError() ); return false; }
+	g_stats.pipelines_created++;
+	return true;
+}
+
+
 static SDL_GPUTexture *make_r8(int w, int h)
 {
 	SDL_GPUTextureCreateInfo ci;
@@ -841,6 +954,68 @@ static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
 }
 
 
+/*
+ * Q20. The same upload into a SUBREGION of a coverage page. One new run costs
+ * one subupload and never a rebuild, exactly as Q19's does for sprites.
+ */
+static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const uint8 *data)
+{
+	const size_t bytes = (size_t)w * (size_t)h;
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size = (Uint32)bytes;
+	SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !tb  ) { fail( "coverage transfer buffer: %s", SDL_GetError() ); return false; }
+	g_stats.transfer_buffers_created++;
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+	if(  !map  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+		g_stats.transfer_buffers_destroyed++;
+		fail( "map coverage transfer buffer: %s", SDL_GetError() );
+		return false;
+	}
+	memcpy( map, data, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, tb );
+
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	SDL_GPUTextureTransferInfo si;
+	SDL_zero( si );
+	si.transfer_buffer = tb;
+	si.pixels_per_row = (Uint32)w;
+	si.rows_per_layer = (Uint32)h;
+	SDL_GPUTextureRegion dr;
+	SDL_zero( dr );
+	dr.texture = tex;
+	dr.x = (Uint32)x; dr.y = (Uint32)y;
+	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
+	SDL_UploadToGPUTexture( cp, &si, &dr, false );
+	SDL_EndGPUCopyPass( cp );
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	if(  f  ) {
+		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		SDL_ReleaseGPUFence( g_dev, f );
+	}
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.command_buffers++;
+	g_stats.copy_passes++;
+	g_stats.submits++;
+	g_stats.tx_uploads++;
+	g_stats.tx_upload_bytes += bytes;
+	g_stats.tb_uploads++;
+	g_stats.tb_upload_bytes += bytes;
+	t_add( &t_tx_up, t1 - t0 );
+
+	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	g_stats.transfer_buffers_destroyed++;
+	return true;
+}
+
+
 /* ------------------------------------------------------------------------ */
 /* size-dependent resources                                                   */
 /* ------------------------------------------------------------------------ */
@@ -921,6 +1096,32 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		}
 	}
 	memset( g_atlas, 0, sizeof(g_atlas) );
+
+	/*
+	 * Q20 §22. Same contract as the sprite path: two values, both selectable,
+	 * neither a fallback for the other, and anything else refused by name.
+	 */
+	{
+		const char *tp = SDL_getenv( "GPU3_TEXT_PATH" );
+		if(  !tp  ) { tp = SDL_getenv( "SIMUTRANS_GPU3_TEXT_PATH" ); }
+		if(  !tp  ||  SDL_strcmp( tp, "batch" ) == 0  ) { g_text_path = GPU3_TEXT_BATCH; }
+		else if(  SDL_strcmp( tp, "single" ) == 0  )    { g_text_path = GPU3_TEXT_SINGLE; }
+		else {
+			fail( "GPU3_TEXT_PATH=\"%s\" is not \"single\" or \"batch\"", tp );
+			return false;
+		}
+
+		// A coverage page is much smaller than a sprite page and says so: the
+		// whole text working set of a real window is 9 723 texels.
+		g_cov_size = 1024;
+		const char *cs = SDL_getenv( "SIMUTRANS_GPU3_COVERAGE_SIZE" );
+		if(  cs  ) {
+			const int v = SDL_atoi( cs );
+			if(  v < 64  ||  v > 16384  ) { fail( "SIMUTRANS_GPU3_COVERAGE_SIZE=%s out of range", cs ); return false; }
+			g_cov_size = v;
+		}
+	}
+	memset( g_cov, 0, sizeof(g_cov) );
 
 	g_window = (SDL_Window *)sdl_window;
 	if(  !g_window  ) { fail( "no window: dr_get_gpu_window() returned NULL" ); return false; }
@@ -1125,8 +1326,8 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		gpu3_atlas_set_overflow_silently( g_control == GPU3_CTL_A_OVERFLOW );
 		gpu3_atlas_set_stuck_on_page0( g_control == GPU3_CTL_A_STUCK_PAGE0 );
 		gpu3_atlas_set_no_advance( g_control == GPU3_CTL_A_NEIGHBOUR );
-		gpu3_atlas_reset( g_atlas_size );
-		if(  !gpu3_atlas_add_page()  ) { fail( "atlas: no page" ); gpu3_destroy(); return false; }
+		gpu3_atlas_reset( GPU3_ATLAS_SPRITES, g_atlas_size );
+		if(  !gpu3_atlas_add_page( GPU3_ATLAS_SPRITES )  ) { fail( "atlas: no page" ); gpu3_destroy(); return false; }
 		g_atlas[0] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
 		if(  !g_atlas[0]  ) {
 			fail( "atlas page 0 (%dx%d): %s - the device refused the size",
@@ -1142,6 +1343,26 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	}
 	else {
 		dbg->message( "gpu3", "sprite path=single - one texture per sprite, one pass per draw" );
+	}
+
+	if(  g_text_path == GPU3_TEXT_BATCH  ) {
+		if(  !create_text_batch_pipeline( shader_dir )  ) { gpu3_destroy(); return false; }
+		gpu3_atlas_reset( GPU3_ATLAS_COVERAGE, g_cov_size );
+		if(  !gpu3_atlas_add_page( GPU3_ATLAS_COVERAGE )  ) { fail( "coverage atlas: no page" ); gpu3_destroy(); return false; }
+		g_cov[0] = make_r8( g_cov_size, g_cov_size );
+		if(  !g_cov[0]  ) {
+			fail( "coverage page 0 (%dx%d): %s", g_cov_size, g_cov_size, SDL_GetError() );
+			gpu3_destroy();
+			return false;
+		}
+		g_stats.tb_page_allocs++;
+		g_stats.tb_pages = 1;
+		g_stats.tb_page_bytes = (uint64)g_cov_size * (uint64)g_cov_size;
+		dbg->message( "gpu3", "text path=batch pages=1 size=%dx%d format=R8_UNORM padding=0",
+		              g_cov_size, g_cov_size );
+	}
+	else {
+		dbg->message( "gpu3", "text path=single - one texture per run, one copy and one pass per draw" );
 	}
 
 	dbg->message( "gpu3", "device driver=%s name=%s shader=%s swapchain=%s present=%s"
@@ -1174,7 +1395,7 @@ void gpu3_destroy()
 
 	// Q19 control 20: keep one atlas page alive on purpose. Nothing else changes,
 	// and the ledger has to be the thing that notices.
-	const int p_keep = (g_control == GPU3_CTL_A_LEAK_PAGE  &&  gpu3_atlas_pages() > 0) ? 1 : 0;
+	const int p_keep = (g_control == GPU3_CTL_A_LEAK_PAGE  &&  gpu3_atlas_pages( GPU3_ATLAS_SPRITES ) > 0) ? 1 : 0;
 	for(  int i = p_keep;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_atlas[i] ); }
 	g_n_sbatch = 0;
 	g_sbatch_page = -1;
@@ -1191,7 +1412,30 @@ void gpu3_destroy()
 		g_stats.transfer_buffers_destroyed++;
 	}
 	free( g_sverts );  g_sverts = NULL;  g_sverts_cap = 0;
-	gpu3_atlas_reset( g_atlas_size );
+	gpu3_atlas_reset( GPU3_ATLAS_SPRITES, g_atlas_size );
+
+	// Q20 control 21: keep the text batch buffer alive on purpose.
+	for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_cov[i] ); }
+	g_n_tbatch = 0;
+	g_tbatch_page = -1;
+	if(  g_tbatch_pipe  ) {
+		SDL_ReleaseGPUGraphicsPipeline( g_dev, g_tbatch_pipe );
+		g_tbatch_pipe = NULL;
+		g_stats.pipelines_destroyed++;
+	}
+	if(  g_tbuf  &&  g_control != GPU3_CTL_X_LEAK_BUFFER  ) {
+		SDL_ReleaseGPUBuffer( g_dev, g_tbuf );
+		g_tbuf = NULL;
+		g_tbuf_bytes = 0;
+	}
+	if(  g_txfer  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_txfer );
+		g_txfer = NULL;
+		g_txfer_bytes = 0;
+		g_stats.transfer_buffers_destroyed++;
+	}
+	free( g_tverts );  g_tverts = NULL;  g_tverts_cap = 0;
+	gpu3_atlas_reset( GPU3_ATLAS_COVERAGE, g_cov_size );
 
 	// Q17 control 15: keep one coverage texture alive on purpose, so the ledger
 	// has to report a non-zero and cannot pass by never being tested.
@@ -1306,13 +1550,13 @@ bool gpu3_resize(int w, int h)
 	 * entry loses its placement, so the whole working set has to be decoded and
 	 * uploaded again - visible only in at_uploads and at_page_recreations.
 	 */
-	if(  g_control == GPU3_CTL_A_RESIZE_ATLAS  &&  gpu3_atlas_pages() > 0  ) {
+	if(  g_control == GPU3_CTL_A_RESIZE_ATLAS  &&  gpu3_atlas_pages( GPU3_ATLAS_SPRITES ) > 0  ) {
 		dbg->message( "gpu3_control", "control 19: dropping the atlas on resize (%d entries)", g_n_sprites );
 		g_n_sbatch = 0;
 		g_sbatch_page = -1;
 		for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_atlas[i] ); }
-		gpu3_atlas_reset( g_atlas_size );
-		gpu3_atlas_add_page();
+		gpu3_atlas_reset( GPU3_ATLAS_SPRITES, g_atlas_size );
+		gpu3_atlas_add_page( GPU3_ATLAS_SPRITES );
 		g_atlas[0] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
 		g_stats.at_page_recreations++;
 		g_stats.at_page_allocs++;
@@ -1321,8 +1565,30 @@ bool gpu3_resize(int w, int h)
 		g_stats.sprite_textures_alive = 0;
 	}
 
+	/*
+	 * Q20 control 22: throw the coverage atlas away on a resize. The same
+	 * plausible mistake as Q17's control 16 and Q19's control 19, and wrong for
+	 * the same reason: a glyph's coverage does not depend on the size of the
+	 * window it is drawn into.
+	 */
+	if(  g_control == GPU3_CTL_X_RESIZE_CACHE  &&  gpu3_atlas_pages( GPU3_ATLAS_COVERAGE ) > 0  ) {
+		dbg->message( "gpu3_control", "control 22: dropping the coverage atlas on resize (%d entries)", g_n_text );
+		g_n_tbatch = 0;
+		g_tbatch_page = -1;
+		for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_cov[i] ); }
+		gpu3_atlas_reset( GPU3_ATLAS_COVERAGE, g_cov_size );
+		gpu3_atlas_add_page( GPU3_ATLAS_COVERAGE );
+		g_cov[0] = make_r8( g_cov_size, g_cov_size );
+		g_stats.tb_page_recreations++;
+		g_stats.tb_page_allocs++;
+		g_n_text = 0;
+		g_cur_text = -1;
+		g_stats.tx_entries_alive = 0;
+	}
+
 	// Q18. Anything still in the batch belongs to the OLD target size, so it goes
 	// out before the target changes underneath it.
+	gpu3_flush_text( GPU3_TB_TARGET );
 	gpu3_flush_sprites( GPU3_SB_TARGET );
 	gpu3_flush_batch( GPU3_FLUSH_TARGET );
 
@@ -1401,23 +1667,23 @@ static uint32 mutate_key(uint32 key, int player, int night)
 static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL *idx)
 {
 	gpu3_atlas_rect_t r;
-	if(  !gpu3_atlas_place( w, h, &r )  ) {
-		if(  !gpu3_atlas_add_page()  ) {
+	if(  !gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, &r )  ) {
+		if(  !gpu3_atlas_add_page( GPU3_ATLAS_SPRITES )  ) {
 			g_stats.at_place_failures++;
 			fail( "atlas full: %d pages of %dx%d, sprite %dx%d does not fit",
-			      gpu3_atlas_pages(), g_atlas_size, g_atlas_size, w, h );
+			      gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_atlas_size, w, h );
 			return false;
 		}
-		const int page = gpu3_atlas_pages() - 1;
+		const int page = gpu3_atlas_pages( GPU3_ATLAS_SPRITES ) - 1;
 		g_atlas[page] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
 		if(  !g_atlas[page]  ) {
 			fail( "atlas page %d (%dx%d): %s", page, g_atlas_size, g_atlas_size, SDL_GetError() );
 			return false;
 		}
 		g_stats.at_page_allocs++;
-		g_stats.at_pages = gpu3_atlas_pages();
+		g_stats.at_pages = gpu3_atlas_pages( GPU3_ATLAS_SPRITES );
 		g_stats.at_page_bytes = (uint64)g_stats.at_pages * (uint64)g_atlas_size * (uint64)g_atlas_size * sizeof(PIXVAL);
-		if(  !gpu3_atlas_place( w, h, &r )  ) {
+		if(  !gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, &r )  ) {
 			g_stats.at_place_failures++;
 			fail( "sprite %dx%d does not fit a fresh %dx%d page", w, h, g_atlas_size, g_atlas_size );
 			return false;
@@ -1650,21 +1916,21 @@ void gpu3_report_atlas()
 		dbg->message( "gpu3_atlas", "path=single - no atlas" );
 		return;
 	}
-	const long page_px = gpu3_atlas_page_pixels();
+	const long page_px = gpu3_atlas_page_pixels( GPU3_ATLAS_SPRITES );
 	long used = 0;
-	for(  int p = 0;  p < gpu3_atlas_pages();  p++  ) {
-		const long u = gpu3_atlas_used_pixels( p );
+	for(  int p = 0;  p < gpu3_atlas_pages( GPU3_ATLAS_SPRITES );  p++  ) {
+		const long u = gpu3_atlas_used_pixels( GPU3_ATLAS_SPRITES, p );
 		used += u;
 		dbg->message( "gpu3_atlas", "page %d: %dx%d used=%ld free=%ld occupancy=%.1f%%"
 		              " shelves=%d largest_free=%ld",
 		              p, g_atlas_size, g_atlas_size, u, page_px - u,
 		              page_px > 0 ? 100.0 * (double)u / (double)page_px : 0.0,
-		              gpu3_atlas_shelves( p ), gpu3_atlas_largest_free( p ) );
+		              gpu3_atlas_shelves( GPU3_ATLAS_SPRITES, p ), gpu3_atlas_largest_free( GPU3_ATLAS_SPRITES, p ) );
 	}
-	const long alloc = page_px * (long)gpu3_atlas_pages();
+	const long alloc = page_px * (long)gpu3_atlas_pages( GPU3_ATLAS_SPRITES );
 	dbg->message( "gpu3_atlas", "pages=%d size=%d format=R16_UNORM padding=0 entries=%ld"
 	              " used=%ld allocated=%ld occupancy=%.1f%% bytes=%llu metadata=%ld",
-	              gpu3_atlas_pages(), g_atlas_size, g_stats.at_entries, used, alloc,
+	              gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_stats.at_entries, used, alloc,
 	              alloc > 0 ? 100.0 * (double)used / (double)alloc : 0.0,
 	              (unsigned long long)g_stats.at_page_bytes, g_stats.at_metadata_bytes );
 
@@ -1738,6 +2004,9 @@ void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 {
 	if(  !g_in_frame  ) { return; }
 	// Writes to the target immediately, so anything deferred goes out first.
+	// Three deferred batches now exist and the invariant is still that at most
+	// one of them is ever non-empty.
+	gpu3_flush_text( GPU3_TB_PRIM );
 	gpu3_flush_sprites( GPU3_SB_PRIM );
 	const int x0 = max( x, 0 );
 	const int y0 = max( y, 0 );
@@ -1794,6 +2063,10 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 		else if(  cs->n_absent > 0      ) { cen_draw_holed++; }
 		else                             { cen_draw_opaque++; }
 	}
+
+	// Q20 control 2: let the text batch survive a sprite. The text then lands
+	// under sprites that were logically drawn after it.
+	if(  g_control != GPU3_CTL_X_CROSS_SPRITE  ) { gpu3_flush_text( GPU3_TB_SPRITE ); }
 
 	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
 		// The solid-rectangle batch is flushed here and not the other way round:
@@ -2320,6 +2593,7 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	 * one - §33 asks what blocks batching, and this is the answer, measured.
 	 */
 	if(  g_control != GPU3_CTL_A_CROSS_PRIM  ) { gpu3_flush_sprites( GPU3_SB_PRIM ); }
+	if(  g_control != GPU3_CTL_X_CROSS_PRIM  ) { gpu3_flush_text( GPU3_TB_PRIM ); }
 	g_stats.pr_logical++;
 
 	// Control 13: drop the draw and say nothing. The counters above still move,
@@ -2474,6 +2748,7 @@ bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 {
 	if(  !g_in_frame  ) { return false; }
 	gpu3_flush_sprites( GPU3_SB_UNSUPPORTED );
+	gpu3_flush_text( GPU3_TB_UNSUPPORTED );
 	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
 	if(  w <= 0  ||  h <= 0  ) {
 		// Control 15: an empty array that still reads the pointer. trunk's own
@@ -2602,7 +2877,8 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 		// version that looks healthy in a report. What gives it away is that
 		// uploads keep climbing while misses do not.
 		if(  (g_control == GPU3_CTL_T_UPLOAD_ALWAYS  ||  g_control == GPU3_CTL_T_FAKE_HIT)  &&  coverage  ) {
-			upload_r8( e->tex, e->w, e->h, coverage );
+			if(  e->tex  ) { upload_r8( e->tex, e->w, e->h, coverage ); }
+			else           { upload_r8_sub( g_cov[e->page], e->ax, e->ay, e->w, e->h, coverage ); }
 			if(  g_control == GPU3_CTL_T_FAKE_HIT  ) { g_stats.tx_hits++; }
 			g_cur_text = hit;
 			return true;
@@ -2623,16 +2899,69 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 	if(  g_n_text >= GPU3_MAX_TEXT  ) { fail( "text cache full (%d)", GPU3_MAX_TEXT ); return false; }
 	g_stats.tx_misses++;
 
-	SDL_GPUTexture *t = make_r8( w, h );
-	if(  !t  ) { fail( "coverage texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
-	if(  !upload_r8( t, w, h, coverage )  ) {
-		SDL_ReleaseGPUTexture( g_dev, t );
-		g_stats.textures_destroyed++;
-		return false;
+	gpu3_text_t *e = &g_text[g_n_text];
+	memset( e, 0, sizeof(*e) );
+
+	if(  g_text_path == GPU3_TEXT_BATCH  ) {
+		/*
+		 * Q20 §4/§15: the coverage does not change. It is the same R8 rectangle
+		 * Q17 built, keyed by the same font generation and the same drawn bytes;
+		 * only where it is STORED moves, from a texture of its own into a page it
+		 * shares. That is deliberately not a typographic atlas: nothing here
+		 * knows what a glyph is, and a whole string and a single glyph go through
+		 * the same three lines.
+		 */
+		gpu3_atlas_rect_t r;
+		if(  !gpu3_atlas_place( GPU3_ATLAS_COVERAGE, w, h, &r )  ) {
+			// A run bigger than a whole page will never fit one, so do not open a
+			// page for it. Without this the packer answered a 26-character string
+			// on a 64-texel page by allocating sixteen pages and leaving fourteen
+			// of them empty - which is not a crash and not a wrong picture, but it
+			// is a counter that would have been reported as if it meant something.
+			if(  w > g_cov_size  ||  h > g_cov_size  ) {
+				g_stats.tb_place_failures++;
+				fail( "coverage run %dx%d does not fit a %d page at all", w, h, g_cov_size );
+				return false;
+			}
+			if(  !gpu3_atlas_add_page( GPU3_ATLAS_COVERAGE )  ) {
+				g_stats.tb_place_failures++;
+				fail( "coverage atlas full: %d pages of %d, run %dx%d does not fit",
+				      gpu3_atlas_pages( GPU3_ATLAS_COVERAGE ), g_cov_size, w, h );
+				return false;
+			}
+			const int page = gpu3_atlas_pages( GPU3_ATLAS_COVERAGE ) - 1;
+			g_cov[page] = make_r8( g_cov_size, g_cov_size );
+			if(  !g_cov[page]  ) { fail( "coverage page %d: %s", page, SDL_GetError() ); return false; }
+			g_stats.tb_page_allocs++;
+			g_stats.tb_pages = gpu3_atlas_pages( GPU3_ATLAS_COVERAGE );
+			g_stats.tb_page_bytes = (uint64)g_stats.tb_pages * (uint64)g_cov_size * (uint64)g_cov_size;
+			if(  !gpu3_atlas_place( GPU3_ATLAS_COVERAGE, w, h, &r )  ) {
+				g_stats.tb_place_failures++;
+				fail( "run %dx%d does not fit a fresh %d page", w, h, g_cov_size );
+				return false;
+			}
+		}
+		if(  r.page < 0  ||  r.page >= GPU3_ATLAS_MAX_PAGES  ||  !g_cov[r.page]  ) {
+			fail( "coverage placed on page %d, which has no texture", r.page );
+			return false;
+		}
+		if(  !upload_r8_sub( g_cov[r.page], r.x, r.y, w, h, coverage )  ) { return false; }
+		e->page = r.page; e->ax = r.x; e->ay = r.y;
+		g_stats.tb_entries++;
+		g_stats.tb_used_texels += (long)w * (long)h;
+	}
+	else {
+		SDL_GPUTexture *t = make_r8( w, h );
+		if(  !t  ) { fail( "coverage texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+		if(  !upload_r8( t, w, h, coverage )  ) {
+			SDL_ReleaseGPUTexture( g_dev, t );
+			g_stats.textures_destroyed++;
+			return false;
+		}
+		e->tex = t;
 	}
 
-	gpu3_text_t *e = &g_text[g_n_text];
-	e->key = real_key; e->tex = t; e->w = w; e->h = h;
+	e->key = real_key; e->w = w; e->h = h;
 	e->up_colour = colour; e->up_x = x; e->up_y = y;
 	memcpy( e->up_clip, clip, sizeof(clip) );
 	g_cur_text = g_n_text;
@@ -2693,14 +3022,360 @@ static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0,
 }
 
 
+gpu3_text_path_t gpu3_text_path() { return g_text_path; }
+
+
+static bool ensure_text_vertex_room(int quads)
+{
+	const int need = quads * 6;
+	if(  need > g_tverts_cap  ) {
+		const int cap = need + need / 2 + 256;
+		gpu3_tvertex_t *nv = (gpu3_tvertex_t *)realloc( g_tverts, sizeof(gpu3_tvertex_t) * (size_t)cap );
+		if(  !nv  ) { fail( "text vertex staging %d", cap ); return false; }
+		g_tverts = nv;
+		g_tverts_cap = cap;
+	}
+
+	const Uint32 bytes = (Uint32)(sizeof(gpu3_tvertex_t) * (size_t)need);
+	if(  bytes > g_tbuf_bytes  ) {
+		if(  g_tbuf  ) { SDL_ReleaseGPUBuffer( g_dev, g_tbuf ); g_tbuf = NULL; }
+		SDL_GPUBufferCreateInfo bci;
+		SDL_zero( bci );
+		bci.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+		bci.size = bytes + bytes / 2 + 4096;
+		g_tbuf = SDL_CreateGPUBuffer( g_dev, &bci );
+		if(  !g_tbuf  ) { fail( "text vertex buffer %u bytes: %s", bci.size, SDL_GetError() ); return false; }
+		g_tbuf_bytes = bci.size;
+		g_stats.tb_buffer_reallocs++;
+		g_stats.tb_buffer_capacity = g_tbuf_bytes;
+	}
+	if(  bytes > g_txfer_bytes  ) {
+		if(  g_txfer  ) {
+			SDL_ReleaseGPUTransferBuffer( g_dev, g_txfer );
+			g_txfer = NULL;
+			g_stats.transfer_buffers_destroyed++;
+		}
+		SDL_GPUTransferBufferCreateInfo tci;
+		SDL_zero( tci );
+		tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		tci.size = bytes + bytes / 2 + 4096;
+		g_txfer = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+		if(  !g_txfer  ) { fail( "text transfer buffer: %s", SDL_GetError() ); return false; }
+		g_stats.transfer_buffers_created++;
+		g_txfer_bytes = tci.size;
+	}
+	return true;
+}
+
+
+static void tb_count_flush(gpu3_text_flush_t why)
+{
+	switch(  why  ) {
+		case GPU3_TB_OVERLAP:     g_stats.tb_flush_overlap++;     break;
+		case GPU3_TB_CLIP:        g_stats.tb_flush_clip++;        break;
+		case GPU3_TB_PAGE:        g_stats.tb_flush_page++;        break;
+		case GPU3_TB_SPRITE:      g_stats.tb_flush_sprite++;      break;
+		case GPU3_TB_PRIM:        g_stats.tb_flush_prim++;        break;
+		case GPU3_TB_TINT:        g_stats.tb_flush_tint++;        break;
+		case GPU3_TB_FULL:        g_stats.tb_flush_full++;        break;
+		case GPU3_TB_FRAME:       g_stats.tb_flush_frame++;       break;
+		case GPU3_TB_SUBMIT:      g_stats.tb_flush_submit++;      break;
+		case GPU3_TB_TARGET:      g_stats.tb_flush_target++;      break;
+		case GPU3_TB_UNSUPPORTED: g_stats.tb_flush_unsupported++; break;
+	}
+}
+
+
+/*
+ * Emit the text batch: exactly one copy pass, one render pass, one draw.
+ *
+ * "Exactly one copy pass" and not "at most", unlike the sprite batch: every run
+ * in a text batch reads the target, because trunk's text rule blends for every
+ * alpha below 32 and blend_alpha32 takes the background as an operand. There is
+ * no opaque case to skip it for.
+ *
+ * The snapshot is the union of the runs' write bounds, and it is the target as
+ * it stood before the batch began - which is what each run would have seen
+ * drawn on its own, because no run is admitted that overlaps another.
+ */
+void gpu3_flush_text(gpu3_text_flush_t why)
+{
+	if(  g_n_tbatch <= 0  ) { return; }
+	if(  !g_in_frame  ||  !g_tbatch_pipe  ) { g_n_tbatch = 0; return; }
+
+	int n = g_n_tbatch;
+	g_n_tbatch = 0;
+	const int page = g_tbatch_page;
+	g_tbatch_page = -1;
+	g_tb_dirty_x1 = g_tb_dirty_x0;
+
+	// Control 10 (§37.14): quietly drop the last run of every batch. The draw
+	// count barely moves and the picture loses a glyph here and there.
+	if(  g_control == GPU3_CTL_X_DROP_LAST  &&  n > 1  ) { n--; }
+
+	g_stats.tb_flushes++;
+	tb_count_flush( why );
+
+	// --- the snapshot ----------------------------------------------------
+	int bx0 = g_tbatch[0].qx, by0 = g_tbatch[0].qy;
+	int bx1 = bx0 + g_tbatch[0].qw, by1 = by0 + g_tbatch[0].qh;
+	for(  int i = 1;  i < n;  i++  ) {
+		const gpu3_tbi_t *it = &g_tbatch[i];
+		if(  it->qx < bx0  ) { bx0 = it->qx; }
+		if(  it->qy < by0  ) { by0 = it->qy; }
+		if(  it->qx + it->qw > bx1  ) { bx1 = it->qx + it->qw; }
+		if(  it->qy + it->qh > by1  ) { by1 = it->qy + it->qh; }
+	}
+
+	// Control 15: skip it. Every run then blends against whatever the scratch
+	// happens to hold, which is the previous batch's snapshot.
+	if(  g_control != GPU3_CTL_X_NO_BG  ) {
+		const Uint64 tb0 = SDL_GetTicksNS();
+		if(  !copy_background( bx0, by0, bx1 - bx0, by1 - by0 )  ) { return; }
+		g_stats.tb_bg_copies++;
+		t_add( &t_tb_bg, SDL_GetTicksNS() - tb0 );
+	}
+
+	// --- vertices, in call order -----------------------------------------
+	const Uint64 t0 = SDL_GetTicksNS();
+	if(  !ensure_text_vertex_room( n )  ) { return; }
+
+	for(  int i = 0;  i < n;  i++  ) {
+		const gpu3_tbi_t *it = &g_tbatch[i];
+		const float x0 = (float)it->qx,            y0 = (float)it->qy;
+		const float x1 = (float)(it->qx + it->qw), y1 = (float)(it->qy + it->qh);
+		gpu3_tvertex_t *v = &g_tverts[i * 6];
+		for(  int k = 0;  k < 6;  k++  ) {
+			v[k].ax = it->ax; v[k].ay = it->ay;
+			v[k].ox = it->ox; v[k].oy = it->oy;
+			v[k].w = it->w; v[k].h = it->h;
+			v[k].colour = it->colour; v[k].pad = 0;
+		}
+		v[0].x = x0; v[0].y = y0;   v[1].x = x1; v[1].y = y0;   v[2].x = x0; v[2].y = y1;
+		v[3].x = x1; v[3].y = y0;   v[4].x = x1; v[4].y = y1;   v[5].x = x0; v[5].y = y1;
+	}
+	t_add( &t_tb_build, SDL_GetTicksNS() - t0 );
+
+	const Uint32 bytes = (Uint32)(sizeof(gpu3_tvertex_t) * (size_t)n * 6);
+	const Uint64 t1 = SDL_GetTicksNS();
+	{
+		void *map = SDL_MapGPUTransferBuffer( g_dev, g_txfer, true );
+		if(  !map  ) { fail( "map text transfer buffer: %s", SDL_GetError() ); return; }
+		memcpy( map, g_tverts, bytes );
+		SDL_UnmapGPUTransferBuffer( g_dev, g_txfer );
+
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+		SDL_GPUTransferBufferLocation src;
+		SDL_zero( src );
+		src.transfer_buffer = g_txfer; src.offset = 0;
+		SDL_GPUBufferRegion dstr;
+		SDL_zero( dstr );
+		dstr.buffer = g_tbuf; dstr.offset = 0; dstr.size = bytes;
+		SDL_UploadToGPUBuffer( cp, &src, &dstr, true );
+		SDL_EndGPUCopyPass( cp );
+		g_stats.copy_passes++; g_stats.f_copy_passes++;
+	}
+	t_add( &t_tb_up, SDL_GetTicksNS() - t1 );
+	g_stats.tb_buffer_bytes += bytes;
+	if(  n > g_stats.tb_buffer_high_water  ) { g_stats.tb_buffer_high_water = n; }
+
+	// --- one render pass, one draw ---------------------------------------
+	const Uint64 t2 = SDL_GetTicksNS();
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { 0, 0, g_tw, g_th };
+	SDL_SetGPUScissor( rp, &sc );
+
+	SDL_BindGPUGraphicsPipeline( rp, g_tbatch_pipe );
+	g_stats.tb_pipeline_binds++;
+
+	SDL_GPUTextureSamplerBinding b[2];
+	b[0].texture = (page >= 0 && g_cov[page]) ? g_cov[page] : g_null;  b[0].sampler = g_nearest;
+	b[1].texture = g_scratch;                                          b[1].sampler = g_nearest;
+	SDL_BindGPUFragmentSamplers( rp, 0, b, 2 );
+
+	// The same cbuffer the single path uses. Only the break bits and the patch
+	// origin are read on this path; the colour and the coverage rectangle now
+	// travel per vertex.
+	Sint32 params[12];
+	memset( params, 0, sizeof(params) );
+	params[2] = ((g_control == GPU3_CTL_T_COV_SCALE16) ? 1 : 0)
+	            | ((g_control == GPU3_CTL_T_ALPHA_INV) ? 2 : 0);
+	params[8] = bx0;
+	params[9] = by0;
+	SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
+
+	const Sint32 vcfg[4] = { g_tw, g_th, 0, 0 };
+	SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
+
+	SDL_GPUBufferBinding vb;
+	SDL_zero( vb );
+	vb.buffer = g_tbuf; vb.offset = 0;
+	SDL_BindGPUVertexBuffers( rp, 0, &vb, 1 );
+	SDL_DrawGPUPrimitives( rp, n * 6, 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+	t_add( &t_tb_rec, SDL_GetTicksNS() - t2 );
+
+	g_stats.render_passes++;  g_stats.f_render_passes++;
+	g_stats.tb_render_passes++;
+	g_stats.draws++;          g_stats.f_draws++;
+	g_stats.tb_draws++;
+	g_stats.tb_vertices += n * 6;
+	g_target_loaded = true;
+}
+
+
+/*
+ * One run into the batch.
+ *
+ * The overlap test is the whole of the correctness argument and it is
+ * deliberately the conservative one §11 asks for: if the write bounds touch at
+ * all, flush. Not "if the coverage texels overlap" - two glyphs whose boxes
+ * cross usually have disjoint ink, and Q17 already measured that the ones that
+ * genuinely share a pixel are rare. Refining this is measurable work with a
+ * measurable payoff and it is not what Q20 is for.
+ */
+static bool text_batch_add(const gpu3_text_params_t *p, int entry)
+{
+	const gpu3_text_t *e = &g_text[entry];
+	if(  e->tex != NULL  ) { fail( "batch path reached a run that has its own texture" ); return false; }
+	if(  !g_tbatch_pipe  ) { fail( "text draw with no batch pipeline" ); return false; }
+
+	int cx0 = p->clip_x0, cy0 = p->clip_y0, cx1 = p->clip_x1, cy1 = p->clip_y1;
+	if(  g_control == GPU3_CTL_T_NO_CLIP_LEFT  )  { cx0 = 0; }
+	if(  g_control == GPU3_CTL_T_NO_CLIP_RIGHT  ) { cx1 = g_tw; }
+
+	int x0, y0, x1, y1;
+	if(  g_control == GPU3_CTL_X_CROSS_CLIP  ) {
+		// Control 4: do not put the clip into the geometry, and the batch's
+		// scissor is the whole target, so nothing clips at all.
+		x0 = max( p->cov_x, 0 );  y0 = max( p->cov_y, 0 );
+		x1 = min( p->cov_x + p->cov_w, g_tw );  y1 = min( p->cov_y + p->cov_h, g_th );
+	}
+	else {
+		x0 = max( max( cx0, p->cov_x ), 0 );
+		y0 = max( max( cy0, p->cov_y ), 0 );
+		x1 = min( min( cx1, p->cov_x + p->cov_w ), g_tw );
+		y1 = min( min( cy1, p->cov_y + p->cov_h ), g_th );
+	}
+	if(  x1 <= x0  ||  y1 <= y0  ) {
+		// The single path returns here without counting a draw, so this one must
+		// not count one either. Two paths that count different things cannot be
+		// compared, and "the batch does MORE draws" was the first thing the
+		// cross-path numbers said before this line existed.
+		if(  g_control != GPU3_CTL_T_DRAW_OUTSIDE  ) { return true; }
+		x0 = 0; y0 = 0; x1 = g_tw; y1 = g_th;
+	}
+	g_stats.tx_draws++; g_stats.f_tx_draws++;
+
+	// --- the reasons this run cannot join the batch in progress ----------
+	if(  g_n_tbatch > 0  ) {
+		if(  e->page != g_tbatch_page  ) { gpu3_flush_text( GPU3_TB_PAGE ); }
+		else if(  g_n_tbatch >= GPU3_MAX_TEXT_BATCH  ) { gpu3_flush_text( GPU3_TB_FULL ); }
+		else if(  g_control != GPU3_CTL_X_JOIN_OVERLAP  ) {
+			// Control 6: shrink the bounds by one pixel on each side, so two runs
+			// that share exactly one column are judged disjoint. That is the
+			// off-by-one an overlap test invites, and the one a whole string of
+			// tightly-kerned glyphs will find.
+			const int m = (g_control == GPU3_CTL_X_BOUNDS_OFF1) ? 1 : 0;
+			bool hazard = false;
+			if(  x0 + m < g_tb_dirty_x1  &&  g_tb_dirty_x0 < x1 - m  &&
+			     y0 + m < g_tb_dirty_y1  &&  g_tb_dirty_y0 < y1 - m  ) {
+				for(  int i = 0;  i < g_n_tbatch;  i++  ) {
+					const gpu3_tbi_t *o = &g_tbatch[i];
+					if(  o->qx < x1 - m  &&  x0 + m < o->qx + o->qw  &&
+					     o->qy < y1 - m  &&  y0 + m < o->qy + o->qh  ) { hazard = true; break; }
+				}
+			}
+			if(  hazard  ) { gpu3_flush_text( GPU3_TB_OVERLAP ); }
+		}
+	}
+
+	if(  g_n_tbatch == 0  ) {
+		g_tbatch_page = e->page;
+		g_tb_dirty_x0 = x0; g_tb_dirty_y0 = y0; g_tb_dirty_x1 = x1; g_tb_dirty_y1 = y1;
+	}
+	else {
+		if(  x0 < g_tb_dirty_x0  ) { g_tb_dirty_x0 = x0; }
+		if(  y0 < g_tb_dirty_y0  ) { g_tb_dirty_y0 = y0; }
+		if(  x1 > g_tb_dirty_x1  ) { g_tb_dirty_x1 = x1; }
+		if(  y1 > g_tb_dirty_y1  ) { g_tb_dirty_y1 = y1; }
+	}
+
+	gpu3_tbi_t *it = &g_tbatch[g_n_tbatch];
+	it->qx = x0; it->qy = y0; it->qw = x1 - x0; it->qh = y1 - y0;
+	// Control 7 (§37.19 in code): read the coverage one texel to the right.
+	it->ax = (Sint16)(e->ax + (g_control == GPU3_CTL_X_PAGE_OFF1 ? 1 : 0));
+	it->ay = (Sint16)e->ay;
+	it->ox = (Sint16)p->cov_x; it->oy = (Sint16)p->cov_y;
+	it->w = (Uint16)p->cov_w;  it->h = (Uint16)p->cov_h;
+	it->colour = p->colour;
+	g_n_tbatch++;
+
+	g_stats.tb_logical++;
+
+	// Control 16: a background copy per run anyway, which is what the batch
+	// exists to stop doing. The picture is right and the whole point is lost.
+	if(  g_control == GPU3_CTL_X_BG_ALWAYS  ) { gpu3_flush_text( GPU3_TB_UNSUPPORTED ); }
+	return true;
+}
+
+
 bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
-	// Control 11: let the batch survive a text draw. The text lands under the
-	// sprites that were logically drawn before it.
+	// Control 11 of Q19: let the SPRITE batch survive a text draw.
 	if(  g_control != GPU3_CTL_A_CROSS_TEXT  ) { gpu3_flush_sprites( GPU3_SB_TEXT ); }
 	gpu3_flush_batch( GPU3_FLUSH_TEXT );
 	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
+
+	if(  g_text_path == GPU3_TEXT_BATCH  ) {
+		const Uint64 tt0 = SDL_GetTicksNS();
+
+		/*
+		 * Control 1: swap each pair of consecutive runs on the way IN.
+		 *
+		 * Reversing the batch itself was the first version and it moved nothing,
+		 * for a reason worth keeping: inside a batch no two runs overlap, so
+		 * order there is provably immaterial. The order that matters is the one
+		 * runs ARRIVE in, because that is what the overlap rule sees and what
+		 * decides which side of a flush each one lands on. Swapping here puts
+		 * two overlapping strings in the wrong batches, in the wrong order.
+		 */
+		static gpu3_text_params_t held;
+		static int  held_entry = -1;
+		static bool have_held = false;
+		if(  g_control == GPU3_CTL_X_REORDER  ) {
+			// The ENTRY travels with the params. Holding only the params would
+			// give the delayed run somebody else's coverage, and the control
+			// would then be testing the cache rather than the order.
+			if(  !have_held  ) {
+				held = *p; held_entry = g_cur_text; have_held = true;
+				t_add( &t_tx_rec, SDL_GetTicksNS() - tt0 );
+				return true;
+			}
+			const gpu3_text_params_t first = *p;
+			const gpu3_text_params_t second = held;
+			const int second_entry = held_entry;
+			have_held = false;
+			const bool a = text_batch_add( &first, g_cur_text );
+			const bool b = text_batch_add( &second, second_entry );
+			t_add( &t_tx_rec, SDL_GetTicksNS() - tt0 );
+			return a && b;
+		}
+
+		const bool ok = text_batch_add( p, g_cur_text );
+		t_add( &t_tx_rec, SDL_GetTicksNS() - tt0 );
+		return ok;
+	}
+
 	if(  !g_text_pipe  ) { fail( "text draw with no pipeline" ); return false; }
 	const Uint64 t0 = SDL_GetTicksNS();
 
@@ -2755,6 +3430,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 {
 	if(  !g_in_frame  ) { return false; }
 	gpu3_flush_sprites( GPU3_SB_TINT );
+	gpu3_flush_text( GPU3_TB_TINT );
 	gpu3_flush_batch( GPU3_FLUSH_TINT );
 	if(  !g_text_pipe  ) { fail( "tint with no pipeline" ); return false; }
 
@@ -2792,6 +3468,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_text( GPU3_TB_FRAME );
 	gpu3_flush_sprites( GPU3_SB_FRAME );
 	gpu3_flush_batch( GPU3_FLUSH_FRAME );
 	const Uint64 t0 = SDL_GetTicksNS();
@@ -2856,6 +3533,7 @@ bool gpu3_end_frame()
 
 bool gpu3_readback(PIXVAL *out, int *w, int *h)
 {
+	gpu3_flush_text( GPU3_TB_SUBMIT );
 	gpu3_flush_sprites( GPU3_SB_SUBMIT );
 	gpu3_flush_batch( GPU3_FLUSH_SUBMIT );
 	if(  !g_dev  ||  !g_target  ) { return false; }
@@ -2930,6 +3608,37 @@ void gpu3_report_timing()
 	t_report( &t_sb_up );
 	t_report( &t_sb_rec );
 	t_report( &t_sb_bg );
+	t_report( &t_tb_build );
+	t_report( &t_tb_up );
+	t_report( &t_tb_rec );
+	t_report( &t_tb_bg );
+}
+
+
+void gpu3_report_text_batch()
+{
+	if(  g_text_path != GPU3_TEXT_BATCH  ) {
+		dbg->message( "gpu3_cov", "path=single - no coverage atlas" );
+		return;
+	}
+	const long page_px = gpu3_atlas_page_pixels( GPU3_ATLAS_COVERAGE );
+	long used = 0;
+	for(  int p = 0;  p < gpu3_atlas_pages( GPU3_ATLAS_COVERAGE );  p++  ) {
+		const long u = gpu3_atlas_used_pixels( GPU3_ATLAS_COVERAGE, p );
+		used += u;
+		dbg->message( "gpu3_cov", "page %d: %dx%d used=%ld free=%ld occupancy=%.2f%%"
+		              " shelves=%d largest_free=%ld",
+		              p, g_cov_size, g_cov_size, u, page_px - u,
+		              page_px > 0 ? 100.0 * (double)u / (double)page_px : 0.0,
+		              gpu3_atlas_shelves( GPU3_ATLAS_COVERAGE, p ),
+		              gpu3_atlas_largest_free( GPU3_ATLAS_COVERAGE, p ) );
+	}
+	const long alloc = page_px * (long)gpu3_atlas_pages( GPU3_ATLAS_COVERAGE );
+	dbg->message( "gpu3_cov", "pages=%d size=%d format=R8_UNORM padding=0 entries=%ld"
+	              " used=%ld allocated=%ld occupancy=%.2f%% bytes=%llu",
+	              gpu3_atlas_pages( GPU3_ATLAS_COVERAGE ), g_cov_size, g_stats.tb_entries,
+	              used, alloc, alloc > 0 ? 100.0 * (double)used / (double)alloc : 0.0,
+	              (unsigned long long)g_stats.tb_page_bytes );
 }
 
 
