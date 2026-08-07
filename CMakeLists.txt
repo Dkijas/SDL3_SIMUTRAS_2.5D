@@ -233,6 +233,7 @@ elseif (SIMUTRANS_BACKEND STREQUAL "sdl3")
 	target_sources(simutrans PRIVATE src/simutrans/display/simgraph16.cc src/simutrans/sys/simsys_s3.cc
 		src/simutrans/display/simgraph_gpu3.cc src/simutrans/display/gpu3_renderer.cc
 		src/simutrans/display/gpu3_sprite_atlas.cc
+		src/simutrans/display/gpu3_command_list.cc
 		${BACKUP_SOUND} ${BACKUP_MUSIC})
 	target_compile_definitions(simutrans PRIVATE USE_SIMGRAPH_GPU3=1)
 	target_include_directories(simutrans PRIVATE ${SDL3_INCLUDE_DIRS})

@@ -728,6 +728,7 @@ ifeq ($(BACKEND),sdl3)
   SOURCES += src/simutrans/display/simgraph_gpu3.cc
   SOURCES += src/simutrans/display/gpu3_renderer.cc
   SOURCES += src/simutrans/display/gpu3_sprite_atlas.cc
+  SOURCES += src/simutrans/display/gpu3_command_list.cc
   CFLAGS  += -DUSE_SIMGRAPH_GPU3=1
   ifeq ($(OSTYPE),mingw)
     SOURCES += src/simutrans/sound/win32_sound_xa.cc
