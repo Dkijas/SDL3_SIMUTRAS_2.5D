@@ -14,6 +14,7 @@
 
 #include "gpu3_renderer.h"
 #include "gpu3_shader_manifest.h"
+#include "gpu3_sprite_atlas.h"
 
 #include "../simdebug.h"
 #include "../macros.h"
@@ -26,6 +27,25 @@ struct gpu3_sprite_t {
 	SDL_GPUTexture *tex;
 	int             w, h;
 	int             up_player, up_night, up_blend;   ///< state at upload time
+	/*
+	 * Q19 census. What the decoded block CONTAINS, decided once at upload:
+	 *
+	 *   n_transparent   indices in [0x8020, 0xFFE0] - the P5/P6/P7 alpha classes
+	 *   n_absent        indices >= 0xFFE2 - the holes rle_to_rect leaves, where
+	 *                   trunk simply does not write
+	 *
+	 * This is not decoration. A sprite with neither reads nothing from the target,
+	 * and a sprite that reads nothing is a sprite a batch can group without
+	 * asking what is underneath it.
+	 */
+	long            n_transparent, n_absent;
+
+	/*
+	 * Q19. Where the sprite lives when the atlas path is in force. tex stays
+	 * NULL then - the page belongs to the atlas, not to the entry, and an entry
+	 * that owned a texture it did not create is how a leak starts.
+	 */
+	int             page, ax, ay;
 };
 
 
@@ -111,6 +131,67 @@ static Uint32         g_vbuf_bytes = 0;
 static SDL_GPUTransferBuffer *g_vxfer = NULL;
 static Uint32         g_vxfer_bytes = 0;
 
+/*
+ * Q19: the atlas and the sprite batch.
+ *
+ * The atlas is a small number of big R16 pages, filled lazily. The batch is a
+ * list of quads in call order, exactly like Q18's rectangle batch and for
+ * exactly the same reason - but with one extra rule Q18 did not need, because
+ * a rectangle carries its own colour while a sprite may have to READ what is
+ * already on the target:
+ *
+ *   a sprite that reads the target may join the batch only if its rectangle
+ *   does not touch anything the batch has already written.
+ *
+ * One copy pass per FLUSH then snapshots the union of what the readers need,
+ * and the snapshot is by construction the target as it was before the batch
+ * began. That is the whole correctness argument, and the reason it is enough is
+ * that a texel with nothing to draw is DISCARDED rather than written back: an
+ * absent texel leaves the target alone, so an opaque sprite never has to
+ * consult a snapshot at all.
+ */
+#define GPU3_ATLAS_DEFAULT_SIZE 1024
+#define GPU3_MAX_SPRITE_BATCH   16384
+
+/// What one batched sprite needs. Everything is already in target space and
+/// already clipped: the batch never interprets, it only records.
+struct gpu3_sbi_t {
+	Sint32 qx, qy, qw, qh;    ///< the quad, clipped, in target pixels
+	Sint16 ax, ay;            ///< the sprite's corner inside its atlas page
+	Sint16 ox, oy;            ///< the sprite's UNCLIPPED origin in the target
+	Uint16 w, h;              ///< the sprite's own size
+	Uint16 packed;            ///< player | daynight<<5 | recoded<<6 | blend<<7
+	Uint16 outline;
+	bool   reads_target;
+};
+
+/// 24 bytes. Q18 measured that duplicating small vertices beat maintaining an
+/// index buffer; §18 asks for the same question to be put again here, with the
+/// answer measured rather than assumed. See gpu3_report_atlas().
+struct gpu3_svertex_t {
+	float  x, y;
+	Sint16 ax, ay, ox, oy;
+	Uint16 w, h, packed, outline;
+};
+
+static SDL_GPUTexture *g_atlas[GPU3_ATLAS_MAX_PAGES];
+static int  g_atlas_size = 0;
+static gpu3_sprite_path_t g_sprite_path = GPU3_SPRITE_ATLAS;
+
+static SDL_GPUGraphicsPipeline *g_sbatch_pipe = NULL;
+static gpu3_sbi_t     g_sbatch[GPU3_MAX_SPRITE_BATCH];
+static int            g_n_sbatch = 0;
+static int            g_sbatch_page = -1;
+/// The union of what the batch has written so far, and the fast rejection for
+/// the hazard test. Empty means x1 <= x0.
+static Sint32 g_sb_dirty_x0 = 0, g_sb_dirty_y0 = 0, g_sb_dirty_x1 = 0, g_sb_dirty_y1 = 0;
+static gpu3_svertex_t *g_sverts = NULL;
+static int             g_sverts_cap = 0;
+static SDL_GPUBuffer  *g_sbuf = NULL;
+static Uint32          g_sbuf_bytes = 0;
+static SDL_GPUTransferBuffer *g_sxfer = NULL;
+static Uint32          g_sxfer_bytes = 0;
+
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
 static SDL_GPUTexture *g_swap_tx = NULL;
@@ -174,6 +255,14 @@ static gpu3_timing_t t_tx_cpu  = { "text_cpu",     {}, 0, 0 };
 static gpu3_timing_t t_pr_build = { "batch_build",  {}, 0, 0 };
 static gpu3_timing_t t_pr_up    = { "batch_upload", {}, 0, 0 };
 static gpu3_timing_t t_pr_rec   = { "batch_record", {}, 0, 0 };
+// Q19. The sprite batch, and the two things §30 asks to see separately from it:
+// what one sprite costs to RECORD, which is the number the old path spends a
+// whole render pass on, and what the batch's background copy costs, which is
+// the one thing the old path did per sprite that the new path does per flush.
+static gpu3_timing_t t_sb_build = { "sprite_build",  {}, 0, 0 };
+static gpu3_timing_t t_sb_up    = { "sprite_upload", {}, 0, 0 };
+static gpu3_timing_t t_sb_rec   = { "sprite_record", {}, 0, 0 };
+static gpu3_timing_t t_sb_bg    = { "sprite_bgcopy", {}, 0, 0 };
 
 static void t_add(gpu3_timing_t *t, Uint64 ns)
 {
@@ -468,6 +557,68 @@ static bool create_solid_pipeline(const char *shader_dir)
 }
 
 
+/*
+ * Q19: the batched sprite pipeline. The same idea as the solid one, with a
+ * wider vertex - 24 bytes, holding everything the fragment shader used to read
+ * out of a per-draw cbuffer.
+ *
+ * SHORT4 and USHORT4 rather than four ints: a sprite's origin fits in 16 bits
+ * because a screen coordinate does, and the difference between 24 and 56 bytes
+ * a vertex is 144 against 336 bytes a sprite, which at a thousand sprites is
+ * the difference between an upload worth measuring and one that is not.
+ */
+static bool create_sprite_batch_pipeline(const char *shader_dir)
+{
+	SDL_GPUShader *sv = load_shader( shader_dir, "sprite_batch.vert", 0, 1 );
+	// The same three textures the single path binds, in the same slots: atlas
+	// page, palette, background patch.
+	SDL_GPUShader *sf = load_shader( shader_dir, "sprite_batch.frag", 3, 1 );
+	if(  !sv  ||  !sf  ) {
+		if(  sv  ) { SDL_ReleaseGPUShader( g_dev, sv ); }
+		if(  sf  ) { SDL_ReleaseGPUShader( g_dev, sf ); }
+		return false;
+	}
+
+	SDL_GPUVertexBufferDescription vbd;
+	SDL_zero( vbd );
+	vbd.slot = 0;
+	vbd.pitch = (Uint32)sizeof(gpu3_svertex_t);
+	vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+	SDL_GPUVertexAttribute attrs[3];
+	SDL_zero( attrs );
+	attrs[0].location = 0; attrs[0].buffer_slot = 0;
+	attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;  attrs[0].offset = 0;
+	attrs[1].location = 1; attrs[1].buffer_slot = 0;
+	attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_SHORT4;  attrs[1].offset = 8;
+	attrs[2].location = 2; attrs[2].buffer_slot = 0;
+	attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_USHORT4; attrs[2].offset = 16;
+
+	SDL_GPUColorTargetDescription ct;
+	SDL_zero( ct );
+	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+
+	SDL_GPUGraphicsPipelineCreateInfo pci;
+	SDL_zero( pci );
+	pci.vertex_shader = sv;
+	pci.fragment_shader = sf;
+	pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	pci.vertex_input_state.num_vertex_buffers = 1;
+	pci.vertex_input_state.vertex_buffer_descriptions = &vbd;
+	pci.vertex_input_state.num_vertex_attributes = 3;
+	pci.vertex_input_state.vertex_attributes = attrs;
+	pci.target_info.num_color_targets = 1;
+	pci.target_info.color_target_descriptions = &ct;
+	g_sbatch_pipe = SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+
+	SDL_ReleaseGPUShader( g_dev, sv );
+	SDL_ReleaseGPUShader( g_dev, sf );
+	if(  !g_sbatch_pipe  ) { fail( "sprite batch pipeline: %s", SDL_GetError() ); return false; }
+	g_stats.pipelines_created++;
+	return true;
+}
+
+
 static SDL_GPUTexture *make_r8(int w, int h)
 {
 	SDL_GPUTextureCreateInfo ci;
@@ -554,6 +705,76 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	g_stats.f_uploads++;
 	g_stats.upload_bytes += bytes;
 	g_stats.f_upload_bytes += bytes;
+	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
+	t_add( &t_up, t1 - t0 );
+
+	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	g_stats.transfer_buffers_destroyed++;
+	return true;
+}
+
+
+/*
+ * Q19. The same upload, into a SUBREGION of a page that already exists.
+ *
+ * §13's requirement is one line long and worth stating as such: one new sprite
+ * costs one subupload, and never a rebuild of the page. Nothing here reads the
+ * page, nothing here reallocates it, and there is no path that touches an entry
+ * other than the one being added - which is what makes at_rebuilds a counter
+ * that can be reported as zero rather than a promise.
+ */
+static bool upload_r16_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const PIXVAL *data)
+{
+	const size_t bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size = (Uint32)bytes;
+	SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !tb  ) { fail( "atlas transfer buffer: %s", SDL_GetError() ); return false; }
+	g_stats.transfer_buffers_created++;
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+	if(  !map  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+		g_stats.transfer_buffers_destroyed++;
+		fail( "map atlas transfer buffer: %s", SDL_GetError() );
+		return false;
+	}
+	memcpy( map, data, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, tb );
+
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	SDL_GPUTextureTransferInfo si;
+	SDL_zero( si );
+	si.transfer_buffer = tb;
+	si.pixels_per_row = (Uint32)w;
+	si.rows_per_layer = (Uint32)h;
+	SDL_GPUTextureRegion dr;
+	SDL_zero( dr );
+	dr.texture = tex;
+	dr.x = (Uint32)x; dr.y = (Uint32)y;
+	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
+	SDL_UploadToGPUTexture( cp, &si, &dr, false );
+	SDL_EndGPUCopyPass( cp );
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	if(  f  ) {
+		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		SDL_ReleaseGPUFence( g_dev, f );
+	}
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.command_buffers++;
+	g_stats.copy_passes++;
+	g_stats.submits++;
+	g_stats.uploads++;
+	g_stats.f_uploads++;
+	g_stats.upload_bytes += bytes;
+	g_stats.f_upload_bytes += bytes;
+	g_stats.at_uploads++;
+	g_stats.at_upload_bytes += bytes;
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
 
@@ -673,6 +894,33 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			              " deliberately wrong and its output is not a result", (int)g_control );
 		}
 	}
+
+	/*
+	 * Q19 §21. Two paths, both selectable, neither a fallback for the other.
+	 * "single" is Q16b's, frozen, and the reference every atlas capture is
+	 * compared against; anything that is not "single" is refused by name rather
+	 * than mapped to a default, because a typo that quietly selects the path you
+	 * were trying not to measure is how a comparison stops meaning anything.
+	 */
+	{
+		const char *sp = SDL_getenv( "GPU3_SPRITE_PATH" );
+		if(  !sp  ) { sp = SDL_getenv( "SIMUTRANS_GPU3_SPRITE_PATH" ); }
+		if(  !sp  ||  SDL_strcmp( sp, "atlas" ) == 0  ) { g_sprite_path = GPU3_SPRITE_ATLAS; }
+		else if(  SDL_strcmp( sp, "single" ) == 0  )    { g_sprite_path = GPU3_SPRITE_SINGLE; }
+		else {
+			fail( "GPU3_SPRITE_PATH=\"%s\" is not \"single\" or \"atlas\"", sp );
+			return false;
+		}
+
+		g_atlas_size = GPU3_ATLAS_DEFAULT_SIZE;
+		const char *as = SDL_getenv( "SIMUTRANS_GPU3_ATLAS_SIZE" );
+		if(  as  ) {
+			const int v = SDL_atoi( as );
+			if(  v < 64  ||  v > 16384  ) { fail( "SIMUTRANS_GPU3_ATLAS_SIZE=%s out of range", as ); return false; }
+			g_atlas_size = v;
+		}
+	}
+	memset( g_atlas, 0, sizeof(g_atlas) );
 
 	g_window = (SDL_Window *)sdl_window;
 	if(  !g_window  ) { fail( "no window: dr_get_gpu_window() returned NULL" ); return false; }
@@ -866,6 +1114,36 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		return false;
 	}
 
+	/*
+	 * Q19: the atlas. §21 - if it is asked for and cannot be built, this fails.
+	 * There is no fallback to the single path, silent or otherwise: a renderer
+	 * that quietly changes what it is measuring is the failure the whole
+	 * comparison exists to avoid.
+	 */
+	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+		if(  !create_sprite_batch_pipeline( shader_dir )  ) { gpu3_destroy(); return false; }
+		gpu3_atlas_set_overflow_silently( g_control == GPU3_CTL_A_OVERFLOW );
+		gpu3_atlas_set_stuck_on_page0( g_control == GPU3_CTL_A_STUCK_PAGE0 );
+		gpu3_atlas_set_no_advance( g_control == GPU3_CTL_A_NEIGHBOUR );
+		gpu3_atlas_reset( g_atlas_size );
+		if(  !gpu3_atlas_add_page()  ) { fail( "atlas: no page" ); gpu3_destroy(); return false; }
+		g_atlas[0] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+		if(  !g_atlas[0]  ) {
+			fail( "atlas page 0 (%dx%d): %s - the device refused the size",
+			      g_atlas_size, g_atlas_size, SDL_GetError() );
+			gpu3_destroy();
+			return false;
+		}
+		g_stats.at_page_allocs++;
+		g_stats.at_pages = 1;
+		g_stats.at_page_bytes = (uint64)g_atlas_size * (uint64)g_atlas_size * sizeof(PIXVAL);
+		dbg->message( "gpu3", "sprite path=atlas pages=1 size=%dx%d format=R16_UNORM padding=0",
+		              g_atlas_size, g_atlas_size );
+	}
+	else {
+		dbg->message( "gpu3", "sprite path=single - one texture per sprite, one pass per draw" );
+	}
+
 	dbg->message( "gpu3", "device driver=%s name=%s shader=%s swapchain=%s present=%s"
 	              " frames_in_flight=%d target=%dx%d",
 	              g_driver, g_devname, g_shader_suffix, g_swapfmt, g_presentmode,
@@ -893,6 +1171,27 @@ void gpu3_destroy()
 	}
 	g_n_sprites = keep;
 	g_cur_sprite = -1;
+
+	// Q19 control 20: keep one atlas page alive on purpose. Nothing else changes,
+	// and the ledger has to be the thing that notices.
+	const int p_keep = (g_control == GPU3_CTL_A_LEAK_PAGE  &&  gpu3_atlas_pages() > 0) ? 1 : 0;
+	for(  int i = p_keep;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_atlas[i] ); }
+	g_n_sbatch = 0;
+	g_sbatch_page = -1;
+	if(  g_sbatch_pipe  ) {
+		SDL_ReleaseGPUGraphicsPipeline( g_dev, g_sbatch_pipe );
+		g_sbatch_pipe = NULL;
+		g_stats.pipelines_destroyed++;
+	}
+	if(  g_sbuf  ) { SDL_ReleaseGPUBuffer( g_dev, g_sbuf ); g_sbuf = NULL; g_sbuf_bytes = 0; }
+	if(  g_sxfer  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_sxfer );
+		g_sxfer = NULL;
+		g_sxfer_bytes = 0;
+		g_stats.transfer_buffers_destroyed++;
+	}
+	free( g_sverts );  g_sverts = NULL;  g_sverts_cap = 0;
+	gpu3_atlas_reset( g_atlas_size );
 
 	// Q17 control 15: keep one coverage texture alive on purpose, so the ledger
 	// has to report a non-zero and cannot pass by never being tested.
@@ -999,8 +1298,32 @@ bool gpu3_resize(int w, int h)
 		g_cur_text = -1;
 	}
 
+	/*
+	 * Q19 control 19: throw the atlas away because the window changed size. It
+	 * is the same plausible mistake Q17's control 16 makes about the text cache
+	 * and is wrong for the same reason: a sprite's pixels do not depend on the
+	 * size of the window it is drawn into. The pages are released and every
+	 * entry loses its placement, so the whole working set has to be decoded and
+	 * uploaded again - visible only in at_uploads and at_page_recreations.
+	 */
+	if(  g_control == GPU3_CTL_A_RESIZE_ATLAS  &&  gpu3_atlas_pages() > 0  ) {
+		dbg->message( "gpu3_control", "control 19: dropping the atlas on resize (%d entries)", g_n_sprites );
+		g_n_sbatch = 0;
+		g_sbatch_page = -1;
+		for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_atlas[i] ); }
+		gpu3_atlas_reset( g_atlas_size );
+		gpu3_atlas_add_page();
+		g_atlas[0] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+		g_stats.at_page_recreations++;
+		g_stats.at_page_allocs++;
+		g_n_sprites = 0;
+		g_cur_sprite = -1;
+		g_stats.sprite_textures_alive = 0;
+	}
+
 	// Q18. Anything still in the batch belongs to the OLD target size, so it goes
 	// out before the target changes underneath it.
+	gpu3_flush_sprites( GPU3_SB_TARGET );
 	gpu3_flush_batch( GPU3_FLUSH_TARGET );
 
 	// Control 20: rebuild the pipelines because the window changed size. They do
@@ -1050,12 +1373,75 @@ bool gpu3_upload_tables(const PIXVAL *img)
 }
 
 
-static uint32 mutate_key(uint32 key, int player)
+static uint32 mutate_key(uint32 key, int player, int night)
 {
 	// Control 10 folds the player into the key. Nothing else changes: the same
 	// sprite is then a different cache entry per player, and the miss and
 	// re-upload counters are where that shows up.
-	return (g_control == GPU3_CTL_KEY_WITH_PLAYER) ? (key ^ ((uint32)(player + 1) << 24)) : key;
+	//
+	// Q19 controls 1 and 2 are the same mistake made against the atlas, where it
+	// costs a rectangle of a page rather than a small texture and therefore has
+	// somewhere new to show: occupancy.
+	if(  g_control == GPU3_CTL_KEY_WITH_PLAYER  ||  g_control == GPU3_CTL_A_KEY_PLAYER  ) {
+		return key ^ ((uint32)(player + 1) << 24);
+	}
+	if(  g_control == GPU3_CTL_A_KEY_NIGHT  ) {
+		return key ^ ((uint32)(night + 1) << 20);
+	}
+	return key;
+}
+
+
+/*
+ * Q19. Places one sprite in the atlas, opening a page when the packer says the
+ * ones that exist are full. §14: a second page is allowed, a repack is not, so
+ * this can only ever end in "placed" or "refused" - there is no third path in
+ * which existing entries move.
+ */
+static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL *idx)
+{
+	gpu3_atlas_rect_t r;
+	if(  !gpu3_atlas_place( w, h, &r )  ) {
+		if(  !gpu3_atlas_add_page()  ) {
+			g_stats.at_place_failures++;
+			fail( "atlas full: %d pages of %dx%d, sprite %dx%d does not fit",
+			      gpu3_atlas_pages(), g_atlas_size, g_atlas_size, w, h );
+			return false;
+		}
+		const int page = gpu3_atlas_pages() - 1;
+		g_atlas[page] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+		if(  !g_atlas[page]  ) {
+			fail( "atlas page %d (%dx%d): %s", page, g_atlas_size, g_atlas_size, SDL_GetError() );
+			return false;
+		}
+		g_stats.at_page_allocs++;
+		g_stats.at_pages = gpu3_atlas_pages();
+		g_stats.at_page_bytes = (uint64)g_stats.at_pages * (uint64)g_atlas_size * (uint64)g_atlas_size * sizeof(PIXVAL);
+		if(  !gpu3_atlas_place( w, h, &r )  ) {
+			g_stats.at_place_failures++;
+			fail( "sprite %dx%d does not fit a fresh %dx%d page", w, h, g_atlas_size, g_atlas_size );
+			return false;
+		}
+	}
+
+	if(  r.page < 0  ||  r.page >= GPU3_ATLAS_MAX_PAGES  ||  !g_atlas[r.page]  ) {
+		fail( "atlas placed on page %d, which has no texture", r.page );
+		return false;
+	}
+
+	// Control 9 lives in the packer, not here - see gpu3_atlas_set_no_advance().
+	// Two earlier versions of it lived here, shifting a placement by one texel
+	// and then by half a height, and neither moved a pixel: most sprites open
+	// their own shelf at x = 0, and the rows a small shift lands on are the ones
+	// the RLE left empty. The mistake worth modelling is the packer forgetting
+	// to advance, not a corner nudged.
+	if(  !upload_r16_sub( g_atlas[r.page], r.x, r.y, w, h, idx )  ) { return false; }
+
+	s->page = r.page; s->ax = r.x; s->ay = r.y;
+	s->tex = NULL;
+	g_stats.at_entries++;
+	g_stats.at_used_texels += (long)w * (long)h;
+	return true;
 }
 
 
@@ -1078,7 +1464,43 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 {
 	if(  !g_dev  ) { return false; }
 
-	const uint32 real_key = mutate_key( key, player );
+	const uint32 real_key = mutate_key( key, player, night );
+
+	/*
+	 * Control 16: never look, so every draw makes a fresh atlas entry for a
+	 * sprite that is already there. Costs nothing visible and eats the page -
+	 * which is the point: a duplicate entry is a bug you only see in occupancy.
+	 *
+	 * Control 15 is its mirror: claim a hit for a key that was never uploaded.
+	 * The lookup succeeds, the draw reads whatever that rectangle happens to
+	 * hold, and the picture is wrong in a way a hit-rate counter applauds.
+	 */
+	if(  g_control == GPU3_CTL_A_DUP_ENTRY  &&  idx  ) {
+		// fall through to the miss path with a key nothing will ever match
+		g_stats.cache_misses++;
+		if(  g_n_sprites >= GPU3_MAX_SPRITES  ) { fail( "sprite cache full" ); return false; }
+		gpu3_sprite_t *s = &g_sprites[g_n_sprites];
+		memset( s, 0, sizeof(*s) );
+		s->key = real_key ^ 0x80000000u ^ (uint32)g_n_sprites;
+		s->w = w; s->h = h;
+		s->up_player = player; s->up_night = night; s->up_blend = blend;
+		if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+			if(  !atlas_place_and_upload( s, w, h, idx )  ) { return false; }
+		}
+		else {
+			s->tex = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+			if(  !s->tex  ||  !upload_r16( s->tex, w, h, idx )  ) { return false; }
+		}
+		g_cur_sprite = g_n_sprites;
+		g_n_sprites++;
+		g_stats.sprite_textures_alive++;
+		return true;
+	}
+	if(  g_control == GPU3_CTL_A_FAKE_HIT  &&  g_n_sprites > 0  ) {
+		g_stats.cache_hits++;
+		g_cur_sprite = 0;   // whatever was uploaded first, whoever asked
+		return true;
+	}
 
 	for(  int i = 0;  i < g_n_sprites;  i++  ) {
 		if(  g_sprites[i].key == real_key  ) {
@@ -1093,6 +1515,21 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 				g_stats.sprite_textures_alive++;
 				g_stats.reuploads_night++;
 				s->up_night = night;
+				g_cur_sprite = i;
+				return true;
+			}
+			/*
+			 * Q19 controls 4 and 5: re-upload because the player changed, or
+			 * because the sprite landed somewhere else. Both are the mistake
+			 * §8 names - state that belongs in a draw put into the cache - and
+			 * both are visible only in at_uploads, never in the picture.
+			 */
+			if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  idx  &&
+			     ( (g_control == GPU3_CTL_A_UPLOAD_COLOUR  &&  s->up_player != player)  ||
+			       g_control == GPU3_CTL_A_UPLOAD_POS ) ) {
+				upload_r16_sub( g_atlas[s->page], s->ax, s->ay, s->w, s->h, idx );
+				g_stats.reuploads_composition++;
+				s->up_player = player;
 				g_cur_sprite = i;
 				return true;
 			}
@@ -1115,17 +1552,132 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 		return false;
 	}
 
-	SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-	if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
-	if(  !upload_r16( t, w, h, idx )  ) { SDL_ReleaseGPUTexture( g_dev, t ); g_stats.textures_destroyed++; return false; }
-
 	gpu3_sprite_t *s = &g_sprites[g_n_sprites];
-	s->key = real_key; s->tex = t; s->w = w; s->h = h;
+	memset( s, 0, sizeof(*s) );
+	s->key = real_key; s->w = w; s->h = h;
 	s->up_player = player; s->up_night = night; s->up_blend = blend;
+
+	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+		if(  !atlas_place_and_upload( s, w, h, idx )  ) { return false; }
+
+		/*
+		 * Control 3: a new sprite re-uploads every entry that is already in the
+		 * page. The picture does not change - the data is the same - and the
+		 * cost is quadratic in the number of distinct sprites, which is the
+		 * shape of an atlas that "rebuilds" instead of appending.
+		 */
+		if(  g_control == GPU3_CTL_A_REUPLOAD_ALL  ) {
+			for(  int i = 0;  i < g_n_sprites;  i++  ) {
+				const gpu3_sprite_t *o = &g_sprites[i];
+				if(  o->tex == NULL  ) {
+					// the same bytes, written again, one region at a time
+					upload_r16_sub( g_atlas[o->page], o->ax, o->ay, o->w, o->h, idx );
+				}
+			}
+			g_stats.at_rebuilds++;
+		}
+	}
+	else {
+		SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+		if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+		if(  !upload_r16( t, w, h, idx )  ) { release_texture( t ); return false; }
+		s->tex = t;
+	}
+
+	for(  int i = 0;  i < w * h;  i++  ) {
+		const PIXVAL v = idx[i];
+		if(  v >= 0xFFE2  )                      { s->n_absent++; }
+		else if(  v >= 0x8020  &&  v <= 0xFFE0  ) { s->n_transparent++; }
+	}
 	g_cur_sprite = g_n_sprites;
 	g_n_sprites++;
 	g_stats.sprite_textures_alive++;
+	g_stats.at_metadata_bytes = (long)(sizeof(gpu3_sprite_t) * (size_t)g_n_sprites);
 	return true;
+}
+
+
+gpu3_sprite_path_t gpu3_sprite_path() { return g_sprite_path; }
+
+
+/*
+ * Q19 census, the part that decides the design. An entry that contains no
+ * transparent index never reads the target: its holes can be dropped and its
+ * body written. Counting ENTRIES answers what the atlas has to hold; counting
+ * DRAWS answers what the batch can group, and the two are not the same number.
+ */
+static long cen_draw_opaque = 0, cen_draw_holed = 0, cen_draw_alpha = 0, cen_draw_blend = 0;
+
+
+void gpu3_report_sprites()
+{
+	if(  g_n_sprites <= 0  ) { return; }
+	dbg->message( "gpu3_sprites", "draws by class: opaque=%ld holed=%ld alpha=%ld blended=%ld",
+	              cen_draw_opaque, cen_draw_holed, cen_draw_alpha, cen_draw_blend );
+
+	// The size histogram §10 asks for, plus the content classes §15 needs. Every
+	// resident entry, not a sample: the whole question is what a real window's
+	// working set looks like, and an average would answer it wrongly.
+	long texels = 0, opaque = 0, holed = 0, alpha = 0;
+	int  maxw = 0, maxh = 0, maxarea = 0;
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		const gpu3_sprite_t *s = &g_sprites[i];
+		texels += (long)s->w * (long)s->h;
+		if(  s->w > maxw  ) { maxw = s->w; }
+		if(  s->h > maxh  ) { maxh = s->h; }
+		if(  s->w * s->h > maxarea  ) { maxarea = s->w * s->h; }
+		if(  s->n_transparent > 0  )  { alpha++; }
+		else if(  s->n_absent > 0  )  { holed++; }
+		else                          { opaque++; }
+	}
+	dbg->message( "gpu3_sprites", "entries=%d texels=%ld bytes=%ld largest=%dx%d largest_area=%d"
+	              "  opaque=%ld holed=%ld alpha=%ld",
+	              g_n_sprites, texels, texels * 2, maxw, maxh, maxarea, opaque, holed, alpha );
+
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		const gpu3_sprite_t *s = &g_sprites[i];
+		dbg->message( "gpu3_sprite", "%2d key=%u %dx%d texels=%d transparent=%ld absent=%ld"
+		              " page=%d at=%d,%d",
+		              i, s->key, s->w, s->h, s->w * s->h, s->n_transparent, s->n_absent,
+		              s->tex ? -1 : s->page, s->ax, s->ay );
+	}
+}
+
+
+void gpu3_report_atlas()
+{
+	if(  g_sprite_path != GPU3_SPRITE_ATLAS  ) {
+		dbg->message( "gpu3_atlas", "path=single - no atlas" );
+		return;
+	}
+	const long page_px = gpu3_atlas_page_pixels();
+	long used = 0;
+	for(  int p = 0;  p < gpu3_atlas_pages();  p++  ) {
+		const long u = gpu3_atlas_used_pixels( p );
+		used += u;
+		dbg->message( "gpu3_atlas", "page %d: %dx%d used=%ld free=%ld occupancy=%.1f%%"
+		              " shelves=%d largest_free=%ld",
+		              p, g_atlas_size, g_atlas_size, u, page_px - u,
+		              page_px > 0 ? 100.0 * (double)u / (double)page_px : 0.0,
+		              gpu3_atlas_shelves( p ), gpu3_atlas_largest_free( p ) );
+	}
+	const long alloc = page_px * (long)gpu3_atlas_pages();
+	dbg->message( "gpu3_atlas", "pages=%d size=%d format=R16_UNORM padding=0 entries=%ld"
+	              " used=%ld allocated=%ld occupancy=%.1f%% bytes=%llu metadata=%ld",
+	              gpu3_atlas_pages(), g_atlas_size, g_stats.at_entries, used, alloc,
+	              alloc > 0 ? 100.0 * (double)used / (double)alloc : 0.0,
+	              (unsigned long long)g_stats.at_page_bytes, g_stats.at_metadata_bytes );
+
+	// §18. Both answers, from the same run, rather than a preference: what the
+	// six-vertex quads actually cost and what an indexed buffer would have.
+	const long quads = g_stats.sb_vertices / 6;
+	dbg->message( "gpu3_atlas", "vertex_size=%d vertices_per_sprite=6 bytes_per_sprite=%d"
+	              "  indexed_would_be=%d bytes_per_sprite (4 vertices + 6 uint16)"
+	              "  quads=%ld unindexed=%lld indexed=%lld",
+	              (int)sizeof(gpu3_svertex_t), (int)sizeof(gpu3_svertex_t) * 6,
+	              (int)sizeof(gpu3_svertex_t) * 4 + 12, quads,
+	              (long long)quads * (long long)sizeof(gpu3_svertex_t) * 6,
+	              (long long)quads * ((long long)sizeof(gpu3_svertex_t) * 4 + 12) );
 }
 
 
@@ -1185,6 +1737,8 @@ static void bind_and_push(SDL_GPURenderPass *rp, SDL_GPUTexture *sprite, SDL_GPU
 void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 {
 	if(  !g_in_frame  ) { return; }
+	// Writes to the target immediately, so anything deferred goes out first.
+	gpu3_flush_sprites( GPU3_SB_PRIM );
 	const int x0 = max( x, 0 );
 	const int y0 = max( y, 0 );
 	const int x1 = min( x + w, g_tw );
@@ -1225,11 +1779,31 @@ void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 }
 
 
+static bool sprite_batch_add(const gpu3_draw_params_t *p);
+
+
 bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
-	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
 	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
+
+	{
+		const gpu3_sprite_t *cs = &g_sprites[g_cur_sprite];
+		if(       p->blend != 0        ) { cen_draw_blend++; }
+		else if(  cs->n_transparent > 0 ) { cen_draw_alpha++; }
+		else if(  cs->n_absent > 0      ) { cen_draw_holed++; }
+		else                             { cen_draw_opaque++; }
+	}
+
+	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+		// The solid-rectangle batch is flushed here and not the other way round:
+		// Q18 put the primitives in front of the sprites and Q19 does not get to
+		// change that order just because it now has a batch of its own.
+		gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+		return sprite_batch_add( p );
+	}
+
+	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
 	if(  !g_sprite_pipe  ) { fail( "draw with no pipeline" ); return false; }
 
 	// The scissor is the real clipping. It is intersected here and nowhere in
@@ -1320,6 +1894,361 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 
 
 /* ------------------------------------------------------------------------ */
+/* Q19: the sprite batch                                                      */
+/* ------------------------------------------------------------------------ */
+
+static bool ensure_sprite_vertex_room(int quads)
+{
+	const int need = quads * 6;
+	if(  need > g_sverts_cap  ) {
+		const int cap = need + need / 2 + 256;
+		gpu3_svertex_t *nv = (gpu3_svertex_t *)realloc( g_sverts, sizeof(gpu3_svertex_t) * (size_t)cap );
+		if(  !nv  ) { fail( "sprite vertex staging %d", cap ); return false; }
+		g_sverts = nv;
+		g_sverts_cap = cap;
+	}
+
+	const Uint32 bytes = (Uint32)(sizeof(gpu3_svertex_t) * (size_t)need);
+	if(  bytes > g_sbuf_bytes  ) {
+		// Grow, never shrink - the same rule Q18's buffer follows, and the same
+		// reason: "reallocations" is only a number worth reporting if a buffer
+		// cannot oscillate.
+		if(  g_sbuf  ) { SDL_ReleaseGPUBuffer( g_dev, g_sbuf ); g_sbuf = NULL; }
+		SDL_GPUBufferCreateInfo bci;
+		SDL_zero( bci );
+		bci.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+		bci.size = bytes + bytes / 2 + 4096;
+		g_sbuf = SDL_CreateGPUBuffer( g_dev, &bci );
+		if(  !g_sbuf  ) { fail( "sprite vertex buffer %u bytes: %s", bci.size, SDL_GetError() ); return false; }
+		g_sbuf_bytes = bci.size;
+		g_stats.sb_buffer_reallocs++;
+		g_stats.sb_buffer_capacity = g_sbuf_bytes;
+	}
+	if(  bytes > g_sxfer_bytes  ) {
+		if(  g_sxfer  ) {
+			SDL_ReleaseGPUTransferBuffer( g_dev, g_sxfer );
+			g_sxfer = NULL;
+			g_stats.transfer_buffers_destroyed++;
+		}
+		SDL_GPUTransferBufferCreateInfo tci;
+		SDL_zero( tci );
+		tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		tci.size = bytes + bytes / 2 + 4096;
+		g_sxfer = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+		if(  !g_sxfer  ) { fail( "sprite transfer buffer: %s", SDL_GetError() ); return false; }
+		g_stats.transfer_buffers_created++;
+		g_sxfer_bytes = tci.size;
+	}
+	return true;
+}
+
+
+static void sb_count_flush(gpu3_sprite_flush_t why)
+{
+	switch(  why  ) {
+		case GPU3_SB_PAGE:        g_stats.sb_flush_page++;        break;
+		case GPU3_SB_CLIP:        g_stats.sb_flush_clip++;        break;
+		case GPU3_SB_TEXT:        g_stats.sb_flush_text++;        break;
+		case GPU3_SB_PRIM:        g_stats.sb_flush_prim++;        break;
+		case GPU3_SB_TINT:        g_stats.sb_flush_tint++;        break;
+		case GPU3_SB_OVERLAP:     g_stats.sb_flush_overlap++;     break;
+		case GPU3_SB_FULL:        g_stats.sb_flush_full++;        break;
+		case GPU3_SB_FRAME:       g_stats.sb_flush_frame++;       break;
+		case GPU3_SB_SUBMIT:      g_stats.sb_flush_submit++;      break;
+		case GPU3_SB_TARGET:      g_stats.sb_flush_target++;      break;
+		case GPU3_SB_BLEND:       g_stats.sb_flush_blend++;       break;
+		case GPU3_SB_UNSUPPORTED: g_stats.sb_flush_unsupported++; break;
+	}
+}
+
+
+/*
+ * Emit the batch: at most one copy pass, exactly one render pass, exactly one
+ * draw.
+ *
+ * The copy pass is the interesting half. It snapshots the union of what the
+ * READERS in this batch need - not the whole target, and not one patch per
+ * sprite. Because a reader is only ever admitted when its rectangle touches
+ * nothing the batch has already written, that snapshot is the target as it
+ * stood before the batch started, which is exactly what each of those sprites
+ * would have seen drawn on its own.
+ *
+ * A batch with no readers skips the copy pass entirely, and on a real window
+ * that is most of them.
+ */
+void gpu3_flush_sprites(gpu3_sprite_flush_t why)
+{
+	if(  g_n_sbatch <= 0  ) { return; }
+	if(  !g_in_frame  ||  !g_sbatch_pipe  ) { g_n_sbatch = 0; return; }
+
+	const int n = g_n_sbatch;
+	// Emptied FIRST: everything below can fail, and a batch that stays behind
+	// after a failed flush would be drawn twice.
+	g_n_sbatch = 0;
+	const int page = g_sbatch_page;
+	g_sbatch_page = -1;
+	g_sb_dirty_x1 = g_sb_dirty_x0;
+
+	g_stats.sb_flushes++;
+	sb_count_flush( why );
+
+	// --- the readers' snapshot -------------------------------------------
+	int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+	bool need_bg = false;
+	for(  int i = 0;  i < n;  i++  ) {
+		const gpu3_sbi_t *it = &g_sbatch[i];
+		if(  !it->reads_target  ) { continue; }
+		if(  !need_bg  ) { bx0 = it->qx; by0 = it->qy; bx1 = it->qx + it->qw; by1 = it->qy + it->qh; need_bg = true; }
+		else {
+			if(  it->qx < bx0  ) { bx0 = it->qx; }
+			if(  it->qy < by0  ) { by0 = it->qy; }
+			if(  it->qx + it->qw > bx1  ) { bx1 = it->qx + it->qw; }
+			if(  it->qy + it->qh > by1  ) { by1 = it->qy + it->qh; }
+		}
+	}
+
+	if(  need_bg  ) {
+		const Uint64 tb0 = SDL_GetTicksNS();
+		if(  !ensure_scratch( bx1 - bx0, by1 - by0 )  ) { return; }
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+		SDL_GPUTextureLocation src, dst;
+		SDL_zero( src ); SDL_zero( dst );
+		src.texture = g_target; src.x = (Uint32)bx0; src.y = (Uint32)by0;
+		dst.texture = g_scratch; dst.x = 0; dst.y = 0;
+		SDL_CopyGPUTextureToTexture( cp, &src, &dst, (Uint32)(bx1 - bx0), (Uint32)(by1 - by0), 1, false );
+		SDL_EndGPUCopyPass( cp );
+		g_stats.copy_passes++; g_stats.f_copy_passes++;
+		g_stats.sb_bg_copies++;
+		t_add( &t_sb_bg, SDL_GetTicksNS() - tb0 );
+	}
+
+	// --- vertices, in call order -----------------------------------------
+	const Uint64 t0 = SDL_GetTicksNS();
+	if(  !ensure_sprite_vertex_room( n )  ) { return; }
+
+	/*
+	 * Control 10: sort the batch by where each sprite sits in the atlas. It is
+	 * the classic "group by texture" optimisation, and inside one draw it is a
+	 * reordering of composition: two sprites that overlap swap which one is on
+	 * top. An insertion sort, so equal keys keep their order and the mutation is
+	 * exactly the reordering and nothing else.
+	 */
+	if(  g_control == GPU3_CTL_A_SORT_BY_PAGE  ) {
+		for(  int i = 1;  i < n;  i++  ) {
+			const gpu3_sbi_t key = g_sbatch[i];
+			const long kk = (long)key.ay * 65536L + (long)key.ax;
+			int j = i - 1;
+			while(  j >= 0  &&  (long)g_sbatch[j].ay * 65536L + (long)g_sbatch[j].ax > kk  ) {
+				g_sbatch[j + 1] = g_sbatch[j];
+				j--;
+			}
+			g_sbatch[j + 1] = key;
+		}
+	}
+	for(  int i = 0;  i < n;  i++  ) {
+		const gpu3_sbi_t *it = &g_sbatch[i];
+		const float x0 = (float)it->qx,           y0 = (float)it->qy;
+		const float x1 = (float)(it->qx + it->qw), y1 = (float)(it->qy + it->qh);
+		gpu3_svertex_t *v = &g_sverts[i * 6];
+		for(  int k = 0;  k < 6;  k++  ) {
+			v[k].ax = it->ax; v[k].ay = it->ay;
+			v[k].ox = it->ox; v[k].oy = it->oy;
+			v[k].w = it->w; v[k].h = it->h;
+			v[k].packed = it->packed; v[k].outline = it->outline;
+		}
+		v[0].x = x0; v[0].y = y0;   v[1].x = x1; v[1].y = y0;   v[2].x = x0; v[2].y = y1;
+		v[3].x = x1; v[3].y = y0;   v[4].x = x1; v[4].y = y1;   v[5].x = x0; v[5].y = y1;
+	}
+	t_add( &t_sb_build, SDL_GetTicksNS() - t0 );
+
+	const Uint32 bytes = (Uint32)(sizeof(gpu3_svertex_t) * (size_t)n * 6);
+	const Uint64 t1 = SDL_GetTicksNS();
+	{
+		void *map = SDL_MapGPUTransferBuffer( g_dev, g_sxfer, true );
+		if(  !map  ) { fail( "map sprite transfer buffer: %s", SDL_GetError() ); return; }
+		memcpy( map, g_sverts, bytes );
+		SDL_UnmapGPUTransferBuffer( g_dev, g_sxfer );
+
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+		SDL_GPUTransferBufferLocation src;
+		SDL_zero( src );
+		src.transfer_buffer = g_sxfer; src.offset = 0;
+		SDL_GPUBufferRegion dstr;
+		SDL_zero( dstr );
+		dstr.buffer = g_sbuf; dstr.offset = 0; dstr.size = bytes;
+		SDL_UploadToGPUBuffer( cp, &src, &dstr, true );
+		SDL_EndGPUCopyPass( cp );
+		g_stats.copy_passes++; g_stats.f_copy_passes++;
+	}
+	t_add( &t_sb_up, SDL_GetTicksNS() - t1 );
+	g_stats.sb_buffer_bytes += bytes;
+	if(  n > g_stats.sb_buffer_high_water  ) { g_stats.sb_buffer_high_water = n; }
+
+	// --- one render pass, one draw ---------------------------------------
+	const Uint64 t2 = SDL_GetTicksNS();
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	// Always LOAD. A batch covers its own quads and nothing else, so whatever is
+	// outside them has to survive - including the first batch of a frame, whose
+	// background gpu3_fill_rect has already written.
+	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { 0, 0, g_tw, g_th };
+	SDL_SetGPUScissor( rp, &sc );
+
+	SDL_BindGPUGraphicsPipeline( rp, g_sbatch_pipe );
+	g_stats.sb_pipeline_binds++;
+
+	SDL_GPUTextureSamplerBinding b[3];
+	b[0].texture = (page >= 0 && g_atlas[page]) ? g_atlas[page] : g_null; b[0].sampler = g_nearest;
+	b[1].texture = g_pal;                                                 b[1].sampler = g_nearest;
+	b[2].texture = need_bg ? g_scratch : g_null;                          b[2].sampler = g_nearest;
+	SDL_BindGPUFragmentSamplers( rp, 0, b, 3 );
+
+	// The same cbuffer layout the single path uses, so one fragment shader can
+	// serve both. Only cfg.w (the break bits) and cfg5.xy (the patch origin) are
+	// read on this path; everything else now travels per vertex.
+	Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+	memset( params, 0, sizeof(params) );
+	memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+	params[16] = bx0;
+	params[17] = by0;
+	params[18] = 1;
+	SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
+
+	const Sint32 vcfg[4] = { g_tw, g_th, 0, 0 };
+	SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
+
+	SDL_GPUBufferBinding vb;
+	SDL_zero( vb );
+	vb.buffer = g_sbuf; vb.offset = 0;
+	SDL_BindGPUVertexBuffers( rp, 0, &vb, 1 );
+	SDL_DrawGPUPrimitives( rp, n * 6, 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+	t_add( &t_sb_rec, SDL_GetTicksNS() - t2 );
+
+	g_stats.render_passes++;  g_stats.f_render_passes++;
+	g_stats.sb_render_passes++;
+	g_stats.draws++;          g_stats.f_draws++;
+	g_stats.sb_draws++;
+	g_stats.sb_vertices += n * 6;
+	g_target_loaded = true;
+}
+
+
+/// True when @p a and @p b share at least one pixel. Half-open, like every
+/// rectangle in this renderer since Q18: w and h are counts.
+static inline bool rects_overlap(const gpu3_sbi_t *a, Sint32 x, Sint32 y, Sint32 w, Sint32 h)
+{
+	return a->qx < x + w  &&  x < a->qx + a->qw  &&  a->qy < y + h  &&  y < a->qy + a->qh;
+}
+
+
+static bool sprite_batch_add(const gpu3_draw_params_t *p)
+{
+	const gpu3_sprite_t *s = &g_sprites[g_cur_sprite];
+	if(  s->tex != NULL  ) { fail( "atlas path reached a sprite that has its own texture" ); return false; }
+	if(  !g_sbatch_pipe  ) { fail( "draw with no sprite batch pipeline" ); return false; }
+
+	// The quad: trunk's clip, applied on the CPU, exactly as the single path's
+	// scissor applies it. Control 13 skips this and relies on a scissor the batch
+	// no longer sets per sprite - which is what "batching across a clip change"
+	// actually breaks.
+	int x0, y0, x1, y1;
+	if(  g_control == GPU3_CTL_A_CROSS_CLIP  ) {
+		x0 = max( p->org_x, 0 );  y0 = max( p->org_y, 0 );
+		x1 = min( p->org_x + p->sprite_w, g_tw );  y1 = min( p->org_y + p->sprite_h, g_th );
+	}
+	else {
+		x0 = max( max( p->clip_x0, p->org_x ), 0 );
+		y0 = max( max( p->clip_y0, p->org_y ), 0 );
+		x1 = min( min( p->clip_x1, p->org_x + p->sprite_w ), g_tw );
+		y1 = min( min( p->clip_y1, p->org_y + p->sprite_h ), g_th );
+	}
+	if(  x1 <= x0  ||  y1 <= y0  ) { return true; }
+
+	/*
+	 * Does this sprite have to read what is under it?
+	 *
+	 *   a blend mode    always, by definition;
+	 *   an alpha texel  always - blend_alpha32 takes the background as an operand;
+	 *   a hole          NO. The batch discards there, and a texel that is not
+	 *                   written leaves the target alone, which is what trunk's
+	 *                   "do not write" means. This is the whole reason a real
+	 *                   window batches at all.
+	 */
+	const bool reads = (p->blend != 0)  ||  (s->n_transparent > 0);
+
+	// --- the four reasons this sprite cannot join the batch in progress ---
+	if(  g_n_sbatch > 0  ) {
+		if(  s->page != g_sbatch_page  ) { gpu3_flush_sprites( GPU3_SB_PAGE ); }
+		else if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_flush_sprites( GPU3_SB_FULL ); }
+		else if(  reads  &&  g_control != GPU3_CTL_A_CROSS_BLEND  ) {
+			// Fast rejection on the batch's bounding box; the exact test only
+			// runs when the box says it might matter.
+			bool hazard = false;
+			if(  x0 < g_sb_dirty_x1  &&  g_sb_dirty_x0 < x1  &&
+			     y0 < g_sb_dirty_y1  &&  g_sb_dirty_y0 < y1  ) {
+				for(  int i = 0;  i < g_n_sbatch;  i++  ) {
+					if(  rects_overlap( &g_sbatch[i], x0, y0, x1 - x0, y1 - y0 )  ) { hazard = true; break; }
+				}
+			}
+			if(  hazard  ) { gpu3_flush_sprites( GPU3_SB_OVERLAP ); }
+		}
+	}
+
+	if(  g_n_sbatch == 0  ) {
+		if(  g_sbatch_page >= 0  &&  g_sbatch_page != s->page  ) { g_stats.sb_page_switches++; }
+		g_sbatch_page = s->page;
+		g_sb_dirty_x0 = x0; g_sb_dirty_y0 = y0; g_sb_dirty_x1 = x1; g_sb_dirty_y1 = y1;
+	}
+	else {
+		if(  x0 < g_sb_dirty_x0  ) { g_sb_dirty_x0 = x0; }
+		if(  y0 < g_sb_dirty_y0  ) { g_sb_dirty_y0 = y0; }
+		if(  x1 > g_sb_dirty_x1  ) { g_sb_dirty_x1 = x1; }
+		if(  y1 > g_sb_dirty_y1  ) { g_sb_dirty_y1 = y1; }
+	}
+
+	gpu3_sbi_t *it = &g_sbatch[g_n_sbatch];
+	it->qx = x0; it->qy = y0; it->qw = x1 - x0; it->qh = y1 - y0;
+	// Control 6: read the sprite one texel to the right of where it was put. In
+	// a single texture there is nothing there and the read returns the
+	// background; in an atlas it returns the NEIGHBOUR. This is the whole class
+	// of bug that only exists once sprites share a page.
+	it->ax = (Sint16)(s->ax + (g_control == GPU3_CTL_A_UV_OFFSET ? 1 : 0));
+	it->ay = (Sint16)s->ay;
+	it->ox = (Sint16)p->org_x; it->oy = (Sint16)p->org_y;
+	/*
+	 * Controls 7 and 8: the sprite is told it is one texel wider or taller than
+	 * it is. The QUAD has to grow with it - the first version changed only the
+	 * bound in the shader and moved nothing, because no fragment exists outside
+	 * the quad for the extra texel to be drawn into. The mutation is "the sprite
+	 * is one bigger", and a sprite's size is two things here, not one.
+	 */
+	it->w = (Uint16)(p->sprite_w + (g_control == GPU3_CTL_A_UV_WIDTH  ? 1 : 0));
+	it->h = (Uint16)(p->sprite_h + (g_control == GPU3_CTL_A_UV_HEIGHT ? 1 : 0));
+	if(  g_control == GPU3_CTL_A_UV_WIDTH   &&  it->qx + it->qw < g_tw  ) { it->qw++; }
+	if(  g_control == GPU3_CTL_A_UV_HEIGHT  &&  it->qy + it->qh < g_th  ) { it->qh++; }
+	it->packed = (Uint16)( (p->player & 0x1F)
+	                     | ((p->daynight & 1) << 5)
+	                     | ((p->recoded  & 1) << 6)
+	                     | ((p->blend  & 0x07) << 7) );
+	it->outline = p->outline;
+	it->reads_target = reads;
+	g_n_sbatch++;
+
+	g_stats.sb_logical++;
+	if(  reads  ) { g_stats.sb_bg_items++; }
+	return true;
+}
+
+
+/* ------------------------------------------------------------------------ */
 /* Q18: solid-colour primitives                                               */
 /* ------------------------------------------------------------------------ */
 
@@ -1378,6 +2307,19 @@ static bool ensure_vertex_room(int rects)
 void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 {
 	if(  !g_in_frame  ) { return; }
+	/*
+	 * Q19. Two deferred batches now exist, and the rule that keeps them ordered
+	 * is that AT MOST ONE OF THEM IS EVER NON-EMPTY. A rectangle arriving while
+	 * sprites are pending has to be drawn after them, and the only way to
+	 * guarantee that without a merged timeline is to send the sprites now.
+	 *
+	 * This is the single biggest limit on the sprite batch ratio in a real GUI
+	 * window, and it is a limit of THIS design rather than of batching: two
+	 * rectangles that do not overlap can be reordered freely, and a merged list
+	 * with one hazard test would group across the interleave. Q19 does not build
+	 * one - §33 asks what blocks batching, and this is the answer, measured.
+	 */
+	if(  g_control != GPU3_CTL_A_CROSS_PRIM  ) { gpu3_flush_sprites( GPU3_SB_PRIM ); }
 	g_stats.pr_logical++;
 
 	// Control 13: drop the draw and say nothing. The counters above still move,
@@ -1531,6 +2473,7 @@ void gpu3_flush_batch(gpu3_flush_reason_t why)
 bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_sprites( GPU3_SB_UNSUPPORTED );
 	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
 	if(  w <= 0  ||  h <= 0  ) {
 		// Control 15: an empty array that still reads the pointer. trunk's own
@@ -1753,6 +2696,9 @@ static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0,
 bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
+	// Control 11: let the batch survive a text draw. The text lands under the
+	// sprites that were logically drawn before it.
+	if(  g_control != GPU3_CTL_A_CROSS_TEXT  ) { gpu3_flush_sprites( GPU3_SB_TEXT ); }
 	gpu3_flush_batch( GPU3_FLUSH_TEXT );
 	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
 	if(  !g_text_pipe  ) { fail( "text draw with no pipeline" ); return false; }
@@ -1808,6 +2754,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
                     int clip_x0, int clip_y0, int clip_x1, int clip_y1)
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_sprites( GPU3_SB_TINT );
 	gpu3_flush_batch( GPU3_FLUSH_TINT );
 	if(  !g_text_pipe  ) { fail( "tint with no pipeline" ); return false; }
 
@@ -1845,6 +2792,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_sprites( GPU3_SB_FRAME );
 	gpu3_flush_batch( GPU3_FLUSH_FRAME );
 	const Uint64 t0 = SDL_GetTicksNS();
 
@@ -1908,6 +2856,7 @@ bool gpu3_end_frame()
 
 bool gpu3_readback(PIXVAL *out, int *w, int *h)
 {
+	gpu3_flush_sprites( GPU3_SB_SUBMIT );
 	gpu3_flush_batch( GPU3_FLUSH_SUBMIT );
 	if(  !g_dev  ||  !g_target  ) { return false; }
 	// Control 17: a readback during a benchmark run stalls the pipeline and
@@ -1977,6 +2926,10 @@ void gpu3_report_timing()
 	t_report( &t_pr_build );
 	t_report( &t_pr_up );
 	t_report( &t_pr_rec );
+	t_report( &t_sb_build );
+	t_report( &t_sb_up );
+	t_report( &t_sb_rec );
+	t_report( &t_sb_bg );
 }
 
 
