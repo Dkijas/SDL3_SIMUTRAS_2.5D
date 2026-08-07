@@ -78,6 +78,39 @@ static gpu3_text_t g_text[GPU3_MAX_TEXT];
 static int g_n_text = 0;
 static int g_cur_text = -1;
 
+/*
+ * Q18: the solid-colour batch.
+ *
+ * Every rectangle arrives already clipped, so the batch is a plain list in call
+ * order. Order is preserved by two things and only two: rectangles go into the
+ * vertex buffer in the order they were handed over, and the batch is emitted
+ * before anything else can write to the target. Within one draw, both D3D12 and
+ * Vulkan guarantee that overlapping primitives resolve in submission order, so
+ * "the last rectangle wins" is the same rule trunk has when it stores twice to
+ * the same address.
+ */
+#define GPU3_MAX_BATCH 65536
+
+struct gpu3_prim_t {
+	Sint32 x, y, w, h;
+	Uint32 colour;
+};
+
+struct gpu3_vertex_t {
+	float  x, y;
+	Uint32 colour;
+};
+
+static SDL_GPUGraphicsPipeline *g_solid_pipe = NULL;
+static gpu3_prim_t   g_batch[GPU3_MAX_BATCH];
+static int           g_n_batch = 0;
+static gpu3_vertex_t *g_verts = NULL;         ///< CPU staging, 6 per rectangle
+static int            g_verts_cap = 0;
+static SDL_GPUBuffer *g_vbuf = NULL;
+static Uint32         g_vbuf_bytes = 0;
+static SDL_GPUTransferBuffer *g_vxfer = NULL;
+static Uint32         g_vxfer_bytes = 0;
+
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
 static SDL_GPUTexture *g_swap_tx = NULL;
@@ -96,6 +129,7 @@ static const char *g_driver = NULL;
 static const char *g_shader_suffix = NULL;
 static SDL_GPUShaderFormat g_shader_format = 0;
 static char g_swapfmt[64] = "";
+static char g_shader_dir[512] = "";   ///< kept so a pipeline can be rebuilt
 static char g_presentmode[32] = "";
 static int  g_frames_in_flight = 0;
 
@@ -134,6 +168,12 @@ static gpu3_timing_t t_tx_look = { "text_lookup",  {}, 0, 0 };
 static gpu3_timing_t t_tx_up   = { "text_upload",  {}, 0, 0 };
 static gpu3_timing_t t_tx_rec  = { "text_record",  {}, 0, 0 };
 static gpu3_timing_t t_tx_cpu  = { "text_cpu",     {}, 0, 0 };
+// Q18. §32 wants the batch apart from the recording, because a batch that is
+// cheap to build and expensive to upload and a batch that is the other way round
+// call for opposite fixes.
+static gpu3_timing_t t_pr_build = { "batch_build",  {}, 0, 0 };
+static gpu3_timing_t t_pr_up    = { "batch_upload", {}, 0, 0 };
+static gpu3_timing_t t_pr_rec   = { "batch_record", {}, 0, 0 };
 
 static void t_add(gpu3_timing_t *t, Uint64 ns)
 {
@@ -370,6 +410,64 @@ static SDL_GPUTexture *make_r16(int w, int h, SDL_GPUTextureUsageFlags u)
  * proves it: it reads the same texture on the wrong scale, and if the two were
  * indistinguishable the control would be inert.
  */
+/*
+ * Q18: the solid-colour pipeline. The first one in this renderer with a vertex
+ * buffer - every other stage draws a full-screen triangle from SV_VertexID,
+ * which is right for one draw covering the target and wrong for several hundred
+ * small rectangles.
+ *
+ * It is a function rather than a block inside gpu3_create because negative
+ * control 20 rebuilds it, and a control that can only destroy something proves
+ * nothing: the counter it moves has to be the CREATED one.
+ */
+static bool create_solid_pipeline(const char *shader_dir)
+{
+	SDL_GPUShader *sv = load_shader( shader_dir, "solid.vert", 0, 1 );
+	SDL_GPUShader *sf = load_shader( shader_dir, "solid.frag", 0, 1 );
+	if(  !sv  ||  !sf  ) {
+		if(  sv  ) { SDL_ReleaseGPUShader( g_dev, sv ); }
+		if(  sf  ) { SDL_ReleaseGPUShader( g_dev, sf ); }
+		return false;
+	}
+
+	SDL_GPUVertexBufferDescription vbd;
+	SDL_zero( vbd );
+	vbd.slot = 0;
+	vbd.pitch = (Uint32)sizeof(gpu3_vertex_t);
+	vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+	SDL_GPUVertexAttribute attrs[2];
+	SDL_zero( attrs );
+	attrs[0].location = 0; attrs[0].buffer_slot = 0;
+	attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2; attrs[0].offset = 0;
+	attrs[1].location = 1; attrs[1].buffer_slot = 0;
+	attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_UINT;   attrs[1].offset = 8;
+
+	SDL_GPUColorTargetDescription ct;
+	SDL_zero( ct );
+	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+
+	SDL_GPUGraphicsPipelineCreateInfo pci;
+	SDL_zero( pci );
+	pci.vertex_shader = sv;
+	pci.fragment_shader = sf;
+	pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	pci.vertex_input_state.num_vertex_buffers = 1;
+	pci.vertex_input_state.vertex_buffer_descriptions = &vbd;
+	pci.vertex_input_state.num_vertex_attributes = 2;
+	pci.vertex_input_state.vertex_attributes = attrs;
+	pci.target_info.num_color_targets = 1;
+	pci.target_info.color_target_descriptions = &ct;
+	g_solid_pipe = SDL_CreateGPUGraphicsPipeline( g_dev, &pci );
+
+	SDL_ReleaseGPUShader( g_dev, sv );
+	SDL_ReleaseGPUShader( g_dev, sf );
+	if(  !g_solid_pipe  ) { fail( "solid pipeline: %s", SDL_GetError() ); return false; }
+	g_stats.pipelines_created++;
+	return true;
+}
+
+
 static SDL_GPUTexture *make_r8(int w, int h)
 {
 	SDL_GPUTextureCreateInfo ci;
@@ -561,6 +659,7 @@ static bool ensure_scratch(int w, int h)
 
 bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, const char *shader_dir)
 {
+	SDL_strlcpy( g_shader_dir, shader_dir ? shader_dir : "shaders", sizeof(g_shader_dir) );
 	memset( &g_stats, 0, sizeof(g_stats) );
 	g_err[0] = 0;
 	g_n_sprites = 0;
@@ -721,6 +820,12 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	}
 	g_stats.pipelines_created++;
 
+	if(  !create_solid_pipeline( shader_dir )  ) {
+		SDL_ReleaseGPUShader( g_dev, vs );
+		gpu3_destroy();
+		return false;
+	}
+
 	SDL_GPUShader *pf = load_shader( shader_dir, "present.frag", 1, 1 );
 	if(  !pf  ) { SDL_ReleaseGPUShader( g_dev, vs ); gpu3_destroy(); return false; }
 	{
@@ -816,10 +921,27 @@ void gpu3_destroy()
 	release_texture( g_target );
 	g_scratch_w = g_scratch_h = 0;
 
+	// Q18. Control 21 keeps the vertex buffer alive on purpose, so the ledger has
+	// to report a non-zero for something that is not a texture.
+	g_n_batch = 0;
+	if(  g_vbuf  &&  g_control != GPU3_CTL_P_LEAK_BUFFER  ) {
+		SDL_ReleaseGPUBuffer( g_dev, g_vbuf );
+		g_vbuf = NULL;
+		g_vbuf_bytes = 0;
+	}
+	if(  g_vxfer  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_vxfer );
+		g_vxfer = NULL;
+		g_vxfer_bytes = 0;
+		g_stats.transfer_buffers_destroyed++;
+	}
+	free( g_verts );  g_verts = NULL;  g_verts_cap = 0;
+
 	if(  g_nearest  ) { SDL_ReleaseGPUSampler( g_dev, g_nearest ); g_nearest = NULL; g_stats.samplers_destroyed++; }
 	if(  g_present_pipe  ) { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_present_pipe ); g_present_pipe = NULL; g_stats.pipelines_destroyed++; }
 	if(  g_sprite_pipe  )  { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_sprite_pipe );  g_sprite_pipe = NULL;  g_stats.pipelines_destroyed++; }
 	if(  g_text_pipe  )    { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_text_pipe );    g_text_pipe = NULL;    g_stats.pipelines_destroyed++; }
+	if(  g_solid_pipe  )   { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_solid_pipe );   g_solid_pipe = NULL;   g_stats.pipelines_destroyed++; }
 
 	if(  g_claimed  &&  g_window  ) {
 		SDL_ReleaseWindowFromGPUDevice( g_dev, g_window );
@@ -875,6 +997,21 @@ bool gpu3_resize(int w, int h)
 		}
 		g_n_text = 0;
 		g_cur_text = -1;
+	}
+
+	// Q18. Anything still in the batch belongs to the OLD target size, so it goes
+	// out before the target changes underneath it.
+	gpu3_flush_batch( GPU3_FLUSH_TARGET );
+
+	// Control 20: rebuild the pipelines because the window changed size. They do
+	// not depend on it - the target format is the same R16 at every size - and
+	// the counter is what says so.
+	if(  g_control == GPU3_CTL_P_RESIZE_PIPE  &&  g_solid_pipe  ) {
+		dbg->message( "gpu3_control", "control 20: recreating the pipelines on resize" );
+		SDL_ReleaseGPUGraphicsPipeline( g_dev, g_solid_pipe );
+		g_solid_pipe = NULL;
+		g_stats.pipelines_destroyed++;
+		if(  !create_solid_pipeline( g_shader_dir )  ) { return false; }
 	}
 
 	release_texture( g_target );
@@ -1091,6 +1228,7 @@ void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
 	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
 	if(  !g_sprite_pipe  ) { fail( "draw with no pipeline" ); return false; }
 
@@ -1177,6 +1315,276 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	g_stats.render_passes++; g_stats.f_render_passes++;
 	g_stats.draws++;         g_stats.f_draws++;
 	g_target_loaded = true;
+	return true;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* Q18: solid-colour primitives                                               */
+/* ------------------------------------------------------------------------ */
+
+// Defined with the text path, because they are the text path's: the background
+// patch and the render pass that reads it. draw_array borrows both.
+static bool copy_background(int px, int py, int pw, int ph);
+static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0, int x1, int y1);
+
+
+static bool ensure_vertex_room(int rects)
+{
+	const int need_verts = rects * 6;
+	if(  need_verts > g_verts_cap  ) {
+		const int cap = need_verts + need_verts / 2 + 256;
+		gpu3_vertex_t *nv = (gpu3_vertex_t *)realloc( g_verts, sizeof(gpu3_vertex_t) * (size_t)cap );
+		if(  !nv  ) { fail( "vertex staging %d", cap ); return false; }
+		g_verts = nv;
+		g_verts_cap = cap;
+	}
+
+	const Uint32 need_bytes = (Uint32)(sizeof(gpu3_vertex_t) * (size_t)need_verts);
+	if(  need_bytes > g_vbuf_bytes  ) {
+		// Grow, never shrink. §34 asks for the high-water mark rather than an
+		// allocator, and a buffer that only grows makes "reallocations" a number
+		// that means something.
+		if(  g_vbuf  ) { SDL_ReleaseGPUBuffer( g_dev, g_vbuf ); g_vbuf = NULL; }
+		SDL_GPUBufferCreateInfo bci;
+		SDL_zero( bci );
+		bci.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+		bci.size = need_bytes + need_bytes / 2 + 4096;
+		g_vbuf = SDL_CreateGPUBuffer( g_dev, &bci );
+		if(  !g_vbuf  ) { fail( "vertex buffer %u bytes: %s", bci.size, SDL_GetError() ); return false; }
+		g_vbuf_bytes = bci.size;
+		g_stats.pr_buffer_reallocs++;
+		g_stats.pr_buffer_capacity = g_vbuf_bytes;
+	}
+	if(  need_bytes > g_vxfer_bytes  ) {
+		if(  g_vxfer  ) {
+			SDL_ReleaseGPUTransferBuffer( g_dev, g_vxfer );
+			g_vxfer = NULL;
+			g_stats.transfer_buffers_destroyed++;
+		}
+		SDL_GPUTransferBufferCreateInfo tci;
+		SDL_zero( tci );
+		tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		tci.size = g_vbuf_bytes;
+		g_vxfer = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+		if(  !g_vxfer  ) { fail( "vertex transfer buffer: %s", SDL_GetError() ); return false; }
+		g_vxfer_bytes = tci.size;
+		g_stats.transfer_buffers_created++;
+	}
+	return true;
+}
+
+
+void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
+{
+	if(  !g_in_frame  ) { return; }
+	g_stats.pr_logical++;
+
+	// Control 13: drop the draw and say nothing. The counters above still move,
+	// which is the point - a silently dropped primitive is invisible in every
+	// number except the picture.
+	if(  g_control == GPU3_CTL_P_SILENT_DROP  ) { return; }
+
+	if(  w <= 0  ||  h <= 0  ) { g_stats.pr_rejected++; return; }
+
+	// The caller has already applied trunk's own clipping, so this is a backstop
+	// and not the semantics. It is worth saying plainly that a rectangle running
+	// off the target here would be harmless anyway - there is no pointer
+	// arithmetic in this model to run past the end of a row - which is why the
+	// out-of-bounds control had to be moved to the caller to mean anything.
+	if(  x < 0  ) { w += x; x = 0; }
+	if(  y < 0  ) { h += y; y = 0; }
+	if(  x + w > g_tw  ) { w = g_tw - x; }
+	if(  y + h > g_th  ) { h = g_th - y; }
+	if(  w <= 0  ||  h <= 0  ) { g_stats.pr_rejected++; return; }
+
+	if(  g_n_batch >= GPU3_MAX_BATCH  ) { gpu3_flush_batch( GPU3_FLUSH_FULL ); }
+
+	gpu3_prim_t *p = &g_batch[g_n_batch++];
+	p->x = x; p->y = y; p->w = w; p->h = h;
+	p->colour = (Uint32)colour;
+	g_stats.pr_batched++;
+	if(  g_n_batch > g_stats.pr_buffer_high_water  ) { g_stats.pr_buffer_high_water = g_n_batch; }
+}
+
+
+void gpu3_flush_batch(gpu3_flush_reason_t why)
+{
+	if(  g_n_batch == 0  ) { return; }
+	if(  !g_in_frame  ||  !g_solid_pipe  ) { g_n_batch = 0; return; }
+
+	// Control 12: the batch is emitted AFTER whatever asked for the flush, so a
+	// rectangle drawn before a sprite lands on top of it. Nothing is lost and
+	// nothing is added - only the order changes, which is the failure that a
+	// pixel count alone would never explain.
+	if(  g_control == GPU3_CTL_P_REORDER
+	     &&  (why == GPU3_FLUSH_SPRITE  ||  why == GPU3_FLUSH_TEXT  ||  why == GPU3_FLUSH_TINT)  ) {
+		return;
+	}
+	if(  g_control == GPU3_CTL_P_CLIP_NO_FLUSH  &&  why == GPU3_FLUSH_CLIP  ) { return; }
+
+	const int n = g_n_batch;
+	g_n_batch = 0;
+
+	const Uint64 tb0 = SDL_GetTicksNS();
+	if(  !ensure_vertex_room( n )  ) { return; }
+
+	// Corner coordinates, not centres: a rectangle from x to x+w covers exactly
+	// the pixels x .. x+w-1, which is what w being a COUNT means.
+	for(  int i = 0;  i < n;  i++  ) {
+		const gpu3_prim_t &r = g_batch[i];
+		const float x0 = (float)r.x,        y0 = (float)r.y;
+		const float x1 = (float)(r.x + r.w), y1 = (float)(r.y + r.h);
+		gpu3_vertex_t *v = &g_verts[i * 6];
+		v[0].x = x0; v[0].y = y0;
+		v[1].x = x1; v[1].y = y0;
+		v[2].x = x0; v[2].y = y1;
+		v[3].x = x1; v[3].y = y0;
+		v[4].x = x1; v[4].y = y1;
+		v[5].x = x0; v[5].y = y1;
+		for(  int k = 0;  k < 6;  k++  ) { v[k].colour = r.colour; }
+	}
+	t_add( &t_pr_build, SDL_GetTicksNS() - tb0 );
+
+	const Uint32 bytes = (Uint32)(sizeof(gpu3_vertex_t) * (size_t)n * 6);
+	const Uint64 tu0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, g_vxfer, true );
+	if(  !map  ) { fail( "map vertex transfer: %s", SDL_GetError() ); return; }
+	memcpy( map, g_verts, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, g_vxfer );
+
+	{
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+		SDL_GPUTransferBufferLocation src;
+		SDL_zero( src );
+		src.transfer_buffer = g_vxfer; src.offset = 0;
+		SDL_GPUBufferRegion dst;
+		SDL_zero( dst );
+		dst.buffer = g_vbuf; dst.offset = 0; dst.size = bytes;
+		SDL_UploadToGPUBuffer( cp, &src, &dst, true );
+		SDL_EndGPUCopyPass( cp );
+		g_stats.copy_passes++; g_stats.f_copy_passes++;
+	}
+	t_add( &t_pr_up, SDL_GetTicksNS() - tu0 );
+	g_stats.pr_buffer_bytes += bytes;
+
+	const Uint64 tr0 = SDL_GetTicksNS();
+	Sint32 vparams[4];
+	memset( vparams, 0, sizeof(vparams) );
+	vparams[0] = g_tw;
+	vparams[1] = g_th;
+
+	Sint32 fparams[4];
+	memset( fparams, 0, sizeof(fparams) );
+	fparams[0] = (g_control == GPU3_CTL_P_DOUBLE_CONV) ? 1 : 0;
+
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	// Control 11: put the primitives straight onto the swapchain. They are then
+	// outside the accumulation target, so the readback that every comparison in
+	// this project uses cannot see them at all.
+	cti.texture = (g_control == GPU3_CTL_P_ON_SWAPCHAIN  &&  g_swap_tx) ? g_swap_tx : g_target;
+	// Always LOAD, unlike the sprite and text passes. A batch covers whatever
+	// rectangles happen to be in it, so DONT_CARE would leave everything outside
+	// them undefined - and "undefined" and "identical on three renderers" are not
+	// compatible claims.
+	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { 0, 0, g_tw, g_th };
+	SDL_SetGPUScissor( rp, &sc );
+	SDL_BindGPUGraphicsPipeline( rp, g_solid_pipe );
+	g_stats.pr_pipeline_binds++;
+	SDL_GPUBufferBinding bb;
+	SDL_zero( bb );
+	bb.buffer = g_vbuf; bb.offset = 0;
+	SDL_BindGPUVertexBuffers( rp, 0, &bb, 1 );
+	SDL_PushGPUVertexUniformData( g_cmd, 0, vparams, sizeof(vparams) );
+	SDL_PushGPUFragmentUniformData( g_cmd, 0, fparams, sizeof(fparams) );
+	SDL_DrawGPUPrimitives( rp, (Uint32)(n * 6), 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+	t_add( &t_pr_rec, SDL_GetTicksNS() - tr0 );
+
+	g_stats.render_passes++; g_stats.f_render_passes++;
+	g_stats.draws++;         g_stats.f_draws++;
+	g_stats.pr_draws++;
+	g_stats.pr_flushes++;
+	g_stats.pr_vertices += (long)n * 6;
+	if(  cti.texture == g_target  ) { g_target_loaded = true; }
+
+	switch(  why  ) {
+		case GPU3_FLUSH_CLIP:   g_stats.pr_flush_clip++;   break;
+		case GPU3_FLUSH_SPRITE: g_stats.pr_flush_sprite++; break;
+		case GPU3_FLUSH_TEXT:   g_stats.pr_flush_text++;   break;
+		case GPU3_FLUSH_TINT:   g_stats.pr_flush_tint++;   break;
+		case GPU3_FLUSH_FULL:   g_stats.pr_flush_full++;   break;
+		case GPU3_FLUSH_FRAME:  g_stats.pr_flush_frame++;  break;
+		case GPU3_FLUSH_SUBMIT: g_stats.pr_flush_submit++; break;
+		case GPU3_FLUSH_TARGET: g_stats.pr_flush_target++; break;
+	}
+}
+
+
+bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
+{
+	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+	if(  w <= 0  ||  h <= 0  ) {
+		// Control 15: an empty array that still reads the pointer. trunk's own
+		// guard is `if (w > 0 && h > 0)`, and removing it is the mistake.
+		if(  g_control == GPU3_CTL_P_EMPTY_ARRAY  &&  px  ) {
+			dbg->message( "gpu3_control", "control 15: reading an empty array, first word %04X",
+			              (unsigned)px[0] );
+		}
+		return true;
+	}
+	if(  !px  ) { return false; }
+
+	// A raw PIXVAL block is a one-shot texture: it has no key worth caching,
+	// because the caller owns the memory and rewrites it whenever it likes.
+	SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !t  ) { fail( "array texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+	if(  !upload_r16( t, w, h, px )  ) {
+		SDL_ReleaseGPUTexture( g_dev, t );
+		g_stats.textures_destroyed++;
+		return false;
+	}
+
+	int x0 = max( x, 0 ), y0 = max( y, 0 );
+	int x1 = min( x + w, g_tw ), y1 = min( y + h, g_th );
+	if(  x1 <= x0  ||  y1 <= y0  ) {
+		SDL_ReleaseGPUTexture( g_dev, t );
+		g_stats.textures_destroyed++;
+		return true;
+	}
+
+	// Reuse the text pass: a coverage of 32 everywhere would be an opaque write,
+	// but the colours differ per texel, so this needs its own tiny path - the
+	// sprite shader with sprite_w/h set and no palette resolution is what the
+	// raw block already is. The simplest exact answer is the sprite pipeline
+	// with the recoded path off and every index taken literally, which is what
+	// an index below 0x8000 already does.
+	if(  !copy_background( x0, y0, x1 - x0, y1 - y0 )  ) {
+		SDL_ReleaseGPUTexture( g_dev, t );
+		g_stats.textures_destroyed++;
+		return true;
+	}
+
+	Sint32 params[12];
+	memset( params, 0, sizeof(params) );
+	params[0] = 0;
+	params[1] = 2;              // MODE_ARRAY
+	params[4] = x;  params[5] = y;
+	params[6] = w;  params[7] = h;
+	params[8] = x0; params[9] = y0;
+
+	text_pass( t, params, x0, y0, x1, y1 );
+	SDL_ReleaseGPUTexture( g_dev, t );
+	g_stats.textures_destroyed++;
+	g_stats.pr_array_draws++;
 	return true;
 }
 
@@ -1345,6 +1753,7 @@ static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0,
 bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_batch( GPU3_FLUSH_TEXT );
 	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
 	if(  !g_text_pipe  ) { fail( "text draw with no pipeline" ); return false; }
 	const Uint64 t0 = SDL_GetTicksNS();
@@ -1399,6 +1808,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
                     int clip_x0, int clip_y0, int clip_x1, int clip_y1)
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_batch( GPU3_FLUSH_TINT );
 	if(  !g_text_pipe  ) { fail( "tint with no pipeline" ); return false; }
 
 	// §19 allows a minimal tint_rect, not an approximate one. trunk has four
@@ -1435,6 +1845,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_flush_batch( GPU3_FLUSH_FRAME );
 	const Uint64 t0 = SDL_GetTicksNS();
 
 	if(  g_swap_tx  ) {
@@ -1497,6 +1908,7 @@ bool gpu3_end_frame()
 
 bool gpu3_readback(PIXVAL *out, int *w, int *h)
 {
+	gpu3_flush_batch( GPU3_FLUSH_SUBMIT );
 	if(  !g_dev  ||  !g_target  ) { return false; }
 	// Control 17: a readback during a benchmark run stalls the pipeline and
 	// makes every timing meaningless. It is refused rather than measured, so a
@@ -1562,6 +1974,9 @@ void gpu3_report_timing()
 	t_report( &t_tx_up );
 	t_report( &t_tx_rec );
 	t_report( &t_tx_cpu );
+	t_report( &t_pr_build );
+	t_report( &t_pr_up );
+	t_report( &t_pr_rec );
 }
 
 
