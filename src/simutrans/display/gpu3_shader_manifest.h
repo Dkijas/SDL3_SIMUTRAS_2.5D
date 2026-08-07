@@ -41,8 +41,8 @@ struct gpu3_shader_entry_t {
 
 
 #define GPU3_SHADER_COMPILER      "dxcompiler.dll: 1.9(5402-0d3ee6b5)(1.9.0.5402) - 1.9.0.5402 (0d3ee6b55-dirty)"
-#define GPU3_SHADER_BUILD_COMMAND "dxc -T <profile> -E main [-spirv] -Fo <out> <src>"
-#define GPU3_SHADER_COUNT         6
+#define GPU3_SHADER_BUILD_COMMAND "dxc -T <profile> -E <entry> [-spirv] -Fo <out> <src>"
+#define GPU3_SHADER_COUNT         8
 
 static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	{ "fullscreen.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "fullscreen.vert.hlsl",
@@ -51,10 +51,10 @@ static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	  "d3dc3ad8bd8dcac6daf66726868c598ee8b797626e7171eee3f7e69071626350",
 	  3044u, 800u },
 	{ "sprite.frag", GPU3_STAGE_FRAGMENT, "main", "ps_6_0", "sprite.frag.hlsl",
-	  "c98fc249d7ec4d4122fed7e6223de0121dd4893ad7354df9699c0802f4aeee23",
-	  "e4de4f83b9b1240b79b29b8077ffac6b25de713b894141ad6cc250b3c61851af",
-	  "e89dae8db4e00939bcb82f75894c25fb3a3d07ab721c136ca91a9baa339e4fd0",
-	  7184u, 16660u },
+	  "6bded8731a8ce190f31c6ce53f94220677cad10bcd5b97c0984e9184d77b4606",
+	  "e53799855ba4489b468fdb98d15629c61b73e75f3b7a5b3ebd66cba7148d22b6",
+	  "0eed17f294b060ddb42ee6c7a7458796b64574a597fe2a1444d86acbbb9bf502",
+	  7332u, 16596u },
 	{ "present.frag", GPU3_STAGE_FRAGMENT, "main", "ps_6_0", "present.frag.hlsl",
 	  "5ec1657678c2b705a3596f8f441ab46598349887e2a986ad6e0588b6f42dce24",
 	  "558899cafcbb60987fcfefae64a6e3eaf9bfc0036f693ec1a5604b6992c0da37",
@@ -66,15 +66,25 @@ static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {
 	  "e1faaae51ec90a850a4c8ef1e988b17dc452195321c43c0c2f0de9f5e6a90b93",
 	  4584u, 4472u },
 	{ "solid.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "solid.vert.hlsl",
-	  "1f7583f57259ba10fa15d8c5cd6656d67f15d92f8e9c4370c01dd7d1797ed1ad",
+	  "bd13456dafebde2f63ef842a6fc772384afdb89b44cb783627f986fa65be0cae",
 	  "ff830e29376f9a23adf9ab17781fa910fc8f62766dcf32c933b8d69c822f8ee2",
 	  "4a76c41f807d1de67d48523699f9fe15192c529fbee52b9d5d265c7fd3371971",
 	  3820u, 1156u },
 	{ "solid.frag", GPU3_STAGE_FRAGMENT, "main", "ps_6_0", "solid.frag.hlsl",
-	  "eb1de249a10af7a1f1b5f67255b7024de72f5f26a3f1cd40dc17a9f0d1e7cdd2",
+	  "2202e240e181db8e0776b411b3a6b7e5a855e79692286852a88166eced1fff27",
 	  "3417a11562f39a5e6c41384d0bf6363e1a2368fb0a3e15adbb8ec3d32b5c5197",
 	  "7bfccf4773d49599403b6c6f773ebed1245c472268108a00c7c178416ef04781",
 	  3740u, 1736u },
+	{ "sprite_batch.vert", GPU3_STAGE_VERTEX, "main", "vs_6_0", "sprite_batch.vert.hlsl",
+	  "b5f57c5de75eb56a1be1741ce414ca3cfe636e87496aff05b70a4234f94bc4ce",
+	  "73b70b0cf1cba40d6e05e9ec56c852f8615c5fac12cb94045d33500859bf8bde",
+	  "36b84d9811d003492a7b7f1ec5ba10204503262a892b3736eafda9a46a738828",
+	  4260u, 1372u },
+	{ "sprite_batch.frag", GPU3_STAGE_FRAGMENT, "main_batch", "ps_6_0", "sprite.frag.hlsl",
+	  "6bded8731a8ce190f31c6ce53f94220677cad10bcd5b97c0984e9184d77b4606",
+	  "5da22a8569e037277aa9018204440d5e694cf81f7b94012a7d51d10bdbb20a75",
+	  "761b665cb367a642b54464fc786dcb75449bc0bb2f45f2fe39e044c6443af2cc",
+	  7616u, 16364u },
 };
 
 
