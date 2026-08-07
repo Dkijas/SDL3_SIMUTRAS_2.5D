@@ -201,6 +201,9 @@ static const char *const cb_status[CB_COUNT] = {
 static long cb_calls[CB_COUNT];
 static long cb_first_frame[CB_COUNT];
 static long gpu3_frame_no = 0;
+/// Q24 §18. The scene loop's frame number, so a lifecycle event can happen on
+/// ONE frame and the frames around it stay ordinary.
+static long q24_frame = 0;
 static bool cb_silent = false;   ///< control 15
 
 static inline void note(int id)
@@ -1267,6 +1270,17 @@ static void ensure_frame()
 	if(  !gpu3_begin_frame()  ) { return; }
 	frame_open = true;
 	if(  tables_dirty  ) { gpu3_rebuild_tables(); }
+	/*
+	 * Q24 §15. The same seam a real resize already uses. `gpu3_on_window_resized`
+	 * sets `pending_clear` and this repaints the screen on the next frame - which
+	 * is exactly what `simgraph16_on_window_resized` does with
+	 * `mark_screen_dirty`, one frame later, through the dirty tiles.
+	 *
+	 * A mid-frame target replacement had no way to say the same thing, because it
+	 * happens below this function and after it has already run. Now it asks, and
+	 * the answer arrives where every other repaint does.
+	 */
+	if(  gpu3_take_full_redraw_request()  ) { pending_clear = true; }
 	if(  pending_clear  ) {
 		gpu3_fill_rect( 0, 0, disp_actual_width, disp_height, clear_colour );
 		pending_clear = false;
@@ -3806,6 +3820,67 @@ static void gpu3_q21_block(int sw, int sh, int count, int mode)
 	 * loop only receives interactively. The generation number is the evidence
 	 * that the effect happened, which §39 asks for instead of the call.
 	 */
+	/*
+	 * Q24. Q22's hook fires on every frame, which is why Q22 and Q23 could only
+	 * ever look at a frame that CONTAINED a transition - and why Q23's "identical
+	 * on both backends" held at the frame it measured and not at the next one.
+	 *
+	 * This one fires on ONE frame, so that frame-1, the transition, frame+1 and
+	 * frame+2 are four different pictures that can be compared separately (§18).
+	 */
+	if(  const char *at = getenv( "SIMUTRANS_Q24_AT" )  ) {
+		if(  q24_frame == atol( at )  ) {
+			const int n = getenv( "SIMUTRANS_Q24_RECREATE" ) ? atoi( getenv( "SIMUTRANS_Q24_RECREATE" ) ) : 1;
+			const bool fs = getenv( "SIMUTRANS_Q24_FULLSCREEN" ) != NULL;
+			const char *after = getenv( "SIMUTRANS_Q24_AFTER" );
+
+			// Content drawn BEFORE the replacement, which the new generation will
+			// not inherit. It is here so that "what survives" is a question with a
+			// visible answer rather than an empty region.
+			gfx->draw_rect_clipped( 180, sh - 100, 90, 16, cols[1], false  CLIP_NUM_DEFAULT );
+			gfx->draw_text_clipped( 182, sh - 98, "before", ALIGN_LEFT, cols[0], true );
+
+			for(  int i = 0;  i < n;  i++  ) {
+				if(  getenv( "SIMUTRANS_Q24_PRESSURE" )  ) { gpu3_allocator_pressure(); }
+				if(  fs  ) { gpu3_note_fullscreen_transition(); }
+				const long before = gpu3_logical_target_generation();
+				const long g = gpu3_recreate_logical_target();
+				if(  i == 0  ||  i == n - 1  ) {
+					dbg->message( "q24_lifecycle", "recreation %d/%d: generation %ld -> %ld",
+					              i + 1, n, before, g );
+				}
+			}
+
+			/*
+			 * §11/§23. The first operation on the new generation, chosen by name.
+			 * "dest" is the one that matters: a path that READS the destination
+			 * before anything has written it would pull undefined texels into a
+			 * blend, and no amount of later drawing would take them out again.
+			 */
+			if(  after  &&  strcmp( after, "sprite" ) == 0  ) {
+				gfx->draw_color_img( q19_img[0], 380, sh - 100, 0, true, false  CLIP_NUM_DEFAULT );
+			}
+			else if(  after  &&  strcmp( after, "text" ) == 0  ) {
+				gfx->draw_text_clipped( 382, sh - 98, "after", ALIGN_LEFT, cols[0], true );
+			}
+			else if(  after  &&  strcmp( after, "dest" ) == 0  ) {
+				/*
+				 * The destination read, using the path that already has one. Q20
+				 * established that text ALWAYS reads: blend_alpha32 takes the
+				 * background as an operand and even alpha 0 goes through it, so the
+				 * text run copies the target into the scratch before drawing.
+				 *
+				 * The blend variants are UNSUPPORTED and stay that way (§24) - this
+				 * needs an existing reader, not a new one.
+				 */
+				gfx->draw_text_clipped( 382, sh - 98, "destination read", ALIGN_LEFT, cols[0], true );
+			}
+			else {
+				gfx->draw_rect_clipped( 380, sh - 100, 90, 16, cols[2], false  CLIP_NUM_DEFAULT );
+			}
+		}
+	}
+
 	if(  const char *lc = getenv( "SIMUTRANS_Q22_LIFECYCLE" )  ) {
 		// Commands are deliberately still pending when this runs.
 		gfx->draw_rect_clipped( 180, sh - 100, 90, 16, cols[1], false  CLIP_NUM_DEFAULT );
@@ -4951,7 +5026,21 @@ int gpu3_scene_main()
 		}
 		const scr_size screen = gfx->get_screen_size();
 		gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
-		gfx->draw_rect( 0, 0, screen.w, screen.h, 0x18E3, true );
+		/*
+		 * Q24 §15. Every scene in this harness has repainted the whole screen at
+		 * the start of every frame since Q16b, and that turned out to hide the
+		 * question C exists to answer: with a full repaint already happening, a
+		 * repaint requested after a target replacement is redundant, and C
+		 * measures as inert for a reason that has nothing to do with C.
+		 *
+		 * The real game repaints what is dirty. This variant does the same - only
+		 * the first frame lays down a background - so that the region a mid-frame
+		 * replacement threw away is still missing on the next frame unless
+		 * something asks for it back.
+		 */
+		if(  !getenv( "SIMUTRANS_Q24_NOREPAINT" )  ||  f == 1  ) {
+			gfx->draw_rect( 0, 0, screen.w, screen.h, 0x18E3, true );
+		}
 
 		// 1. a ground strip, the same tile repeated
 		if(  img_ground != IMG_EMPTY  ) {
@@ -5050,6 +5139,7 @@ int gpu3_scene_main()
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q23_synthetic_block( screen.w, screen.h );
 		}
+		q24_frame = f;
 		if(  q21_inter  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q21_block( screen.w, screen.h, (int)q21_count, q21_mode );
