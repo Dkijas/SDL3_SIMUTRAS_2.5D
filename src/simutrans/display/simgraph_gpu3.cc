@@ -235,7 +235,88 @@ static int night_shift = 0;
 static int light_level = 0;
 static bool tables_dirty = true;
 
-static clip_dimension clip_rect;
+/* ======================================================================= */
+/* clip state, one per drawing thread                                      */
+/* ======================================================================= */
+
+/*
+ * Q26 step 1. Until now this was a single rectangle and every callback took the
+ * `clip_num` it arrives with and threw it away. Simutrans draws the map from
+ * `env_t::num_threads` threads, each clipped to its own vertical band, so one
+ * rectangle means the last writer decides what everybody is clipped to: 4 724
+ * cross-thread overwrites at four threads, 8 418 at twelve.
+ *
+ * Trunk solved this before gpu3 existed - `clipping_info_t clips[MAX_THREADS]`
+ * in simgraph16.cc, indexed by the same parameter, padded to a cache line so
+ * two threads never share one. This is that, with the state gpu3 actually has.
+ *
+ * The `CLIP` macro follows trunk's `CR` so the 147 use sites keep reading the
+ * way they did; `CLIP_NUM_INDEX` is `[clip_num]` on a threaded build and
+ * nothing at all on a single-threaded one, which is why every function that
+ * touches clip state has to have `clip_num` in scope.
+ *
+ * The poly-clip members are NOT here. Q28 owns that geometry, and reserving
+ * space for state nobody writes would be the kind of guess this lab does not
+ * make. The struct is easy to extend when Q28 needs it.
+ */
+// Aligned to 64 so two bands never share a cache line. No explicit padding
+// member: an over-aligned type has its size rounded up to the alignment, so the
+// array stride is a whole cache line already. Trunk's clipping_info_t does the
+// same and for the same reason - its comment says "aligned to separate
+// cachelines" and it carries no pad either.
+MSVC_ALIGN(64) struct gpu3_clip_state_t {
+	clip_dimension rect;
+	clip_dimension swap;
+	bool swap_active;
+} GCC_ALIGN(64);
+
+#ifdef MULTI_THREAD
+static gpu3_clip_state_t gpu3_clips[MAX_THREADS];
+#else
+static gpu3_clip_state_t gpu3_clips;
+#endif
+
+#define CLIP gpu3_clips CLIP_NUM_INDEX
+
+/*
+ * Trunk's `CR0`, for the same reason it has one: a handful of entry points
+ * carry no `clip_num` in the simgraph interface at all - `tint_rect`,
+ * `draw_array`, the circle and line primitives, the stretch-map helpers - and
+ * the lifecycle calls have none either. Every one of them is GUI or startup
+ * work, and Q26 measured all of them arriving on a single thread
+ * (`draw_rect_clipped`, `draw_text_clipped_n`, `flush_framebuffer`: threads=1
+ * in every run). They use slot 0, which is the same slot the main thread uses
+ * for GUI work through CLIP_NUM_DEFAULT_VALUE.
+ */
+#ifdef MULTI_THREAD
+#define CLIP0 gpu3_clips[CLIP_NUM_DEFAULT_VALUE]
+#else
+#define CLIP0 gpu3_clips
+#endif
+
+/**
+ * Every slot gets the full screen. Called where the geometry is established -
+ * startup and resize - because a band that has never been given a rectangle
+ * must not clip to zero, and because trunk's threads each set their own on
+ * every frame anyway (simview.cc:75 and :450).
+ */
+static void gpu3_reset_all_clips(scr_coord_val w, scr_coord_val h)
+{
+#ifdef MULTI_THREAD
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) {
+		gpu3_clips[i].rect.x = 0;  gpu3_clips[i].rect.y = 0;
+		gpu3_clips[i].rect.w = w;  gpu3_clips[i].rect.h = h;
+		gpu3_clips[i].rect.xx = w; gpu3_clips[i].rect.yy = h;
+		gpu3_clips[i].swap_active = false;
+	}
+#else
+	gpu3_clips.rect.x = 0;  gpu3_clips.rect.y = 0;
+	gpu3_clips.rect.w = w;  gpu3_clips.rect.h = h;
+	gpu3_clips.rect.xx = w; gpu3_clips.rect.yy = h;
+	gpu3_clips.swap_active = false;
+#endif
+}
+
 
 /// Trunk's zoom table, verbatim. Q16b only ever runs at ZOOM_NEUTRAL, where
 /// rezoom_img() is documented to leave the image alone, so build_zoomed_rle()
@@ -256,8 +337,30 @@ static image_id anz_images = 0;
 static image_id alloc_images = 0;
 
 /// Scratch for the RLE -> rectangle decode. One buffer, grown on demand.
+/*
+ * Q26 step 2. One buffer, no lock, handed to whoever asks. Trunk protects the
+ * equivalent - `recode_img` and `rezoom_img` - with a mutex and a stripe of
+ * mutexes; this had nothing, so two workers decoding at once wrote the same
+ * memory and both uploaded whatever was left.
+ *
+ * Q26's diagnostics never caught it firing: 131 to 147 decodes per run, all
+ * before frame 238, because the atlas is warm by the time the worker pool
+ * starts. It fires the first time an image is seen mid-game - a vehicle type
+ * appearing, a building finished, a zoom change - and it corrupts pixels rather
+ * than pointers, which is why it would never appear in a backtrace.
+ *
+ * One buffer per band, indexed the way the clip state is. Sized on demand, and
+ * only the owning thread ever touches its own entry.
+ */
+#ifdef MULTI_THREAD
+static PIXVAL *decode_buf[MAX_THREADS];
+static size_t  decode_cap[MAX_THREADS];
+#define DECODE_SLOT (clip_num & (MAX_THREADS - 1))
+#else
 static PIXVAL *decode_buf = NULL;
 static size_t  decode_cap = 0;
+#define DECODE_SLOT 0
+#endif
 
 static bool frame_open = false;
 static bool pending_clear = true;
@@ -445,6 +548,9 @@ static long q26_clip_writes = 0;
 static long q26_clip_cross_thread = 0;      ///< a write over another thread's rect
 static long q26_clip_read_after_foreign = 0;///< a draw under a foreign thread's rect
 static int  q26_clip_last_thread = -1;
+static long q26_clip_slot_shared = 0;   ///< a slot written by a second thread
+static long q26_clip_shared_mask = 0;  ///< WHICH slots. Expected: slot 0 only
+static int  q26_clip_owner[MAX_THREADS];///< which thread last wrote each slot
 static int  q26_clip_last_num = -1;
 static long q26_clip_num_seen = 0;          ///< bitmask of clip_num values
 static long q26_poly_calls = 0;
@@ -454,7 +560,9 @@ static int  q26_poly_last_thread = -1;
 // D3 decode census
 static SDL_AtomicInt q26_decode_active;
 static long q26_decode_calls = 0;
-static long q26_decode_concurrent = 0;
+static long q26_decode_concurrent = 0;   ///< two decodes in flight: now legal
+static long q26_decode_slot_collision = 0;///< two threads on ONE buffer: must be 0
+static int  q26_decode_owner[MAX_THREADS];
 
 
 static int q26_thread_slot()
@@ -562,6 +670,34 @@ struct q26_guard_t {
 };
 
 #define Q26_SCOPE(c) q26_guard_t q26_scope_( c )
+
+/* ---------------------------------------------------------------------- */
+/* Q26 step 3: who may open a frame                                       */
+/* ---------------------------------------------------------------------- */
+
+/*
+ * SDL_gpu.h closes a loop that no amount of locking opens:
+ *
+ *   the swapchain must be acquired on the window thread            (4231)
+ *   the swapchain is acquired using a command buffer
+ *   a command buffer may only be used on its acquiring thread      (3142)
+ *   ------------------------------------------------------------------
+ *   therefore the frame's command buffer must be acquired on the window thread
+ *
+ * `ensure_frame()` used to open the frame from whichever thread drew first, and
+ * the diagnostics caught a worker owning the buffer while the window thread was
+ * the trespasser - eleven times in one frame. So the frame is opened by the
+ * owner, at the one place that already runs on it once per frame, and a worker
+ * that arrives to a closed frame does not open one.
+ */
+static bool gpu3_is_owner()
+{
+	return SDL_GetCurrentThreadID() == (SDL_ThreadID)gpu3_window_thread();
+}
+
+static long q26_worker_frame_open_refused = 0;   ///< must be 0
+static long q26_owner_frame_opens = 0;
+
 
 /*
  * Q26 §25. The geometry stays unimplemented - that is Q28 - but the clip_num
@@ -779,14 +915,24 @@ static uint32 rle_length(const PIXVAL *base, int h)
 }
 
 
-static PIXVAL *decode_scratch(size_t need)
+static PIXVAL *decode_scratch(size_t need  CLIP_NUM_DEF)
 {
+#ifdef MULTI_THREAD
+	const int i = DECODE_SLOT;
+	if(  decode_cap[i] < need  ) {
+		free( decode_buf[i] );
+		decode_cap[i] = need + 4096;
+		decode_buf[i] = MALLOCN( PIXVAL, decode_cap[i] );
+	}
+	return decode_buf[i];
+#else
 	if(  decode_cap < need  ) {
 		free( decode_buf );
 		decode_cap = need + 4096;
 		decode_buf = MALLOCN( PIXVAL, decode_cap );
 	}
 	return decode_buf;
+#endif
 }
 
 
@@ -1220,9 +1366,7 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 		}
 	}
 
-	clip_rect.x = 0; clip_rect.y = 0;
-	clip_rect.w = disp_actual_width; clip_rect.h = disp_height;
-	clip_rect.xx = disp_actual_width; clip_rect.yy = disp_height;
+	gpu3_reset_all_clips( disp_actual_width, disp_height );
 
 	cb_silent = getenv( "SIMUTRANS_GPU3_SILENT_CALLBACKS" ) != NULL;
 	q25_census = getenv( "SIMUTRANS_Q25_CENSUS" ) != NULL;
@@ -1234,6 +1378,7 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
 	q26_main_thread = SDL_GetCurrentThreadID();
 	q26_thread_slot();   // slot 0 is always the thread that initialised gpu3
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) { q26_clip_owner[i] = -1; q26_decode_owner[i] = -1; }
 	gpu3_set_benchmark( getenv( "SIMUTRANS_GPU3_BENCHMARK" ) != NULL );
 
 	display_init = true;
@@ -1283,7 +1428,13 @@ static void gpu3_exit()
 		              s->swapchain_claims, s->swapchain_releases );
 	}
 
+#ifdef MULTI_THREAD
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) {
+		free( decode_buf[i] );  decode_buf[i] = NULL;  decode_cap[i] = 0;
+	}
+#else
 	free( decode_buf );  decode_buf = NULL;  decode_cap = 0;
+#endif
 	free( images );      images = NULL;      anz_images = alloc_images = 0;
 	display_init = false;
 	dr_os_close();
@@ -1303,9 +1454,7 @@ static void gpu3_on_window_resized(scr_size new_window_size)
 	disp_height = h;
 	gpu3_resize( w, h );
 
-	clip_rect.x = 0; clip_rect.y = 0;
-	clip_rect.w = w; clip_rect.h = h;
-	clip_rect.xx = w; clip_rect.yy = h;
+	gpu3_reset_all_clips( w, h );
 	pending_clear = true;
 }
 
@@ -1602,6 +1751,14 @@ static void ensure_frame()
 	}
 	if(  frame_open  ||  !gpu3_is_ready()  ) { return; }
 	/*
+	 * Step 3. A worker reaching a closed frame records it and draws nothing;
+	 * the counter must be 0, because the owner opens the frame before the
+	 * display barrier ever releases a worker. If it is not 0, the seam below is
+	 * in the wrong place, and the number says so instead of the driver saying
+	 * it later and less politely.
+	 */
+	if(  !gpu3_is_owner()  ) { q26_worker_frame_open_refused++; return; }
+	/*
 	 * §23. Both flags, read at the one moment they can disagree. `frame_open` is
 	 * false or we would not be here; if the renderer says it IS in a frame then
 	 * the two have come apart, and the frame numbers of the last begin and the
@@ -1621,6 +1778,7 @@ static void ensure_frame()
 	if(  !gpu3_begin_frame()  ) { q25_begin_refused++; return; }
 	q25_begin_ok++;
 	q25_last_begin_frame = gpu3_frame_no;
+	q26_owner_frame_opens++;
 	frame_open = true;
 	if(  tables_dirty  ) { gpu3_rebuild_tables(); }
 	/*
@@ -1652,13 +1810,26 @@ static void gpu3_flush_framebuffer()
 		q25_last_end_frame = gpu3_frame_no;
 		frame_open = false;
 	}
-	// §23. The other half of the divergence: the renderer still in a frame after
-	// this file believes it closed one.
+	// Q25 §23. The other half of the divergence: the renderer still in a frame
+	// after this file believes it closed one.
 	if(  q25_census  &&  gpu3_in_frame()  ) {
 		dbg->message( "q25_reentrant", "leak frame=%ld: flush left in_frame=1 (frame_open=%d)",
 		              gpu3_frame_no, (int)frame_open );
 	}
 	gpu3_frame_no++;
+
+	/*
+	 * Q26 step 3. Open the next frame here, on the owner. This is the whole of
+	 * the seam: `dr_flush` runs once per frame on the thread that created the
+	 * window - Q26 measured `flush_framebuffer` arriving on exactly one thread
+	 * in every run - so it is the one place that is both per-frame and
+	 * guaranteed to be the owner, and it needs no common-code change.
+	 *
+	 * Opening eagerly costs nothing lazy opening did not: the command buffer was
+	 * going to be acquired this frame anyway, and a frame with no draws still
+	 * ends through this same path.
+	 */
+	ensure_frame();
 }
 
 
@@ -1703,7 +1874,7 @@ static void gpu3_set_image_procs(bool is_global)
  * key (image, zoom) and nothing else, and it is the claim §14 asks to measure.
  */
 static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_val yp,
-                                const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF_NOUSE)
+                                const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF)
 {
 	note( CB_draw_color_img );
 	Q26_SCOPE( CB_draw_color_img );
@@ -1723,7 +1894,7 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 
 	// The same early-out trunk has. Counted separately from a clip reject
 	// because "off screen" and "clipped away" are different things.
-	if(  x >= clip_rect.xx  ||  y >= clip_rect.yy  ||  x + w <= clip_rect.x  ||  y + h <= clip_rect.y  ) {
+	if(  x >= CLIP.rect.xx  ||  y >= CLIP.rect.yy  ||  x + w <= CLIP.rect.x  ||  y + h <= CLIP.rect.y  ) {
 		sprites_skipped_invisible++;
 		return;
 	}
@@ -1748,8 +1919,13 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 		if(  q26_diag  ) {
 			q26_decode_calls++;
 			if(  SDL_AddAtomicInt( &q26_decode_active, 1 ) > 0  ) { q26_decode_concurrent++; }
+			// Two decodes at once are fine now - each has its own buffer. Two
+			// THREADS on one buffer would not be, and that is what this counts.
+			const int d = DECODE_SLOT, me = q26_thread_slot();
+			if(  q26_decode_owner[d] >= 0  &&  q26_decode_owner[d] != me  ) { q26_decode_slot_collision++; }
+			q26_decode_owner[d] = me;
 		}
-		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h );
+		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
 		decodes++;
 		const bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
 		if(  q26_diag  ) { SDL_AddAtomicInt( &q26_decode_active, -1 ); }
@@ -1774,13 +1950,13 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 	p.sprite_h = h;
 	p.org_x    = x;
 	p.org_y    = y;
-	p.clip_x0  = clip_rect.x;
-	p.clip_y0  = clip_rect.y;
-	p.clip_x1  = clip_rect.xx;
-	p.clip_y1  = clip_rect.yy;
+	p.clip_x0  = CLIP.rect.x;
+	p.clip_y0  = CLIP.rect.y;
+	p.clip_x1  = CLIP.rect.xx;
+	p.clip_y1  = CLIP.rect.yy;
 	p.background = clear_colour;
 
-	if(  x < clip_rect.x  ||  y < clip_rect.y  ||  x + w > clip_rect.xx  ||  y + h > clip_rect.yy  ) {
+	if(  x < CLIP.rect.x  ||  y < CLIP.rect.y  ||  x + w > CLIP.rect.xx  ||  y + h > CLIP.rect.yy  ) {
 		clip_rejects++;
 	}
 
@@ -1906,7 +2082,7 @@ static void gpu3_vl_internal(const scr_coord_val xp, scr_coord_val yp, scr_coord
 static void gpu3_pixel(scr_coord_val x, scr_coord_val y, PIXVAL color)
 {
 	const gpu3_control_t ctl = gpu3_control();
-	scr_coord_val cL = clip_rect.x, cR = clip_rect.xx, cT = clip_rect.y, cB = clip_rect.yy;
+	scr_coord_val cL = CLIP0.rect.x, cR = CLIP0.rect.xx, cT = CLIP0.rect.y, cB = CLIP0.rect.yy;
 	if(  ctl == GPU3_CTL_P_NO_CLIP  ) { cL = 0; cR = disp_width; cT = 0; cB = disp_height; }
 	if(  x >= cL  &&  x < cR  &&  y >= cT  &&  y < cB  ) {
 		gpu3_solid_rect( x, y, 1, 1, color );
@@ -1924,28 +2100,28 @@ static void gpu3_draw_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, 
 }
 
 
-static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF_NOUSE)
+static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF)
 {
 	note( CB_draw_rect_clipped );
 	Q26_SCOPE( CB_draw_rect_clipped );
 	ensure_frame();
 	if(  !frame_open  ) { return; }
-	gpu3_fb_internal( xp, yp, w, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+	gpu3_fb_internal( xp, yp, w, h, color, CLIP.rect.x, CLIP.rect.xx, CLIP.rect.y, CLIP.rect.yy );
 }
 
 
-static void gpu3_draw_vline_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF_NOUSE)
+static void gpu3_draw_vline_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF)
 {
 	note( CB_draw_vline_clipped );
 	Q26_SCOPE( CB_draw_vline_clipped );
 	ensure_frame();
 	if(  !frame_open  ) { return; }
-	gpu3_vl_internal( xp, yp, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+	gpu3_vl_internal( xp, yp, h, color, CLIP.rect.x, CLIP.rect.xx, CLIP.rect.y, CLIP.rect.yy );
 }
 
 
 static void gpu3_draw_rect_colors_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h,
-                                          PIXVAL *colors, scr_coord_val num_colors, bool horizontal, bool  CLIP_NUM_DEF_NOUSE)
+                                          PIXVAL *colors, scr_coord_val num_colors, bool horizontal, bool  CLIP_NUM_DEF)
 {
 	note( CB_draw_rect_colors_clipped );
 	ensure_frame();
@@ -1957,7 +2133,7 @@ static void gpu3_draw_rect_colors_clipped(scr_coord_val xp, scr_coord_val yp, sc
 		for(  scr_coord_val i = 0;  i < num_colors;  i++  ) {
 			const scr_coord_val next_w = (w * (1 + i)) / num_colors;
 			gpu3_fb_internal( xp + last_w, yp, next_w - last_w, h, colors[i],
-			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+			                  CLIP.rect.x, CLIP.rect.xx, CLIP.rect.y, CLIP.rect.yy );
 			last_w = next_w;
 		}
 	}
@@ -1966,7 +2142,7 @@ static void gpu3_draw_rect_colors_clipped(scr_coord_val xp, scr_coord_val yp, sc
 		for(  scr_coord_val i = 0;  i < num_colors;  i++  ) {
 			const scr_coord_val next_h = (h * (1 + i)) / num_colors;
 			gpu3_fb_internal( xp, yp + last_h, w, next_h - last_h, colors[i],
-			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+			                  CLIP.rect.x, CLIP.rect.xx, CLIP.rect.y, CLIP.rect.yy );
 			last_h = next_h;
 		}
 	}
@@ -2089,7 +2265,7 @@ static void gpu3_draw_line_dotted(scr_coord_val x, scr_coord_val y, scr_coord_va
 			// property of the LINE, not of what is visible of it - trunk advances
 			// the counter for every step whether the pixel lands or not.
 			if(  ctl == GPU3_CTL_P_DOT_RESTART
-			     &&  (px < clip_rect.x  ||  px >= clip_rect.xx  ||  py < clip_rect.y  ||  py >= clip_rect.yy)  ) {
+			     &&  (px < CLIP0.rect.x  ||  px >= CLIP0.rect.xx  ||  py < CLIP0.rect.y  ||  py >= CLIP0.rect.yy)  ) {
 				counter = 0;
 				mustDraw = true;
 			}
@@ -2116,7 +2292,7 @@ static void gpu3_draw_filled_circle(scr_coord_val x0, scr_coord_val y0, int radi
 		for(  int dy = -radius;  dy <= radius;  dy++  ) {
 			const int wdt = (int)(sqrt( (double)(radius * radius - dy * dy) ) + 0.5);
 			gpu3_fb_internal( x0 - wdt, y0 + dy, 2 * wdt + 1, 1, colval,
-			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+			                  CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
 		}
 		prim_circle_drawn++;
 		return;
@@ -2129,7 +2305,7 @@ static void gpu3_draw_filled_circle(scr_coord_val x0, scr_coord_val y0, int radi
 	int y = radius;
 
 	gpu3_fb_internal( x0 - radius, y0, radius + radius + 1, 1, colval,
-	                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+	                  CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
 	gpu3_pixel( x0, y0 + radius, colval );
 	gpu3_pixel( x0, y0 - radius, colval );
 	gpu3_pixel( x0 + radius, y0, colval );
@@ -2140,10 +2316,10 @@ static void gpu3_draw_filled_circle(scr_coord_val x0, scr_coord_val y0, int radi
 		x++;
 		ddF_x += 2;
 		f += ddF_x;
-		gpu3_fb_internal( x0 - x, y0 + y, x + x, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
-		gpu3_fb_internal( x0 - x, y0 - y, x + x, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
-		gpu3_fb_internal( x0 - y, y0 + x, y + y, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
-		gpu3_fb_internal( x0 - y, y0 - x, y + y, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+		gpu3_fb_internal( x0 - x, y0 + y, x + x, 1, colval, CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
+		gpu3_fb_internal( x0 - x, y0 - y, x + x, 1, colval, CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
+		gpu3_fb_internal( x0 - y, y0 + x, y + y, 1, colval, CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
+		gpu3_fb_internal( x0 - y, y0 - x, y + y, 1, colval, CLIP0.rect.x, CLIP0.rect.xx, CLIP0.rect.y, CLIP0.rect.yy );
 	}
 	prim_circle_drawn++;
 }
@@ -2259,12 +2435,12 @@ static void gpu3_draw_array_cb(scr_coord_val xp, scr_coord_val yp, scr_coord_val
 	// the general version instead would be wrong for a block that starts inside
 	// the clip and runs past its far edge.
 	const int arr_w = w;
-	const scr_coord_val xoff = gpu3_clip_intv( xp, w, clip_rect.x, clip_rect.xx );
-	const scr_coord_val yoff = gpu3_clip_intv( yp, h, clip_rect.y, clip_rect.yy );
+	const scr_coord_val xoff = gpu3_clip_intv( xp, w, CLIP0.rect.x, CLIP0.rect.xx );
+	const scr_coord_val yoff = gpu3_clip_intv( yp, h, CLIP0.rect.y, CLIP0.rect.yy );
 	if(  w > 0  &&  h > 0  ) {
 		const PIXVAL *src = arr;
-		if(  xp == clip_rect.x  ) { src += xoff; }
-		if(  yp == clip_rect.y  ) { src += yoff * arr_w; }
+		if(  xp == CLIP0.rect.x  ) { src += xoff; }
+		if(  yp == CLIP0.rect.y  ) { src += yoff * arr_w; }
 
 		// The block the GPU gets must be contiguous, so the rows are compacted
 		// here. Nothing about the values changes.
@@ -2301,11 +2477,28 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 	 */
 #ifdef MULTI_THREAD
 	if(  q26_diag  ) {
+		/*
+		 * The detector changed with the fix, because the thing worth counting
+		 * changed. Before, every thread wrote one rectangle and the question was
+		 * how often a foreign thread had written it last. Now each thread writes
+		 * its own slot, and the question is whether that is true: two different
+		 * threads writing the SAME slot would mean `clip_num` is not the thread
+		 * after all, and everything above it would be wrong.
+		 *
+		 * The old counter is kept and must now read 0. The new one must read 0
+		 * as well, and for a different reason.
+		 */
 		const int slot = q26_thread_slot();
+		const int n = clip_num & (MAX_THREADS - 1);
 		q26_clip_writes++;
 		q26_clip_num_seen |= 1L << (clip_num & 31);
+		if(  q26_clip_owner[n] >= 0  &&  q26_clip_owner[n] != slot  ) {
+			q26_clip_slot_shared++;
+			q26_clip_shared_mask |= 1L << (n & 31);
+		}
+		q26_clip_owner[n] = slot;
 		if(  q26_clip_last_thread >= 0  &&  q26_clip_last_thread != slot
-		     &&  q26_clip_last_num != clip_num  ) {
+		     &&  q26_clip_last_num == clip_num  ) {
 			q26_clip_cross_thread++;
 		}
 		q26_clip_last_thread = slot;
@@ -2336,26 +2529,26 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 		px = nx; py = ny; pw = nw; ph = nh; pfit = nfit;
 	}
 	if(  !fit  ) {
-		clip_rect.x = max( 0, x );
-		clip_rect.y = max( 0, y );
-		clip_rect.xx = min( disp_actual_width, (scr_coord_val)(x + w) );
-		clip_rect.yy = min( disp_height, (scr_coord_val)(y + h) );
+		CLIP.rect.x = max( 0, x );
+		CLIP.rect.y = max( 0, y );
+		CLIP.rect.xx = min( disp_actual_width, (scr_coord_val)(x + w) );
+		CLIP.rect.yy = min( disp_height, (scr_coord_val)(y + h) );
 	}
 	else {
-		clip_rect.x = max( clip_rect.x, x );
-		clip_rect.y = max( clip_rect.y, y );
-		clip_rect.xx = min( clip_rect.xx, (scr_coord_val)(x + w) );
-		clip_rect.yy = min( clip_rect.yy, (scr_coord_val)(y + h) );
+		CLIP.rect.x = max( CLIP.rect.x, x );
+		CLIP.rect.y = max( CLIP.rect.y, y );
+		CLIP.rect.xx = min( CLIP.rect.xx, (scr_coord_val)(x + w) );
+		CLIP.rect.yy = min( CLIP.rect.yy, (scr_coord_val)(y + h) );
 	}
-	clip_rect.w = max( 0, clip_rect.xx - clip_rect.x );
-	clip_rect.h = max( 0, clip_rect.yy - clip_rect.y );
+	CLIP.rect.w = max( 0, CLIP.rect.xx - CLIP.rect.x );
+	CLIP.rect.h = max( 0, CLIP.rect.yy - CLIP.rect.y );
 }
 
-static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF_NOUSE0)
+static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF0)
 {
 	note( CB_get_clip_rect );
 	Q26_SCOPE( CB_get_clip_rect );
-	return clip_rect;
+	return CLIP.rect;
 }
 
 /*
@@ -2377,16 +2570,14 @@ static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF_NOUSE0)
  * GUI happens to do that, which is why the pictures agreed until a scene asked
  * the question on purpose.
  */
-static clip_dimension clip_rect_swap;
-static bool clip_swap_active = false;
 
-static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF_NOUSE)
+static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF)
 {
 	note( CB_push_clip_rect );
 	Q26_SCOPE( CB_push_clip_rect );
-	assert( !clip_swap_active );
-	clip_rect_swap = clip_rect;
-	clip_swap_active = true;
+	assert( !CLIP.swap_active );
+	CLIP.swap = CLIP.rect;
+	CLIP.swap_active = true;
 	// Control 14: save the old rectangle and then do not apply the new one.
 	// Everything drawn inside the push keeps the wrong clip, and under a
 	// scheduler that captures the clip at record time that is the failure nobody
@@ -2396,22 +2587,22 @@ static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val 
 	gpu3_set_clip_rect( x, y, w, h  CLIP_NUM_DEFAULT, false );
 }
 
-static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
+static void gpu3_swap_clip_rect(CLIP_NUM_DEF0)
 {
 	note( CB_swap_clip_rect );
 	prim_clip_changes++;
 	gpu3_flush_batch( GPU3_FLUSH_CLIP );
-	if(  clip_swap_active  ) {
-		const clip_dimension t = clip_rect;
-		clip_rect = clip_rect_swap;
+	if(  CLIP.swap_active  ) {
+		const clip_dimension t = CLIP.rect;
+		CLIP.rect = CLIP.swap;
 		// Control 16: swap one way and not back. trunk's swap is an exchange, so a
 		// second call has to undo the first; this one loses the live rectangle
 		// instead, and every later swap returns the same thing.
-		if(  gpu3_control() != GPU3_CTL_U_SWAP_WRONG  ) { clip_rect_swap = t; }
+		if(  gpu3_control() != GPU3_CTL_U_SWAP_WRONG  ) { CLIP.swap = t; }
 	}
 }
 
-static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
+static void gpu3_pop_clip_rect(CLIP_NUM_DEF0)
 {
 	note( CB_pop_clip_rect );
 	Q26_SCOPE( CB_pop_clip_rect );
@@ -2420,10 +2611,10 @@ static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
 	// Control 15: clear the flag but keep the live rectangle. Nothing underflows
 	// and nothing warns; what is wrong is only which rectangle is in force, for
 	// everything drawn after the pop.
-	if(  gpu3_control() == GPU3_CTL_U_POP_WRONG  ) { clip_swap_active = false; return; }
-	if(  clip_swap_active  ) {
-		clip_rect = clip_rect_swap;
-		clip_swap_active = false;
+	if(  gpu3_control() == GPU3_CTL_U_POP_WRONG  ) { CLIP.swap_active = false; return; }
+	if(  CLIP.swap_active  ) {
+		CLIP.rect = CLIP.swap;
+		CLIP.swap_active = false;
 	}
 }
 
@@ -2500,7 +2691,7 @@ static void gpu3_three_image_row(image_id i1, image_id i2, image_id i3, scr_rect
 			row.w -= w;
 		}
 		if(  row.w > 0  ) {
-			const clip_dimension cl = clip_rect;
+			const clip_dimension cl = CLIP0.rect;
 			gpu3_set_clip_rect( cl.x, cl.y, max( 0, min( row.get_right(), cl.xx ) - cl.x ), cl.h  CLIP_NUM_DEFAULT, false );
 			gfx->draw_color_img( i2, row.x, row.y, 0, false, true  CLIP_NUM_DEFAULT );
 			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
@@ -2539,7 +2730,7 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
 			row.h -= h_middle;
 		}
 		if(  row.h > 0  ) {
-			const clip_dimension cl = clip_rect;
+			const clip_dimension cl = CLIP0.rect;
 			gpu3_set_clip_rect( cl.x, cl.y, cl.w, max( 0, min( row.get_bottom(), cl.yy ) - cl.y )  CLIP_NUM_DEFAULT, false );
 			gpu3_three_image_row( imag[0][1], imag[1][1], imag[2][1], row );
 			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
@@ -2552,7 +2743,7 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
  * with are what decides how big Q26 is, so they are counted here and nowhere
  * else, because this is the only place they all pass through.
  */
-static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_img_aux );
 	Q26_SCOPE( CB_draw_img_aux );
@@ -2572,13 +2763,13 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 
 	// clip state, as three bits: is the rect the whole screen, and does this
 	// image land outside it at all
-	const bool full_clip = clip_rect.x <= 0 && clip_rect.y <= 0
-	                       && clip_rect.xx >= disp_actual_width && clip_rect.yy >= disp_height;
+	const bool full_clip = CLIP.rect.x <= 0 && CLIP.rect.y <= 0
+	                       && CLIP.rect.xx >= disp_actual_width && CLIP.rect.yy >= disp_height;
 	bool outside = false;
 	if(  flags != 0xFF  ) {
 		const sint16 x0 = xp + images[n].x, y0 = yp + images[n].y;
-		outside = x0 >= clip_rect.xx || y0 >= clip_rect.yy
-		          || x0 + images[n].w <= clip_rect.x || y0 + images[n].h <= clip_rect.y;
+		outside = x0 >= CLIP.rect.xx || y0 >= CLIP.rect.yy
+		          || x0 + images[n].w <= CLIP.rect.x || y0 + images[n].h <= CLIP.rect.y;
 	}
 	if(  outside  ) { q25_aux_clipped_out++; }
 
@@ -2704,7 +2895,7 @@ static void gpu3_tint_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, 
 		return;
 	}
 	gpu3_draw_tint( xp, yp, w, h, colval, 2,
-	                clip_rect.x, clip_rect.y, clip_rect.xx, clip_rect.yy );
+	                CLIP0.rect.x, CLIP0.rect.y, CLIP0.rect.xx, CLIP0.rect.yy );
 }
 
 static void gpu3_set_cursor_visible(bool) { note( CB_set_cursor_visible ); }
@@ -3143,7 +3334,7 @@ static void gpu3_draw_text_per_glyph(scr_coord_val x, scr_coord_val y, const cha
 
 static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, const char *txt,
                                               control_alignment_t flags, const PIXVAL color,
-                                              bool, sint32 len  CLIP_NUM_DEF_NOUSE)
+                                              bool, sint32 len  CLIP_NUM_DEF)
 {
 	note( CB_draw_text_clipped_n );
 	Q26_SCOPE( CB_draw_text_clipped_n );
@@ -3157,8 +3348,8 @@ static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, 
 	// early-out. The order matters - the early-out tests the ALIGNED x.
 	scr_coord_val cL, cR, cT, cB;
 	if(  (flags & DT_CLIP)  ) {
-		cL = clip_rect.x;  cR = clip_rect.xx;
-		cT = clip_rect.y;  cB = clip_rect.yy;
+		cL = CLIP.rect.x;  cR = CLIP.rect.xx;
+		cT = CLIP.rect.y;  cB = CLIP.rect.yy;
 	}
 	else {
 		cL = 0;  cR = disp_width;
@@ -3726,13 +3917,20 @@ static void gpu3_report()
 		}
 
 		dbg->message( "q26_clip", "writes=%ld cross_thread_overwrites=%ld"
-		              " reads_after_foreign=%ld clip_nums_seen=0x%lx"
-		              " poly_calls=%ld poly_cross_thread=%ld",
-		              q26_clip_writes, q26_clip_cross_thread, q26_clip_read_after_foreign,
+		              " slot_shared_between_threads=%ld slot_shared_mask=0x%lx reads_after_foreign=%ld"
+		              " clip_nums_seen=0x%lx poly_calls=%ld poly_cross_thread=%ld",
+		              q26_clip_writes, q26_clip_cross_thread, q26_clip_slot_shared,
+		              q26_clip_shared_mask,
+		              q26_clip_read_after_foreign,
 		              q26_clip_num_seen, q26_poly_calls, q26_poly_cross_thread );
 
-		dbg->message( "q26_decode", "decodes=%ld concurrent=%ld (one global decode_buf)",
-		              q26_decode_calls, q26_decode_concurrent );
+		dbg->message( "q26_decode", "decodes=%ld concurrent=%ld slot_collisions=%ld",
+		              q26_decode_calls, q26_decode_concurrent, q26_decode_slot_collision );
+
+		dbg->message( "q26_frame_owner", "owner_frame_opens=%ld worker_frame_opens_refused=%ld"
+		              " owner_thread=%llu",
+		              q26_owner_frame_opens, q26_worker_frame_open_refused,
+		              gpu3_window_thread() );
 
 		if(  q26_lock_on  ) {
 			dbg->message( "q26_lock", "acquires=%ld contended=%ld wait_total_us=%llu"
