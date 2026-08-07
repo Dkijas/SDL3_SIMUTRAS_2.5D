@@ -198,6 +198,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\simutrans\display\gpu3_command_list.cc" />
     <ClCompile Include="src\simutrans\display\gpu3_renderer.cc" />
     <ClCompile Include="src\simutrans\display\gpu3_sprite_atlas.cc" />
     <ClCompile Include="src\simutrans\display\simgraph16.cc" />
@@ -208,6 +209,7 @@
     <ClCompile Include="src\simutrans\sys\simsys_s3.cc" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\simutrans\display\gpu3_command_list.h" />
     <ClInclude Include="src\simutrans\display\gpu3_renderer.h" />
     <ClInclude Include="src\simutrans\display\gpu3_shader_manifest.h" />
     <ClInclude Include="src\simutrans\display\gpu3_sprite_atlas.h" />
