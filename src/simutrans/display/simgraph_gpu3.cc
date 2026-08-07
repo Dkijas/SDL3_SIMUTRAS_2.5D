@@ -1247,6 +1247,22 @@ static void gpu3_set_screen_actual_width(scr_coord_val w)
 
 static void ensure_frame()
 {
+	/*
+	 * Q22. The tables are checked on EVERY call, not only on the one that opens
+	 * the frame - and that one line is the whole of the 357-pixel limitation
+	 * Q19 measured and Q21 could not fix.
+	 *
+	 * Before this, a set_daynight_level in the middle of a frame set the dirty
+	 * flag and nothing looked at it again until the next frame opened, so the
+	 * change arrived one frame late. It was never a scheduling problem and never
+	 * really a swapchain problem either; the swapchain was what stopped the FIX
+	 * from being expressible, because the upload had to reach the GPU in order
+	 * with the draws around it and there was no way to put it there.
+	 */
+	if(  frame_open  &&  tables_dirty  &&  gpu3_is_ready()  ) {
+		gpu3_rebuild_tables();
+		return;
+	}
 	if(  frame_open  ||  !gpu3_is_ready()  ) { return; }
 	if(  !gpu3_begin_frame()  ) { return; }
 	frame_open = true;
@@ -3747,6 +3763,66 @@ static void gpu3_q21_block(int sw, int sh, int count, int mode)
 	}
 
 	/*
+	 * Q22 §14/§30. Four states in ONE frame, each with its own region, so a
+	 * transition that arrives late shows up as the wrong region rather than as a
+	 * hash that differs somewhere.
+	 *
+	 * The regions are 30 pixels apart and the sprite is smaller than that, so a
+	 * difference belongs to exactly one letter. §17's trap is the reason this
+	 * exists at all: with more than one transition per frame, a deferred upload
+	 * that reads the global tables when it EXECUTES would put night 4 where
+	 * night 2 belongs and nothing about a single transition would have caught it.
+	 */
+	if(  getenv( "SIMUTRANS_Q22_MULTI" )  ) {
+		gfx->draw_color_img( q19_img[2], 560, 200, 0, true, false  CLIP_NUM_DEFAULT );   // A: day
+		gfx->set_daynight_level( 2 );
+		gfx->draw_color_img( q19_img[2], 560, 230, 0, true, false  CLIP_NUM_DEFAULT );   // B: night 2
+		gfx->set_daynight_level( 4 );
+		gfx->draw_color_img( q19_img[2], 560, 260, 0, true, false  CLIP_NUM_DEFAULT );   // C: night 4
+		gfx->set_daynight_level( 0 );
+		gfx->draw_color_img( q19_img[2], 560, 290, 0, true, false  CLIP_NUM_DEFAULT );   // D: day again
+	}
+
+	/*
+	 * §15. The player-offset table travels in the same uniform block as the
+	 * palette and is uploaded by the same call, so "day/night works" is not
+	 * evidence that this does. Measured separately, on purpose.
+	 */
+	if(  getenv( "SIMUTRANS_Q22_PLAYER" )  ) {
+		gfx->draw_color_img( q19_img[1], 480, 200, 1, true, false  CLIP_NUM_DEFAULT );
+		uint8 off[MAX_PLAYER_COUNT][2];
+		for(  int p = 0;  p < MAX_PLAYER_COUNT;  p++  ) {
+			off[p][0] = (uint8)((p * 8 + 24) % 128);
+			off[p][1] = (uint8)((p * 8 + 56) % 128);
+		}
+		gfx->set_player_color_scheme( 1, off[1][0], off[1][1] );
+		gfx->draw_color_img( q19_img[1], 480, 230, 1, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	/*
+	 * §19/§21. A real target replacement, with commands pending, inside a frame.
+	 * Q21 could not reach this: gpu3_resize with an unchanged size returns before
+	 * touching anything, and a real window resize arrives as an event the scene
+	 * loop only receives interactively. The generation number is the evidence
+	 * that the effect happened, which §39 asks for instead of the call.
+	 */
+	if(  const char *lc = getenv( "SIMUTRANS_Q22_LIFECYCLE" )  ) {
+		// Commands are deliberately still pending when this runs.
+		gfx->draw_rect_clipped( 180, sh - 100, 90, 16, cols[1], false  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped( 182, sh - 98, "before", ALIGN_LEFT, cols[0], true );
+		gfx->draw_color_img( q19_img[0], 280, sh - 100, 0, true, false  CLIP_NUM_DEFAULT );
+
+		const long before = gpu3_logical_target_generation();
+		if(  *lc == 'f'  ) { gpu3_note_fullscreen_transition(); }
+		const long after = gpu3_recreate_logical_target();
+		dbg->message( "q22_lifecycle", "%s: target generation %ld -> %ld",
+		              *lc == 'f' ? "fullscreen" : "resize", before, after );
+
+		gfx->draw_rect_clipped( 380, sh - 100, 90, 16, cols[2], false  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped( 382, sh - 98, "after", ALIGN_LEFT, cols[0], true );
+	}
+
+	/*
 	 * A tint and a draw_array, so the two kinds that cannot join a run are
 	 * exercised in the middle of a frame that has runs open. §22 and §23.
 	 */
@@ -4434,6 +4510,18 @@ int gpu3_scene_main()
 		{ 0, 4, 0, "player 0, night 4, all-day path" },
 		{ 1, 4, 0, "player 1, night 4, all-day path" }
 	};
+	/*
+	 * Q22 §5. The contract gate, before anything else in the run: if a command
+	 * buffer that never touched the swapchain cannot be submitted, or a later one
+	 * cannot acquire it, the whole phase is answered here and nothing below it is
+	 * worth measuring.
+	 */
+	if(  is_gpu  &&  getenv( "SIMUTRANS_Q22_CONTRACT" )  ) {
+		const bool ok = gpu3_probe_contract();
+		dbg->message( "gpu3_scene", "Q22 contract probe: %s", ok ? "PASS" : "FAIL" );
+		if(  !ok  ) { return EXIT_FAILURE; }
+	}
+
 	const bool do_sweep = getenv( "SIMUTRANS_Q16B_SWEEP" ) != NULL;
 	if(  do_sweep  ) {
 		dbg->message( "gpu3_scene", "state sweep over %d states, one per frame", (int)lengthof( sweep ) );
