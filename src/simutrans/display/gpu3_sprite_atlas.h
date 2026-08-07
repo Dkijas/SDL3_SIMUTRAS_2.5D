@@ -41,6 +41,22 @@
  */
 
 
+/*
+ * Q20. The same packer now serves two atlases, chosen by `which`:
+ *
+ *   GPU3_ATLAS_SPRITES    R16 index blocks, Q19
+ *   GPU3_ATLAS_COVERAGE   R8 string and glyph coverage, Q20
+ *
+ * An instance parameter rather than a second copy of the file. The two differ
+ * in the format of the texture the renderer hangs off a page and in nothing
+ * else: a rectangle is a rectangle, and the shelf that fits it does not care
+ * what is in it. Duplicating 170 lines to change one word is how two packers
+ * end up disagreeing about a corner.
+ */
+#define GPU3_ATLAS_SPRITES   0
+#define GPU3_ATLAS_COVERAGE  1
+#define GPU3_ATLAS_COUNT     2
+
 #define GPU3_ATLAS_MAX_PAGES  16
 #define GPU3_ATLAS_MAX_SHELVES 512
 
@@ -55,10 +71,10 @@ struct gpu3_atlas_rect_t {
 /// Throws every placement away and starts again with @p size x @p size pages.
 /// Does NOT free textures - the renderer owns those and is told how many pages
 /// it has to have.
-void gpu3_atlas_reset(int size);
+void gpu3_atlas_reset(int which, int size);
 
-int gpu3_atlas_size();
-int gpu3_atlas_pages();
+int gpu3_atlas_size(int which);
+int gpu3_atlas_pages(int which);
 
 /*
  * Places a w x h rectangle. On success @p out carries the page and corner.
@@ -71,19 +87,19 @@ int gpu3_atlas_pages();
  * A rectangle larger than a page can never be placed and false is final. §14
  * allows a second page and forbids a repack, so there is no third answer.
  */
-bool gpu3_atlas_place(int w, int h, gpu3_atlas_rect_t *out);
+bool gpu3_atlas_place(int which, int w, int h, gpu3_atlas_rect_t *out);
 
 /// Declares that one more page now exists. Fails past GPU3_ATLAS_MAX_PAGES.
-bool gpu3_atlas_add_page();
+bool gpu3_atlas_add_page(int which);
 
-long gpu3_atlas_used_pixels(int page);
-long gpu3_atlas_page_pixels();
-int  gpu3_atlas_shelves(int page);
+long gpu3_atlas_used_pixels(int which, int page);
+long gpu3_atlas_page_pixels(int which);
+int  gpu3_atlas_shelves(int which, int page);
 /// The largest free rectangle this packer can still hand out on @p page. Cheap
 /// to compute for shelves - it is the tallest of "what is left on a shelf" and
 /// "what is left below the last one" - and reported because §35 asks for it
 /// where it is trivial.
-long gpu3_atlas_largest_free(int page);
+long gpu3_atlas_largest_free(int which, int page);
 
 /// §36 control 17: let a placement run off the edge of the page instead of
 /// asking for a new one.

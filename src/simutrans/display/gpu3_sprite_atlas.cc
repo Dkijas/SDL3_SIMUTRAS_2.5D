@@ -23,33 +23,46 @@ struct page_t {
 };
 
 
-static page_t g_page[GPU3_ATLAS_MAX_PAGES];
-static int    g_n_pages = 0;
-static int    g_size    = 0;
+/// Q20: one set of pages per atlas. Everything below indexes through `which`,
+/// and nothing else in the file knows which atlas it is working on.
+struct atlas_t {
+	page_t page[GPU3_ATLAS_MAX_PAGES];
+	int    n_pages;
+	int    size;
+};
+
+static atlas_t g_atlas[GPU3_ATLAS_COUNT];
 
 static bool g_overflow_silently = false;
 static bool g_stuck_on_page0    = false;
 static bool g_no_advance        = false;
 
 
-void gpu3_atlas_reset(int size)
+static inline bool valid(int which)
 {
-	memset( g_page, 0, sizeof(g_page) );
-	g_n_pages = 0;
-	g_size = size;
+	return which >= 0  &&  which < GPU3_ATLAS_COUNT;
 }
 
 
-int gpu3_atlas_size()  { return g_size; }
-int gpu3_atlas_pages() { return g_n_pages; }
-
-
-bool gpu3_atlas_add_page()
+void gpu3_atlas_reset(int which, int size)
 {
-	if(  g_n_pages >= GPU3_ATLAS_MAX_PAGES  ) { return false; }
-	page_t *p = &g_page[g_n_pages];
-	memset( p, 0, sizeof(*p) );
-	g_n_pages++;
+	if(  !valid( which )  ) { return; }
+	memset( &g_atlas[which], 0, sizeof(g_atlas[which]) );
+	g_atlas[which].size = size;
+}
+
+
+int gpu3_atlas_size(int which)  { return valid( which ) ? g_atlas[which].size : 0; }
+int gpu3_atlas_pages(int which) { return valid( which ) ? g_atlas[which].n_pages : 0; }
+
+
+bool gpu3_atlas_add_page(int which)
+{
+	if(  !valid( which )  ) { return false; }
+	atlas_t *a = &g_atlas[which];
+	if(  a->n_pages >= GPU3_ATLAS_MAX_PAGES  ) { return false; }
+	memset( &a->page[a->n_pages], 0, sizeof(page_t) );
+	a->n_pages++;
 	return true;
 }
 
@@ -58,29 +71,29 @@ bool gpu3_atlas_add_page()
 /// "first" so a 2x2 does not consume a 127-tall shelf while a 1-tall one sits
 /// empty; "tall enough" and never taller, because a shelf's height is fixed by
 /// whoever opened it and a sprite that does not fit under it cannot be squeezed.
-static int best_shelf(const page_t *p, int w, int h)
+static int best_shelf(const page_t *p, int size, int w, int h)
 {
 	int best = -1;
 	for(  int i = 0;  i < p->n_shelves;  i++  ) {
 		const shelf_t *s = &p->shelf[i];
 		if(  s->height < h  ) { continue; }
-		if(  s->cursor + w > g_size  ) { continue; }
+		if(  s->cursor + w > size  ) { continue; }
 		if(  best < 0  ||  s->height < p->shelf[best].height  ) { best = i; }
 	}
 	return best;
 }
 
 
-static bool place_in(page_t *p, int page_no, int w, int h, gpu3_atlas_rect_t *out)
+static bool place_in(page_t *p, int size, int page_no, int w, int h, gpu3_atlas_rect_t *out)
 {
-	const int i = best_shelf( p, w, h );
+	const int i = best_shelf( p, size, w, h );
 	if(  i >= 0  ) {
 		out->page = page_no;
 		out->x = p->shelf[i].cursor;
 		out->y = p->shelf[i].y;
 		out->w = w;
 		out->h = h;
-		// Control 9: forget to advance the cursor, so the next sprite on this
+		// Control 9: forget to advance the cursor, so the next rectangle on this
 		// shelf is written over this one. Together with the bottom below, the
 		// packer hands out rectangles that are not disjoint and says nothing.
 		if(  !g_no_advance  ) { p->shelf[i].cursor += w; }
@@ -88,15 +101,15 @@ static bool place_in(page_t *p, int page_no, int w, int h, gpu3_atlas_rect_t *ou
 		return true;
 	}
 
-	// A new shelf, as tall as this sprite, below every existing one.
+	// A new shelf, as tall as this rectangle, below every existing one.
 	if(  p->n_shelves >= GPU3_ATLAS_MAX_SHELVES  ) { return false; }
-	if(  p->bottom + h > g_size  ) {
+	if(  p->bottom + h > size  ) {
 		// Control 17: hand out the rectangle anyway. Nothing here notices, and
 		// the upload lands outside the texture - which is exactly the failure a
 		// silent overflow is.
 		if(  !g_overflow_silently  ) { return false; }
 	}
-	if(  w > g_size  ) {
+	if(  w > size  ) {
 		if(  !g_overflow_silently  ) { return false; }
 	}
 
@@ -118,48 +131,52 @@ static bool place_in(page_t *p, int page_no, int w, int h, gpu3_atlas_rect_t *ou
 }
 
 
-bool gpu3_atlas_place(int w, int h, gpu3_atlas_rect_t *out)
+bool gpu3_atlas_place(int which, int w, int h, gpu3_atlas_rect_t *out)
 {
-	if(  w <= 0  ||  h <= 0  ||  g_size <= 0  ) { return false; }
+	if(  !valid( which )  ) { return false; }
+	atlas_t *a = &g_atlas[which];
+	if(  w <= 0  ||  h <= 0  ||  a->size <= 0  ) { return false; }
 
 	// Control 18: refuse to look past page 0, so the second page exists and is
 	// never used and the first one silently runs out.
-	const int last = g_stuck_on_page0 ? (g_n_pages > 0 ? 1 : 0) : g_n_pages;
+	const int last = g_stuck_on_page0 ? (a->n_pages > 0 ? 1 : 0) : a->n_pages;
 	for(  int i = 0;  i < last;  i++  ) {
-		if(  place_in( &g_page[i], i, w, h, out )  ) { return true; }
+		if(  place_in( &a->page[i], a->size, i, w, h, out )  ) { return true; }
 	}
 	return false;
 }
 
 
-long gpu3_atlas_used_pixels(int page)
+long gpu3_atlas_used_pixels(int which, int page)
 {
-	if(  page < 0  ||  page >= g_n_pages  ) { return 0; }
-	return g_page[page].used;
+	if(  !valid( which )  ||  page < 0  ||  page >= g_atlas[which].n_pages  ) { return 0; }
+	return g_atlas[which].page[page].used;
 }
 
 
-long gpu3_atlas_page_pixels()
+long gpu3_atlas_page_pixels(int which)
 {
-	return (long)g_size * (long)g_size;
+	if(  !valid( which )  ) { return 0; }
+	return (long)g_atlas[which].size * (long)g_atlas[which].size;
 }
 
 
-int gpu3_atlas_shelves(int page)
+int gpu3_atlas_shelves(int which, int page)
 {
-	if(  page < 0  ||  page >= g_n_pages  ) { return 0; }
-	return g_page[page].n_shelves;
+	if(  !valid( which )  ||  page < 0  ||  page >= g_atlas[which].n_pages  ) { return 0; }
+	return g_atlas[which].page[page].n_shelves;
 }
 
 
-long gpu3_atlas_largest_free(int page)
+long gpu3_atlas_largest_free(int which, int page)
 {
-	if(  page < 0  ||  page >= g_n_pages  ) { return 0; }
-	const page_t *p = &g_page[page];
-	long best = (long)g_size * (long)(g_size - p->bottom);   // the unshelved strip
+	if(  !valid( which )  ||  page < 0  ||  page >= g_atlas[which].n_pages  ) { return 0; }
+	const atlas_t *a = &g_atlas[which];
+	const page_t *p = &a->page[page];
+	long best = (long)a->size * (long)(a->size - p->bottom);   // the unshelved strip
 	for(  int i = 0;  i < p->n_shelves;  i++  ) {
-		const long a = (long)(g_size - p->shelf[i].cursor) * (long)p->shelf[i].height;
-		if(  a > best  ) { best = a; }
+		const long area = (long)(a->size - p->shelf[i].cursor) * (long)p->shelf[i].height;
+		if(  area > best  ) { best = area; }
 	}
 	return best;
 }
