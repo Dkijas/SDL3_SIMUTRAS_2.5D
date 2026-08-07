@@ -727,6 +727,7 @@ ifeq ($(BACKEND),sdl3)
   # selector picks; there is no second executable and no second backend value.
   SOURCES += src/simutrans/display/simgraph_gpu3.cc
   SOURCES += src/simutrans/display/gpu3_renderer.cc
+  SOURCES += src/simutrans/display/gpu3_sprite_atlas.cc
   CFLAGS  += -DUSE_SIMGRAPH_GPU3=1
   ifeq ($(OSTYPE),mingw)
     SOURCES += src/simutrans/sound/win32_sound_xa.cc
