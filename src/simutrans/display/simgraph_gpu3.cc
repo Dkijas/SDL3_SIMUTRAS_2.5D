@@ -276,7 +276,102 @@ static gpu3_clip_state_t gpu3_clips[MAX_THREADS];
 static gpu3_clip_state_t gpu3_clips;
 #endif
 
-#define CLIP gpu3_clips CLIP_NUM_INDEX
+/*
+ * Q26 1b/2b. Every per-thread structure indexes through this one function, so
+ * there is exactly one place to get it wrong and exactly one place to test.
+ *
+ * It was `clip_num & (MAX_THREADS - 1)` and that is invalid: MAX_THREADS is 12
+ * and a bitmask is only a modulo when the size is a power of two. With 12 the
+ * mask is 0b1011, so clip_num 4 aliased onto 0 and 6 onto 2 - which is where
+ * the unexplained "slot 2" in the step 1-3 report came from, and which put
+ * workers 0 and 4 back on one decode buffer from five threads up. Step 2
+ * reintroduced the very race step 2 exists to remove, and did it silently.
+ *
+ * Out of range is NOT folded into slot 0. `env_t::num_threads` is clamped to
+ * MAX_THREADS in simmain.cc and environment.cc, and simview.cc hands out
+ * thread_num in 0..num_threads-1, so an out-of-range clip_num would be a
+ * different bug in the caller. It is counted and sampled instead of hidden.
+ */
+enum q26_slot_ctl_t { Q26_SLOT_OK = 0, Q26_SLOT_MASK_CLIP, Q26_SLOT_MASK_DECODE };
+static q26_slot_ctl_t q26_slot_ctl = Q26_SLOT_OK;
+static long q26_clip_index_oor = 0;
+static long q26_decode_index_oor = 0;
+static int  q26_first_oor = -1;
+
+static int gpu3_clip_slot(int n)
+{
+	// NC-thread-slot-1: put the invalid mask back and the uniqueness test fails.
+	if(  q26_slot_ctl == Q26_SLOT_MASK_CLIP  ) { return n & (MAX_THREADS - 1); }
+	if(  (unsigned)n < (unsigned)MAX_THREADS  ) { return n; }
+	if(  q26_first_oor < 0  ) { q26_first_oor = n; }
+	q26_clip_index_oor++;
+	return 0;
+}
+
+static int gpu3_decode_slot(int n)
+{
+	// NC-thread-slot-2: the same mask, on the decode buffers.
+	if(  q26_slot_ctl == Q26_SLOT_MASK_DECODE  ) { return n & (MAX_THREADS - 1); }
+	if(  (unsigned)n < (unsigned)MAX_THREADS  ) { return n; }
+	if(  q26_first_oor < 0  ) { q26_first_oor = n; }
+	q26_decode_index_oor++;
+	return 0;
+}
+
+/**
+ * Q26 §10/§12. Every valid thread id must reach its own storage, and no two may
+ * share. Run at init, over the whole range and not a convenient power of two of
+ * it, because eight would have passed while twelve did not.
+ *
+ * This is the control that was missing. The bug it now catches was found by an
+ * unexplained number in a report, which is a worse way to find it.
+ */
+static void gpu3_check_slot_injectivity()
+{
+#ifdef MULTI_THREAD
+	int seen_clip[MAX_THREADS], seen_dec[MAX_THREADS];
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) { seen_clip[i] = seen_dec[i] = -1; }
+
+	int bad = 0, uniq_clip = 0, uniq_dec = 0;
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) {
+		const int c = gpu3_clip_slot( i );
+		const int d = gpu3_decode_slot( i );
+		if(  c != i  ||  d != i  ) {
+			dbg->error( "q26_slot", "clip_num %d -> clip slot %d, decode slot %d"
+			            " (expected %d for both)", i, c, d, i );
+			bad++;
+		}
+		if(  (unsigned)c < MAX_THREADS  ) {
+			if(  seen_clip[c] >= 0  ) {
+				dbg->error( "q26_slot", "clip slot %d claimed by BOTH clip_num %d and %d",
+				            c, seen_clip[c], i );
+				bad++;
+			}
+			else { seen_clip[c] = i; uniq_clip++; }
+		}
+		if(  (unsigned)d < MAX_THREADS  ) {
+			if(  seen_dec[d] >= 0  ) {
+				dbg->error( "q26_slot", "decode slot %d claimed by BOTH clip_num %d and %d",
+				            d, seen_dec[d], i );
+				bad++;
+			}
+			else { seen_dec[d] = i; uniq_dec++; }
+		}
+	}
+	// NC-thread-slot-3: the count is printed so a test that silently covered
+	// eight entries instead of twelve is visible rather than reassuring.
+	dbg->message( "q26_slot", "injectivity over 0..%d: unique_clip_slots=%d/%d"
+	              " unique_decode_slots=%d/%d violations=%d ctl=%d",
+	              MAX_THREADS - 1, uniq_clip, MAX_THREADS, uniq_dec, MAX_THREADS,
+	              bad, (int)q26_slot_ctl );
+#endif
+}
+
+#ifdef MULTI_THREAD
+#define CLIP gpu3_clips[gpu3_clip_slot( clip_num )]
+#else
+#define CLIP gpu3_clips
+#endif
 
 /*
  * Trunk's `CR0`, for the same reason it has one: a handful of entry points
@@ -355,7 +450,17 @@ static image_id alloc_images = 0;
 #ifdef MULTI_THREAD
 static PIXVAL *decode_buf[MAX_THREADS];
 static size_t  decode_cap[MAX_THREADS];
-#define DECODE_SLOT (clip_num & (MAX_THREADS - 1))
+/*
+ * NOT `clip_num & (MAX_THREADS - 1)`. MAX_THREADS is 12, which is not a power
+ * of two, so that expression is `clip_num & 0b1011` and aliases 4 onto 0 and 6
+ * onto 2 - which put workers 0 and 4 back on one decode buffer at five threads
+ * and up, reintroducing exactly the race this array exists to remove.
+ *
+ * `clip_num` is already 0..num_threads-1 and num_threads is clamped to
+ * MAX_THREADS in simmain.cc, so it indexes directly. The clamp below is for the
+ * case where it is not, and costs a compare.
+ */
+#define DECODE_SLOT gpu3_decode_slot( clip_num )
 #else
 static PIXVAL *decode_buf = NULL;
 static size_t  decode_cap = 0;
@@ -563,6 +668,10 @@ static long q26_decode_calls = 0;
 static long q26_decode_concurrent = 0;   ///< two decodes in flight: now legal
 static long q26_decode_slot_collision = 0;///< two threads on ONE buffer: must be 0
 static int  q26_decode_owner[MAX_THREADS];
+static long q26_decode_alias = 0;       ///< two clip_nums on ONE slot: must be 0
+static int  q26_decode_clipnum[MAX_THREADS];  ///< which clip_num owns each slot
+static long q26_clip_alias = 0;         ///< the same, for the clip detector index
+static int  q26_clip_clipnum[MAX_THREADS];
 
 
 static int q26_thread_slot()
@@ -1376,9 +1485,17 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	q26_lock_on = getenv( "SIMUTRANS_Q26_LOCK" ) != NULL;   // D4, diagnostic only
 	if(  getenv( "SIMUTRANS_Q26_NO_OWNER_TRACE" )  ) { gpu3_set_owner_trace( false ); }
 	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
+	if(  const char *c = getenv( "SIMUTRANS_Q26_SLOT_CTL" )  ) {
+		if(       strcmp( c, "mask_clip" ) == 0    ) { q26_slot_ctl = Q26_SLOT_MASK_CLIP; }
+		else if(  strcmp( c, "mask_decode" ) == 0  ) { q26_slot_ctl = Q26_SLOT_MASK_DECODE; }
+	}
+	gpu3_check_slot_injectivity();
 	q26_main_thread = SDL_GetCurrentThreadID();
 	q26_thread_slot();   // slot 0 is always the thread that initialised gpu3
-	for(  int i = 0;  i < MAX_THREADS;  i++  ) { q26_clip_owner[i] = -1; q26_decode_owner[i] = -1; }
+	for(  int i = 0;  i < MAX_THREADS;  i++  ) {
+		q26_clip_owner[i] = -1; q26_decode_owner[i] = -1;
+		q26_clip_clipnum[i] = -1; q26_decode_clipnum[i] = -1;
+	}
 	gpu3_set_benchmark( getenv( "SIMUTRANS_GPU3_BENCHMARK" ) != NULL );
 
 	display_init = true;
@@ -1924,6 +2041,10 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 			const int d = DECODE_SLOT, me = q26_thread_slot();
 			if(  q26_decode_owner[d] >= 0  &&  q26_decode_owner[d] != me  ) { q26_decode_slot_collision++; }
 			q26_decode_owner[d] = me;
+			// The control that would have caught the & (MAX_THREADS-1) bug: two
+			// different clip_nums must never land on the same buffer.
+			if(  q26_decode_clipnum[d] >= 0  &&  q26_decode_clipnum[d] != clip_num  ) { q26_decode_alias++; }
+			q26_decode_clipnum[d] = clip_num;
 		}
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
 		decodes++;
@@ -2489,7 +2610,7 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 		 * as well, and for a different reason.
 		 */
 		const int slot = q26_thread_slot();
-		const int n = clip_num & (MAX_THREADS - 1);
+		const int n = gpu3_clip_slot( clip_num );
 		q26_clip_writes++;
 		q26_clip_num_seen |= 1L << (clip_num & 31);
 		if(  q26_clip_owner[n] >= 0  &&  q26_clip_owner[n] != slot  ) {
@@ -2497,6 +2618,8 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 			q26_clip_shared_mask |= 1L << (n & 31);
 		}
 		q26_clip_owner[n] = slot;
+		if(  q26_clip_clipnum[n] >= 0  &&  q26_clip_clipnum[n] != clip_num  ) { q26_clip_alias++; }
+		q26_clip_clipnum[n] = clip_num;
 		if(  q26_clip_last_thread >= 0  &&  q26_clip_last_thread != slot
 		     &&  q26_clip_last_num == clip_num  ) {
 			q26_clip_cross_thread++;
@@ -3918,14 +4041,33 @@ static void gpu3_report()
 
 		dbg->message( "q26_clip", "writes=%ld cross_thread_overwrites=%ld"
 		              " slot_shared_between_threads=%ld slot_shared_mask=0x%lx reads_after_foreign=%ld"
-		              " clip_nums_seen=0x%lx poly_calls=%ld poly_cross_thread=%ld",
+		              " clip_nums_seen=0x%lx index_aliasing=%ld poly_calls=%ld poly_cross_thread=%ld",
 		              q26_clip_writes, q26_clip_cross_thread, q26_clip_slot_shared,
 		              q26_clip_shared_mask,
 		              q26_clip_read_after_foreign,
-		              q26_clip_num_seen, q26_poly_calls, q26_poly_cross_thread );
+		              q26_clip_num_seen, q26_clip_alias, q26_poly_calls, q26_poly_cross_thread );
 
-		dbg->message( "q26_decode", "decodes=%ld concurrent=%ld slot_collisions=%ld",
-		              q26_decode_calls, q26_decode_concurrent, q26_decode_slot_collision );
+		dbg->message( "q26_decode", "decodes=%ld concurrent=%ld slot_collisions=%ld"
+		              " index_aliasing=%ld",
+		              q26_decode_calls, q26_decode_concurrent,
+		              q26_decode_slot_collision, q26_decode_alias );
+
+		// §17: the addresses themselves, so "per thread" is a fact and not a claim.
+#ifdef MULTI_THREAD
+		{
+			int allocated = 0;
+			for(  int i = 0;  i < MAX_THREADS;  i++  ) {
+				if(  decode_buf[i]  ) {
+					allocated++;
+					dbg->message( "q26_decode_buf", "slot %2d addr=%p cap=%zu", i,
+					              (void *)decode_buf[i], decode_cap[i] );
+				}
+			}
+			dbg->message( "q26_decode_buf", "allocated=%d/%d oor_clip=%ld oor_decode=%ld first_oor=%d",
+			              allocated, MAX_THREADS, q26_clip_index_oor, q26_decode_index_oor,
+			              q26_first_oor );
+		}
+#endif
 
 		dbg->message( "q26_frame_owner", "owner_frame_opens=%ld worker_frame_opens_refused=%ld"
 		              " owner_thread=%llu",
