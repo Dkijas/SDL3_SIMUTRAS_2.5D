@@ -55,6 +55,16 @@ struct PSInput
 	float2 uv       : TEXCOORD0;
 };
 
+// Q20: the batch. Everything the cbuffer carried for one run, per vertex and
+// flat. Same shape as Q19's sprite batch and for the same reason: a run's
+// origin is not something to interpolate across its own quad.
+struct PSBatchInput
+{
+	float4 position : SV_Position;
+	nointerpolation int4  co : TEXCOORD0;   // coverage x, y in the page; origin x, y in the target
+	nointerpolation uint4 wc : TEXCOORD1;   // coverage w, h, colour PIXVAL, unused
+};
+
 uint load16(Texture2D<float> t, int x, int y)
 {
 	return (uint)(t.Load(int3(x, y, 0)) * 65535.0f + 0.5f);
@@ -135,6 +145,70 @@ float4 main(PSInput input) : SV_Target0
 	// trunk, display_text_proportional_len_clip_rgb: strictly greater than 31 is
 	// an opaque write that never reads the destination; everything else blends,
 	// including alpha 0, for which blend_alpha32 returns the background exactly.
+	uint outv;
+	if (alpha > 31u) { outv = colour; }
+	else             { outv = blend_alpha32(bg, colour, alpha); }
+
+	return float4((float)(outv & 0xFFFFu) / 65535.0f, 0.0f, 0.0f, 0.0f);
+}
+
+
+/*
+ * Q20: the batched entry point.
+ *
+ * The composition rule is the SAME two lines - `alpha > 31` writes the colour,
+ * anything else blends - reached the same way. Three differences, all of them
+ * in how the state arrives and none of them in what is computed:
+ *
+ *   - the colour, the coverage rectangle and the run's origin come from flat
+ *     vertex interpolants instead of the cbuffer;
+ *   - the coverage is read from a shared page, offset by the run's corner in it;
+ *   - a texel outside the coverage rectangle is DISCARDED rather than written
+ *     back as the background.
+ *
+ * The last one matters for the same reason it did in Q19, and more so: text
+ * ALWAYS reads the target, so a batch is one snapshot that several runs blend
+ * against. Writing the background back would put a stale value over a run drawn
+ * earlier in the same batch. Discarding cannot, and the renderer's overlap rule
+ * makes sure no run ever blends against a texel the batch has already changed.
+ *
+ * There is deliberately no MODE here. A batched draw is always coverage: tint
+ * and draw_array keep the single path, because one is a different rule and the
+ * other is a different fetch, and neither is worth a branch in the hot path of
+ * the one thing this shader now does most.
+ */
+float4 main_batch(PSBatchInput input) : SV_Target0
+{
+	const int X = (int)input.position.x;
+	const int Y = (int)input.position.y;
+
+	const int page_x = input.co.x;
+	const int page_y = input.co.y;
+	const int org_x  = input.co.z;
+	const int org_y  = input.co.w;
+
+	const int  cov_w  = (int)input.wc.x;
+	const int  cov_h  = (int)input.wc.y;
+	const uint colour = input.wc.z;
+	const int  brk    = tcfg.z;
+
+	const uint bg = load16(BgTex, X - tcfg3.x, Y - tcfg3.y);
+
+#ifdef Q20_TEXT_BATCH_STALE
+	// Control 19: the page origin is off by one. A texture holding one run
+	// cannot make this mistake - there is nowhere for the extra column to come
+	// from - which is exactly why it has to be a control once runs share a page.
+	const int cx = X - org_x + 1;
+#else
+	const int cx = X - org_x;
+#endif
+	const int cy = Y - org_y;
+	if (cx < 0 || cy < 0 || cx >= cov_w || cy >= cov_h) { discard; }
+
+	uint alpha = (brk & BRK_T_COV_SCALE16) ? load16(CovTex, page_x + cx, page_y + cy)
+	                                       : load8 (CovTex, page_x + cx, page_y + cy);
+	if (brk & BRK_T_ALPHA_INV) { alpha = (alpha > 32u) ? 0u : (32u - alpha); }
+
 	uint outv;
 	if (alpha > 31u) { outv = colour; }
 	else             { outv = blend_alpha32(bg, colour, alpha); }

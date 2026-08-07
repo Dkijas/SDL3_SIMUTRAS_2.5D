@@ -70,6 +70,11 @@ compile_one "$PS_PROFILE" "$SRC/solid.frag.hlsl"      solid.frag      FRAGMENT
 compile_one "$VS_PROFILE" "$SRC/sprite_batch.vert.hlsl" sprite_batch.vert VERTEX
 compile_one "$PS_PROFILE" "$SRC/sprite.frag.hlsl"       sprite_batch.frag FRAGMENT main_batch
 
+# Q20. The batched text path, the same way: the composition rule is shared
+# source at a second entry point rather than a copy.
+compile_one "$VS_PROFILE" "$SRC/text_batch.vert.hlsl"   text_batch.vert   VERTEX
+compile_one "$PS_PROFILE" "$SRC/text.frag.hlsl"         text_batch.frag   FRAGMENT main_batch
+
 # Negative control 18 needs a shader that differs between the two backends while
 # claiming to be the same one. Built from the SAME source with a define, so the
 # control is a real behavioural difference and not a corrupted file.
@@ -88,6 +93,10 @@ echo "--- solid-stale.frag (Q18 negative control 22)"
 echo "--- sprite_batch-stale.frag (Q19 negative controls 6 and 21)"
 "$DXC" -T "$PS_PROFILE" -E main_batch -D Q19_ATLAS_STALE=1 -Fo "$OUT/sprite_batch-stale.frag.dxil" "$SRC/sprite.frag.hlsl"
 "$DXC" -T "$PS_PROFILE" -E main_batch -D Q19_ATLAS_STALE=1 -spirv -Fo "$OUT/sprite_batch-stale.frag.spv" "$SRC/sprite.frag.hlsl"
+
+echo "--- text_batch-stale.frag (Q20 negative control 19)"
+"$DXC" -T "$PS_PROFILE" -E main_batch -D Q20_TEXT_BATCH_STALE=1 -Fo "$OUT/text_batch-stale.frag.dxil" "$SRC/text.frag.hlsl"
+"$DXC" -T "$PS_PROFILE" -E main_batch -D Q20_TEXT_BATCH_STALE=1 -spirv -Fo "$OUT/text_batch-stale.frag.spv" "$SRC/text.frag.hlsl"
 
 if command -v spirv-val.exe >/dev/null 2>&1 || command -v spirv-val >/dev/null 2>&1; then
 	SPIRV_VAL=$(command -v spirv-val.exe 2>/dev/null || command -v spirv-val)
