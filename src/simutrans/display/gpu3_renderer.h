@@ -593,6 +593,11 @@ bool gpu3_resize(int w, int h);
 
 bool gpu3_is_ready();
 
+/// Q25 §23, instrumentation. The adapter keeps its own `frame_open`; this is the
+/// renderer's opinion, so a run can say which of the two moved without the other
+/// instead of guessing why a second begin_frame was refused.
+bool gpu3_in_frame();
+
 void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2]);
 
 /// @p img is GPU3_PAL_W * GPU3_PAL_ROWS PIXVALs. Uploaded whole; the tables are
