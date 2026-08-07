@@ -363,12 +363,156 @@ static SDL_GPUTexture *g_swap_tx = NULL;
 static Uint32 g_swap_w = 0, g_swap_h = 0;
 static bool g_in_frame = false;
 static bool g_target_loaded = false;   ///< has anything been written this frame?
+
+/*
+ * Q24. The three flags around the target say three different things, and the
+ * phase spent its first half establishing that they are not three versions of
+ * one idea (§14):
+ *
+ *   g_target_loaded       has anything been written into the target THIS FRAME.
+ *                         Per frame. Chooses LOAD over DONT_CARE, an
+ *                         optimisation, and says nothing about the contents.
+ *   g_target_needs_clear  this GENERATION of the texture has never been
+ *                         written. Per generation. The only one that is about
+ *                         determinism, and the only one whose failure mode is
+ *                         reading memory that belonged to something else.
+ *   pending_clear         (simgraph_gpu3) Simutrans owes the screen a full
+ *                         repaint. Per lifecycle event. Semantic, not a
+ *                         resource property.
+ *
+ * A new texture has no defined contents. LOAD would read them and DONT_CARE
+ * merely permits them to be discarded - neither initialises anything, which is
+ * why the first pass of a generation has to CLEAR. It rides the pass that was
+ * going to be opened anyway: no extra pass, no extra copy, and nothing at all
+ * on a frame that does not recreate.
+ */
+static bool g_target_needs_clear = false;
+static bool g_target_init = true;      ///< guarantee B; off = C-only and control 701
+/*
+ * Guarantee C, and it ships OFF - on evidence, not on preference.
+ *
+ * The plan was B+C. C was to reproduce trunk's `mark_screen_dirty` after a
+ * framebuffer replacement, using the seam the production resize path already
+ * has: `pending_clear`, which fills the target with `clear_colour`.
+ *
+ * But a fill is not an invalidation (§16). `mark_screen_dirty` makes Simutrans
+ * REDRAW; `pending_clear` paints black. On a scene that does not repaint the
+ * whole screen every frame - which is the only kind of scene where the question
+ * is visible - C measured WORSE than B alone: 302 304 differing pixels against
+ * 300 844, because the fill erased 1 460 pixels of content that the replacement
+ * had not thrown away.
+ *
+ * A renderer cannot cause a redraw. It does not know what the screen is
+ * supposed to contain. See §44 in the report for the seam this would need.
+ */
+static bool g_redraw_on_recreate = false;
+static bool g_redraw_request = false;  ///< the screen owes a full repaint
+static bool g_poison = false;          ///< §5, diagnostic
+
 static Uint64 g_frame_t0 = 0;
 static Uint64 g_frame_wait_ns = 0;   ///< Q22 §12: vsync inside the frame window
 static long   g_frame_uploads0 = 0;
 
 static gpu3_stats_t g_stats;
 static gpu3_control_t g_control = GPU3_CTL_NONE;
+
+static SDL_GPULoadOp q24_load_op(SDL_GPULoadOp want);
+
+
+/// The load op for a pass about to write g_target, and the one place the
+/// initialisation guarantee is expressed.
+static void q24_prepare_target(SDL_GPUColorTargetInfo &cti, SDL_GPULoadOp want)
+{
+	cti.load_op = q24_load_op( want );
+	if(  cti.load_op == SDL_GPU_LOADOP_CLEAR  &&  g_control == GPU3_CTL_Y_WRONG_VALUE  ) {
+		// Control 705: initialised, deterministically, to the wrong thing. The
+		// point is that "defined" and "correct" are different claims and only one
+		// of them is about memory.
+		cti.clear_color.r = 0.5f;
+	}
+}
+
+
+static SDL_GPULoadOp q24_load_op(SDL_GPULoadOp want)
+{
+	if(  !g_target_needs_clear  ) { return want; }
+	// Control 707: the clear is deferred past the first draw, so the first thing
+	// written to the generation lands on undefined memory and is then wiped.
+	if(  g_control == GPU3_CTL_Y_LATE  &&  g_stats.y_late_skips < g_target_gen  ) {
+		// Once per GENERATION, not once per run: skipping only the first clear
+		// mutates the startup target, whose contents the next frame overwrites
+		// anyway, and the control reported 0 for that reason rather than because
+		// deferring a clear is safe.
+		g_stats.y_late_skips++;
+		return want;
+	}
+	if(  !g_target_init  ) {
+		// Control 701: the guarantee is off. The flag still clears, so exactly one
+		// pass' worth of behaviour changes and the rest of the run is normal.
+		g_target_needs_clear = false;
+		return want;
+	}
+	// Control 702: only the first generation is initialised. It is the mistake of
+	// putting the clear at creation instead of at every creation.
+	if(  g_control == GPU3_CTL_Y_FIRST_GEN_ONLY  &&  g_target_gen > 1  ) {
+		g_target_needs_clear = false;
+		return want;
+	}
+	// Control 703: one particular generation is skipped, which is what a guard
+	// written with the wrong comparison looks like.
+	if(  g_control == GPU3_CTL_Y_SKIP_THIRD  &&  g_target_gen == 3  ) {
+		g_target_needs_clear = false;
+		return want;
+	}
+	g_target_needs_clear = false;
+	g_stats.y_initial_clears++;
+	g_stats.y_initial_clear_pixels += (uint64)g_tw * (uint64)g_th;
+	return SDL_GPU_LOADOP_CLEAR;
+}
+
+
+/*
+ * §18/§28. A path is about to READ the target. Riding the first write pass is
+ * not enough here: the background copy that feeds a text run happens before any
+ * pass writes, so on a fresh generation it would copy memory that belonged to
+ * something else straight into the scratch, and from there into a blend that no
+ * later drawing can undo.
+ *
+ * The counter came first and found exactly one such path - the text run's
+ * background copy - which is why this function initialises instead of merely
+ * counting. "No path reads before writing" was the assumption; one did.
+ */
+static void q24_initialize_before_read()
+{
+	if(  !g_target_needs_clear  ||  !g_cmd  ) { return; }
+	if(  !g_target_init  ) {
+		// The guarantee is off: the read goes ahead against an uninitialised
+		// generation. THIS is the number that must be zero - a read that was
+		// initialised on the spot is the mechanism working, and counting the two
+		// together would have reported the fix as the defect.
+		g_stats.y_reads_before_init++;
+		g_target_needs_clear = false;
+		return;
+	}
+	g_stats.y_reads_forced_init++;
+
+	// A pass of its own, because a copy pass cannot contain one and the caller is
+	// about to open a copy pass. It happens only when a read precedes every write
+	// on a new generation, which is once per generation at most.
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	cti.load_op = SDL_GPU_LOADOP_CLEAR;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	if(  rp  ) { SDL_EndGPURenderPass( rp ); }
+	g_target_needs_clear = false;
+	g_stats.render_passes++;
+	g_stats.y_initial_clears++;
+	g_stats.y_init_clear_passes++;
+	g_stats.y_initial_clear_pixels += (uint64)g_tw * (uint64)g_th;
+}
+
 static bool g_benchmark = false;
 static char g_err[512] = "";
 static char g_devname[128] = "";
@@ -1145,6 +1289,13 @@ static bool make_size_dependent(int w, int h)
 	g_target = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
 	if(  !g_target  ) { fail( "target texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
 	g_tw = w; g_th = h;
+	// Q24. A brand new texture, whatever created it. Nothing has written a texel
+	// of it, so the first pass that does has to CLEAR rather than LOAD.
+	g_target_needs_clear = true;
+	g_stats.y_targets_created++;
+	if(  g_stats.y_targets_created - g_stats.y_targets_released > g_stats.y_peak_live_targets  ) {
+		g_stats.y_peak_live_targets = g_stats.y_targets_created - g_stats.y_targets_released;
+	}
 
 	if(  g_download  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, g_download );
@@ -1318,6 +1469,16 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			fail( "GPU3_PRESENT_READBACK=\"%s\" is not 0, 1, copy or proxy", rb );
 			return false;
 		}
+
+		/*
+		 * Q24 §6/§7. The two guarantees are separately switchable so that "does
+		 * initialisation alone fix it" and "does the historical repaint alone fix
+		 * it" are questions with measurements rather than opinions. Both default
+		 * to on: this is a fix, not an experiment behind a flag.
+		 */
+		if(  const char *ti = SDL_getenv( "GPU3_TARGET_INIT" )  ) { g_target_init = SDL_atoi( ti ) != 0; }
+		if(  const char *rr = SDL_getenv( "GPU3_TARGET_REDRAW" )  ) { g_redraw_on_recreate = SDL_atoi( rr ) != 0; }
+		g_poison = SDL_getenv( "GPU3_TARGET_POISON" ) != NULL;
 
 		gpu3_cl_set_emit( q21_emit );
 		gpu3_cl_reset();
@@ -2480,7 +2641,7 @@ void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 	cti.texture = g_target;
 	// A partial fill must keep what is around it, so it loads. Only a fill that
 	// covers the whole target may throw the old contents away.
-	cti.load_op = (whole || !g_target_loaded) ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+	q24_prepare_target( cti, (whole || !g_target_loaded) ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -2561,6 +2722,10 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	if(  !ensure_scratch( pw, ph )  ) { return false; }
 
 	{
+		// Q24 §18: this copy READS the destination, so the generation has to be
+		// initialised BEFORE the pass opens - a render pass cannot be started
+		// inside a copy pass, and a clear that arrives afterwards is too late.
+		q24_initialize_before_read();
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
 		SDL_GPUTextureLocation src, dst;
 		SDL_zero( src ); SDL_zero( dst );
@@ -2597,7 +2762,7 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	SDL_zero( cti );
 	cti.texture = g_target;
 	// LOAD, not DONT_CARE: everything drawn before this sprite has to survive.
-	cti.load_op = g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+	q24_prepare_target( cti, g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -2741,6 +2906,10 @@ void gpu3_flush_sprites(gpu3_sprite_flush_t why)
 	if(  need_bg  ) {
 		const Uint64 tb0 = SDL_GetTicksNS();
 		if(  !ensure_scratch( bx1 - bx0, by1 - by0 )  ) { return; }
+		// Q24 §18: this copy READS the destination, so the generation has to be
+		// initialised BEFORE the pass opens - a render pass cannot be started
+		// inside a copy pass, and a clear that arrives afterwards is too late.
+		q24_initialize_before_read();
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
 		SDL_GPUTextureLocation src, dst;
 		SDL_zero( src ); SDL_zero( dst );
@@ -2823,7 +2992,7 @@ void gpu3_flush_sprites(gpu3_sprite_flush_t why)
 	// Always LOAD. A batch covers its own quads and nothing else, so whatever is
 	// outside them has to survive - including the first batch of a frame, whose
 	// background gpu3_fill_rect has already written.
-	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	q24_prepare_target( cti, SDL_GPU_LOADOP_LOAD );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -3215,7 +3384,7 @@ void gpu3_flush_batch(gpu3_flush_reason_t why)
 	// rectangles happen to be in it, so DONT_CARE would leave everything outside
 	// them undefined - and "undefined" and "identical on three renderers" are not
 	// compatible claims.
-	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	q24_prepare_target( cti, SDL_GPU_LOADOP_LOAD );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -3512,6 +3681,10 @@ static bool copy_background(int px, int py, int pw, int ph)
 	// flush: a background-copy boundary, which is also a render-pass boundary.
 	q21_pass_yield();
 	if(  !ensure_scratch( pw, ph )  ) { return false; }
+	// Q24 §18: this copy READS the destination, so the generation has to be
+	// initialised BEFORE the pass opens - a render pass cannot be started
+	// inside a copy pass, and a clear that arrives afterwards is too late.
+	q24_initialize_before_read();
 	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
 	SDL_GPUTextureLocation src, dst;
 	SDL_zero( src ); SDL_zero( dst );
@@ -3530,7 +3703,7 @@ static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0,
 	SDL_GPUColorTargetInfo cti;
 	SDL_zero( cti );
 	cti.texture = g_target;
-	cti.load_op = g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+	q24_prepare_target( cti, g_target_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -3718,7 +3891,7 @@ void gpu3_flush_text(gpu3_text_flush_t why)
 	SDL_GPUColorTargetInfo cti;
 	SDL_zero( cti );
 	cti.texture = g_target;
-	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	q24_prepare_target( cti, SDL_GPU_LOADOP_LOAD );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
@@ -4069,6 +4242,38 @@ static gpu3_timing_t t_cl_snap  = { "cmd_snapshot", {}, 0, 0 };
 
 gpu3_command_path_t gpu3_command_path() { return g_cmd_path; }
 gpu3_frame_path_t   gpu3_frame_path()   { return g_frame_path; }
+/// Q24 §15. Asked once and answered once: the caller is expected to act on it,
+/// and a request left unconsumed would repaint for ever.
+bool gpu3_take_full_redraw_request()
+{
+	if(  !g_redraw_request  ) { return false; }
+	g_redraw_request = false;
+	g_stats.y_full_redraws++;
+	g_stats.y_full_redraw_pixels += (uint64)g_tw * (uint64)g_th;
+	return true;
+}
+
+
+bool gpu3_target_initialized() { return !g_target_needs_clear; }
+
+
+/*
+ * Q24 §22. Churn the allocator with textures of assorted sizes so that the next
+ * recreation does not land on the block it just released. A result that only
+ * holds when the allocator happens to hand back fresh memory is a result about
+ * this afternoon, and this is the cheapest way to stop believing one.
+ */
+void gpu3_allocator_pressure()
+{
+	if(  !g_dev  ) { return; }
+	static const int sizes[4][2] = { { 64, 64 }, { 512, 384 }, { 704, 560 }, { 1024, 768 } };
+	for(  int i = 0;  i < 4;  i++  ) {
+		SDL_GPUTexture *t = make_r16( sizes[i][0], sizes[i][1], SDL_GPU_TEXTUREUSAGE_SAMPLER );
+		if(  t  ) { release_texture( t ); }
+	}
+}
+
+
 long gpu3_logical_target_generation() { return g_target_gen; }
 long gpu3_swapchain_generation()      { return g_swap_gen; }
 
@@ -4178,8 +4383,57 @@ long gpu3_recreate_logical_target()
 	}
 
 	const int w = g_tw, h = g_th;
+
+	/*
+	 * Q24 §5. Diagnostic only: stamp the generation that is about to die with a
+	 * pattern nobody would draw, so that if the allocator hands its memory back
+	 * the next generation says where it came from. It is off unless asked for and
+	 * the fix does not depend on it - it is how the cause was established, not
+	 * part of the cure.
+	 */
+	if(  g_poison  &&  g_cmd  ) {
+		static const PIXVAL pat[3] = { 0x001F, 0xF800, 0x07E0 };
+		Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+		memset( params, 0, sizeof(params) );
+		memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+		params[1] = 1;
+		params[2] = (Sint32)pat[(g_target_gen - 1) % 3];
+		params[5] = 0;
+		params[18] = 0;
+		SDL_GPUColorTargetInfo pci;
+		SDL_zero( pci );
+		pci.texture = g_target;
+		pci.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		pci.store_op = SDL_GPU_STOREOP_STORE;
+		SDL_GPURenderPass *prp = SDL_BeginGPURenderPass( g_cmd, &pci, 1, NULL );
+		SDL_GPUViewport pvp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+		SDL_SetGPUViewport( prp, &pvp );
+		SDL_Rect psc = { 0, 0, w, h };
+		SDL_SetGPUScissor( prp, &psc );
+		bind_and_push( prp, NULL, NULL, params, sizeof(params) );
+		SDL_DrawGPUPrimitives( prp, 3, 1, 0, 0 );
+		SDL_EndGPURenderPass( prp );
+		g_stats.render_passes++;
+		g_stats.y_poison_fills++;
+		SDL_SubmitGPUCommandBuffer( g_cmd );
+		g_stats.submits++;
+		g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+		g_stats.command_buffers++;
+		dbg->message( "q24_poison", "generation %ld stamped with %04X before release",
+		              g_target_gen, (unsigned)pat[(g_target_gen - 1) % 3] );
+	}
+
 	release_texture( g_target );
+	g_stats.y_targets_released++;
 	if(  !make_size_dependent( w, h )  ) { fail( "logical target recreation failed" ); return 0; }
+	/*
+	 * Q24 §15/§16. The renderer's guarantee is that the texture is defined. The
+	 * SEMANTIC guarantee - that Simutrans repaints what a framebuffer replacement
+	 * invalidated - is trunk's, expressed by `mark_screen_dirty` after a resize,
+	 * and it is requested here rather than performed: a resource cannot know what
+	 * the screen is supposed to contain.
+	 */
+	if(  g_redraw_on_recreate  ) { g_redraw_request = true; }
 	g_target_gen++;
 	g_stats.w_target_gen = g_target_gen;
 	g_target_loaded = false;
@@ -4224,7 +4478,7 @@ static bool q21_pass_open()
 	cti.texture = g_target;
 	// Always LOAD: a pass covers the quads inside it and nothing else, so what
 	// is around them has to survive - including the background fill.
-	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	q24_prepare_target( cti, SDL_GPU_LOADOP_LOAD );
 	cti.store_op = SDL_GPU_STOREOP_STORE;
 	g_pass = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
 	if(  !g_pass  ) { fail( "unified render pass: %s", SDL_GetError() ); return false; }
@@ -4712,6 +4966,16 @@ void gpu3_report_commands()
 	// §35: the presentation and its readback counted apart from the logical
 	// renderer's passes, which is the only way to see that the instrumentation
 	// added exactly one copy pass and nothing else.
+	dbg->message( "q24", "target_init=%s redraw_on_recreate=%s initial_clears=%ld clear_pixels=%llu"
+	              " full_redraws=%ld redraw_pixels=%llu reads_before_init=%ld init_clear_passes=%ld reads_forced_init=%ld"
+	              " targets created=%ld released=%ld peak_live=%ld poison_fills=%ld generation=%ld",
+	              g_target_init ? "on" : "off", g_redraw_on_recreate ? "on" : "off",
+	              g_stats.y_initial_clears, (unsigned long long)g_stats.y_initial_clear_pixels,
+	              g_stats.y_full_redraws, (unsigned long long)g_stats.y_full_redraw_pixels,
+	              g_stats.y_reads_before_init, g_stats.y_init_clear_passes,
+	              g_stats.y_reads_forced_init,
+	              g_stats.y_targets_created, g_stats.y_targets_released,
+	              g_stats.y_peak_live_targets, g_stats.y_poison_fills, g_target_gen );
 	dbg->message( "q23", "readback=%s present_passes=%ld present_draws=%ld"
 	              " readback_passes=%ld readbacks=%ld readback_bytes=%llu"
 	              " capture=%ux%u pitch=%u frame=%ld",

@@ -224,6 +224,24 @@ struct gpu3_stats_t {
 	long x_present_passes;        ///< presentation render passes
 	long x_present_draws;
 
+	/*
+	 * Q24. Initialisation and repaint counted apart (§16): one is a property of
+	 * a GPU resource, the other is what Simutrans owes the screen. They coincide
+	 * on a resize and diverge everywhere else, and a single counter would have
+	 * made "the target is defined" and "the picture is right" the same claim.
+	 */
+	long y_initial_clears;        ///< first pass of a generation, cleared
+	uint64 y_initial_clear_pixels;
+	long y_full_redraws;          ///< full-screen repaints requested
+	uint64 y_full_redraw_pixels;
+	long y_reads_before_init;     ///< reads that arrived before any write: initialised on the spot
+	long y_init_clear_passes;     ///< clears that needed a pass of their own
+	long y_reads_forced_init;     ///< reads that triggered one: the mechanism working
+	long y_late_skips;            ///< control 707 only
+	long y_targets_created, y_targets_released;
+	long y_peak_live_targets;
+	long y_poison_fills;
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -431,7 +449,17 @@ enum gpu3_control_t {
 	GPU3_CTL_X_PITCH         = 608,  ///< one pixel short per row
 	GPU3_CTL_X_STALE         = 609,  ///< keep the previous frame's capture
 	GPU3_CTL_X_COUNT_ONLY    = 610,  ///< the counter moves, the bytes never arrive
-	GPU3_CTL_X_LINEAR        = 611   ///< the presentation sampler becomes linear
+	GPU3_CTL_X_LINEAR        = 611,  ///< the presentation sampler becomes linear
+
+	/*
+	 * Q24. Ids from 701, and all of them are about ONE thing: whether a new
+	 * generation of the logical target is defined before anything looks at it.
+	 */
+	GPU3_CTL_Y_FIRST_GEN_ONLY = 702, ///< only the first generation is initialised
+	GPU3_CTL_Y_SKIP_THIRD     = 703, ///< generation 3 is skipped
+	GPU3_CTL_Y_WRONG_VALUE    = 705, ///< the clear uses a value nobody asked for
+	GPU3_CTL_Y_PARTIAL        = 706, ///< the last row and column are left out
+	GPU3_CTL_Y_LATE           = 707  ///< the clear lands after the first draw
 };
 
 
@@ -465,6 +493,16 @@ long gpu3_recreate_logical_target();
 
 /// Q22 §21: generations, so "the window was resized" and "a GPU resource was
 /// rebuilt" stop being the same number.
+/// Q24 §15: the renderer replaced the framebuffer and Simutrans owes the screen
+/// a full repaint. Consumed by the caller, once.
+bool gpu3_take_full_redraw_request();
+
+/// Q24 §28: has this target generation been written yet.
+bool gpu3_target_initialized();
+
+/// Q24 §22: churn the allocator so a result cannot depend on which block came back.
+void gpu3_allocator_pressure();
+
 long gpu3_logical_target_generation();
 long gpu3_swapchain_generation();
 
