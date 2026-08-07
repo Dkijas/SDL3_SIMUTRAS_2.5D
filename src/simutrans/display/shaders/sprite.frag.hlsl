@@ -84,10 +84,30 @@ cbuffer Params : register(b0, space3)
 #define TWO_OUT 0x39E7u
 #define MASK_32 0x07E0F81Fu
 
+// Q19. The atlas path needs the SAME resolution, so in Q19 the body below moved
+// into resolve_sprite() and this file grew a second entry point, main_batch,
+// which reads its per-sprite state from vertex interpolants instead of the
+// cbuffer. Two entry points in one file, not two files: the header above says
+// rewriting the resolution block would throw 1 976 cases of evidence away, and
+// a second COPY of it is the same thing with a delay.
+//
+// The single path's behaviour is unchanged, and that is checked rather than
+// asserted - every Q16b, Q17 and Q18 capture is re-run through -E main and must
+// still hash the same.
+
 struct PSInput
 {
 	float4 position : SV_Position;
 	float2 uv       : TEXCOORD0;
+};
+
+// Q19: the batch. Everything the cbuffer carried for one sprite, per vertex and
+// flat - a sprite's origin is not something to interpolate across its own quad.
+struct PSBatchInput
+{
+	float4 position : SV_Position;
+	nointerpolation int4  ao : TEXCOORD0;   // atlas x, atlas y, origin x, origin y
+	nointerpolation uint4 wp : TEXCOORD1;   // w, h, packed state, outline
 };
 
 uint load16(Texture2D<float> t, int x, int y)
@@ -159,53 +179,41 @@ uint recode_word(uint idx, int player, int brk)
 	return 0x8020u + 31u * 31u + q * 31u + a;
 }
 
-float4 main(PSInput input) : SV_Target0
+/*
+ * Q19. The whole of what used to be main(), with every input named instead of
+ * read from the cbuffer, and with "nothing should be written here" reported
+ * rather than turned into a write of the background.
+ *
+ * absent is the difference between the two paths and the only one. The single
+ * path writes bg back, because it rasterises a full-screen triangle and has to
+ * put SOMETHING in every texel the scissor lets through. The batch path
+ * discards, because a quad that does not write leaves the target alone - which
+ * is what trunk does at a hole, and, unlike writing back a snapshot, is still
+ * true when an earlier sprite in the same batch has already drawn there.
+ *
+ * atlas_x / atlas_y are added to the source coordinate and are 0 on the single
+ * path, where the texture holds one sprite and starts at its corner.
+ */
+struct resolved_t
 {
-	const int player   = cfg.x;
-	const int daynight = cfg.y;
-	const int brk      = cfg.w;
-	const int blend    = cfg2.x;
-	const int sprite_w = cfg2.y;
-	const int sprite_h = cfg2.z;
-	const uint outline = (uint)cfg2.w;
+	uint value;
+	bool absent;
+};
 
-	// Target coordinate. This is the DESTINATION, which is what SV_Position is
-	// for; it is never used to address the sprite.
-	const int X = (int)input.position.x;
-	const int Y = (int)input.position.y;
-
-	// Q16b: the background under THIS texel. cfg5.xy is where the patch was
-	// copied from, so the patch coordinate is a target coordinate minus that
-	// origin - it is not the sprite coordinate, and the two differ whenever the
-	// sprite hangs off an edge and the patch had to be clamped.
-	uint bg = (uint)cfg.z;
-	if (cfg5.z != 0 && !(brk & BRK_BG_UNIFORM)) {
-		bg = load16(BgTex, X - cfg5.x, Y - cfg5.y);
-	}
-
-	// Source coordinate, local to the sprite. The clip rectangle must not
-	// appear in this calculation - a clipped sprite shows a different part of
-	// the screen, not a different part of itself.
-#ifdef Q14B_STALE
-	// The "stale shader" negative control. This is not a mangled binary: it is
-	// how this shader's ancestor in prototypes/dynamic-palette addressed its
-	// index texture - straight from SV_Position, wrapped into the source
-	// height. That was correct there, where each draw owned a row of a shared
-	// target, and is wrong the moment a sprite is placed at an offset.
-	int sx = X;
-	int sy = (cfg2.z > 0) ? (Y % cfg2.z) : Y;
-#else
-	int sx = X - cfg3.x;
-	int sy = Y - cfg3.y;
-	if (brk & BRK_CLIP_SHIFTS_SRC) { sx -= cfg3.z; sy -= cfg3.w; }
-	if (brk & BRK_SV_POSITION)     { sx = X; sy = Y; }
-#endif
+resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
+                          int sprite_w, int sprite_h,
+                          int player, int daynight, int recoded, int blend,
+                          uint outline, uint bg, int brk)
+{
+	resolved_t r;
+	r.value = bg;
+	r.absent = true;
 
 	if (sx < 0 || sy < 0 || sx >= sprite_w || sy >= sprite_h) {
-		return float4((float)bg / 65535.0f, 0.0f, 0.0f, 0.0f);
+		return r;
 	}
 
-	const uint idx0 = load16(SpriteTex, sx, sy);
+	const uint idx0 = load16(SpriteTex, atlas_x + sx, atlas_y + sy);
 
 	// The run flag the rectangular texture cannot carry, derived from the index
 	// class. Q14b measured zero disagreements between the two on 130 real
@@ -215,7 +223,6 @@ float4 main(PSInput input) : SV_Target0
 
 	// P5d. Only the recoded day/night path quantises. The all-day path reads the
 	// raw RLE and looks the player colour up directly.
-	const int recoded = cfg4.z;
 	const uint idx = (recoded != 0) ? recode_word(idx0, player, brk) : idx0;
 
 	const int pal_row = (daynight != 0) ? DN_ROW0 : AD_ROW0;
@@ -313,5 +320,112 @@ float4 main(PSInput input) : SV_Target0
 		else if (blend == 4) { outv = outline; }          // OUTLINE_FLAG: flat colour
 	}
 
-	return float4((float)(outv & 0xFFFFu) / 65535.0f, 0.0f, 0.0f, 0.0f);
+	r.value = outv & 0xFFFFu;
+	r.absent = absent;
+	return r;
+}
+
+
+float4 main(PSInput input) : SV_Target0
+{
+	const int brk = cfg.w;
+
+	// Target coordinate. This is the DESTINATION, which is what SV_Position is
+	// for; it is never used to address the sprite.
+	const int X = (int)input.position.x;
+	const int Y = (int)input.position.y;
+
+	// Q16b: the background under THIS texel. cfg5.xy is where the patch was
+	// copied from, so the patch coordinate is a target coordinate minus that
+	// origin - it is not the sprite coordinate, and the two differ whenever the
+	// sprite hangs off an edge and the patch had to be clamped.
+	uint bg = (uint)cfg.z;
+	if (cfg5.z != 0 && !(brk & BRK_BG_UNIFORM)) {
+		bg = load16(BgTex, X - cfg5.x, Y - cfg5.y);
+	}
+
+	// Source coordinate, local to the sprite. The clip rectangle must not
+	// appear in this calculation - a clipped sprite shows a different part of
+	// the screen, not a different part of itself.
+#ifdef Q14B_STALE
+	// The "stale shader" negative control. This is not a mangled binary: it is
+	// how this shader's ancestor in prototypes/dynamic-palette addressed its
+	// index texture - straight from SV_Position, wrapped into the source
+	// height. That was correct there, where each draw owned a row of a shared
+	// target, and is wrong the moment a sprite is placed at an offset.
+	int sx = X;
+	int sy = (cfg2.z > 0) ? (Y % cfg2.z) : Y;
+#else
+	int sx = X - cfg3.x;
+	int sy = Y - cfg3.y;
+	if (brk & BRK_CLIP_SHIFTS_SRC) { sx -= cfg3.z; sy -= cfg3.w; }
+	if (brk & BRK_SV_POSITION)     { sx = X; sy = Y; }
+#endif
+
+	const resolved_t r = resolve_sprite(sx, sy, 0, 0, cfg2.y, cfg2.z,
+	                                    cfg.x, cfg.y, cfg4.z, cfg2.x,
+	                                    (uint)cfg2.w, bg, brk);
+
+	// The single path writes the background back where nothing is drawn. It has
+	// to: it rasterises a full-screen triangle and the scissor is the only thing
+	// bounding it. Frozen deliberately - this path is Q19's reference.
+	return float4((float)r.value / 65535.0f, 0.0f, 0.0f, 0.0f);
+}
+
+
+/*
+ * Q19: the batched entry point. Same resolution, same composition, same output.
+ * Three differences, all of them in how the state ARRIVES:
+ *
+ *   - the per-sprite state comes from flat interpolants, not the cbuffer;
+ *   - the source coordinate is offset by the sprite's corner inside the atlas
+ *     page, which is the whole of what "atlas" means here;
+ *   - a texel that draws nothing is DISCARDED rather than written back.
+ *
+ * The last one is not an optimisation. A batch is one render pass over one
+ * snapshot of the target, so "write the background back" would write a STALE
+ * value over whatever an earlier sprite in the same batch had drawn there.
+ * Discarding is both correct and cheaper, and it is why the hazard rule the
+ * renderer applies only has to look at sprites that actually read bg.
+ */
+float4 main_batch(PSBatchInput input) : SV_Target0
+{
+	const int X = (int)input.position.x;
+	const int Y = (int)input.position.y;
+
+	const int atlas_x = input.ao.x;
+	const int atlas_y = input.ao.y;
+	const int org_x   = input.ao.z;
+	const int org_y   = input.ao.w;
+
+	const int sprite_w = (int)input.wp.x;
+	const int sprite_h = (int)input.wp.y;
+	const uint packed  = input.wp.z;
+	const uint outline = input.wp.w;
+
+	const int player   = (int)(packed & 0x1Fu);
+	const int daynight = (int)((packed >> 5) & 1u);
+	const int recoded  = (int)((packed >> 6) & 1u);
+	const int blend    = (int)((packed >> 7) & 7u);
+	const int brk      = cfg.w;
+
+	uint bg = load16(BgTex, X - cfg5.x, Y - cfg5.y);
+
+#ifdef Q19_ATLAS_STALE
+	// Control 6: the atlas origin is off by one texel. A single texture cannot
+	// make this mistake - there is nowhere for the extra pixel to come from -
+	// which is exactly why it has to be a control once the sprites share a page.
+	const int sx = X - org_x + 1;
+	const int sy = Y - org_y;
+#else
+	const int sx = X - org_x;
+	const int sy = Y - org_y;
+#endif
+
+	const resolved_t r = resolve_sprite(sx, sy, atlas_x, atlas_y, sprite_w, sprite_h,
+	                                    player, daynight, recoded, blend,
+	                                    outline, bg, brk);
+
+	if (r.absent) { discard; }
+	return float4((float)r.value / 65535.0f, 0.0f, 0.0f, 0.0f);
 }

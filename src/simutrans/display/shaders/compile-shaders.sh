@@ -44,13 +44,17 @@ PS_PROFILE=ps_6_0
 
 declare -a NAMES STAGES PROFILES SOURCES
 
+declare -a ENTRIES
+
 compile_one() {
-	local profile="$1" src="$2" base="$3" stage="$4"
+	local profile="$1" src="$2" base="$3" stage="$4" entry="${5:-main}"
 	shift 4
-	echo "--- $base"
-	"$DXC" -T "$profile" -E main "$@" -Fo "$OUT/$base.dxil" "$src"
-	"$DXC" -T "$profile" -E main "$@" -spirv -Fo "$OUT/$base.spv" "$src"
+	[ $# -gt 0 ] && shift
+	echo "--- $base (-E $entry)"
+	"$DXC" -T "$profile" -E "$entry" "$@" -Fo "$OUT/$base.dxil" "$src"
+	"$DXC" -T "$profile" -E "$entry" "$@" -spirv -Fo "$OUT/$base.spv" "$src"
 	NAMES+=("$base"); STAGES+=("$stage"); PROFILES+=("$profile"); SOURCES+=("$src")
+	ENTRIES+=("$entry")
 }
 
 compile_one "$VS_PROFILE" "$SRC/fullscreen.vert.hlsl" fullscreen.vert VERTEX
@@ -59,6 +63,12 @@ compile_one "$PS_PROFILE" "$SRC/present.frag.hlsl"    present.frag    FRAGMENT
 compile_one "$PS_PROFILE" "$SRC/text.frag.hlsl"       text.frag       FRAGMENT
 compile_one "$VS_PROFILE" "$SRC/solid.vert.hlsl"      solid.vert      VERTEX
 compile_one "$PS_PROFILE" "$SRC/solid.frag.hlsl"      solid.frag      FRAGMENT
+
+# Q19. The batched sprite path. The fragment shader is the SAME FILE as the
+# single path's, compiled at its other entry point: the resolution block is
+# shared source rather than a copy, so the two paths cannot drift apart.
+compile_one "$VS_PROFILE" "$SRC/sprite_batch.vert.hlsl" sprite_batch.vert VERTEX
+compile_one "$PS_PROFILE" "$SRC/sprite.frag.hlsl"       sprite_batch.frag FRAGMENT main_batch
 
 # Negative control 18 needs a shader that differs between the two backends while
 # claiming to be the same one. Built from the SAME source with a define, so the
@@ -74,6 +84,10 @@ echo "--- text-stale.frag (Q17 negative control 17)"
 echo "--- solid-stale.frag (Q18 negative control 22)"
 "$DXC" -T "$PS_PROFILE" -E main -D Q18_SOLID_STALE=1 -Fo "$OUT/solid-stale.frag.dxil" "$SRC/solid.frag.hlsl"
 "$DXC" -T "$PS_PROFILE" -E main -D Q18_SOLID_STALE=1 -spirv -Fo "$OUT/solid-stale.frag.spv" "$SRC/solid.frag.hlsl"
+
+echo "--- sprite_batch-stale.frag (Q19 negative controls 6 and 21)"
+"$DXC" -T "$PS_PROFILE" -E main_batch -D Q19_ATLAS_STALE=1 -Fo "$OUT/sprite_batch-stale.frag.dxil" "$SRC/sprite.frag.hlsl"
+"$DXC" -T "$PS_PROFILE" -E main_batch -D Q19_ATLAS_STALE=1 -spirv -Fo "$OUT/sprite_batch-stale.frag.spv" "$SRC/sprite.frag.hlsl"
 
 if command -v spirv-val.exe >/dev/null 2>&1 || command -v spirv-val >/dev/null 2>&1; then
 	SPIRV_VAL=$(command -v spirv-val.exe 2>/dev/null || command -v spirv-val)
@@ -133,14 +147,14 @@ struct gpu3_shader_entry_t {
 HEADER
 
 	echo "#define GPU3_SHADER_COMPILER      \"$DXC_VERSION\""
-	echo "#define GPU3_SHADER_BUILD_COMMAND \"dxc -T <profile> -E main [-spirv] -Fo <out> <src>\""
+	echo "#define GPU3_SHADER_BUILD_COMMAND \"dxc -T <profile> -E <entry> [-spirv] -Fo <out> <src>\""
 	echo "#define GPU3_SHADER_COUNT         ${#NAMES[@]}"
 	echo
 	echo "static const gpu3_shader_entry_t gpu3_shader_manifest[GPU3_SHADER_COUNT] = {"
 	for i in "${!NAMES[@]}"; do
 		n="${NAMES[$i]}"
-		printf '\t{ "%s", GPU3_STAGE_%s, "main", "%s", "%s",\n' \
-			"$n" "${STAGES[$i]}" "${PROFILES[$i]}" "$(basename "${SOURCES[$i]}")"
+		printf '\t{ "%s", GPU3_STAGE_%s, "%s", "%s", "%s",\n' \
+			"$n" "${STAGES[$i]}" "${ENTRIES[$i]}" "${PROFILES[$i]}" "$(basename "${SOURCES[$i]}")"
 		printf '\t  "%s",\n' "$(sha256sum "${SOURCES[$i]}" | cut -d' ' -f1)"
 		printf '\t  "%s",\n' "$(sha256sum "$OUT/$n.dxil" | cut -d' ' -f1)"
 		printf '\t  "%s",\n' "$(sha256sum "$OUT/$n.spv" | cut -d' ' -f1)"
