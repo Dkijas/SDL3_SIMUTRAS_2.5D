@@ -2794,6 +2794,42 @@ static void gpu3_report()
 	              s->reuploads_player, s->reuploads_night, s->reuploads_composition,
 	              s->reuse_player, s->reuse_night, s->reuse_composition );
 
+	gpu3_report_sprites();
+
+	// Q19. The batch ratio is the claim; the flush census is what says what
+	// stands between it and a better one. Both are printed even when the atlas
+	// path is off, so a "single" run and an "atlas" run produce the same lines
+	// and can be diffed instead of read.
+	dbg->message( "gpu3_report", "sprite path=%s logical=%ld draws=%ld ratio=%.1f"
+	              " render_passes=%ld flushes=%ld bg_copies=%ld bg_items=%ld"
+	              " vertices=%ld bytes=%llu capacity=%llu reallocs=%ld high_water=%ld"
+	              " page_switches=%ld pipeline_binds=%ld",
+	              gpu3_sprite_path() == GPU3_SPRITE_ATLAS ? "atlas" : "single",
+	              s->sb_logical, s->sb_draws,
+	              s->sb_draws > 0 ? (double)s->sb_logical / (double)s->sb_draws : 0.0,
+	              s->sb_render_passes, s->sb_flushes, s->sb_bg_copies, s->sb_bg_items,
+	              s->sb_vertices, (unsigned long long)s->sb_buffer_bytes,
+	              (unsigned long long)s->sb_buffer_capacity, s->sb_buffer_reallocs,
+	              s->sb_buffer_high_water, s->sb_page_switches, s->sb_pipeline_binds );
+
+	dbg->message( "gpu3_report", "sprite flush reasons: page=%ld clip=%ld text=%ld prim=%ld"
+	              " tint=%ld overlap=%ld full=%ld frame=%ld submit=%ld target=%ld"
+	              " blend=%ld unsupported=%ld",
+	              s->sb_flush_page, s->sb_flush_clip, s->sb_flush_text, s->sb_flush_prim,
+	              s->sb_flush_tint, s->sb_flush_overlap, s->sb_flush_full, s->sb_flush_frame,
+	              s->sb_flush_submit, s->sb_flush_target, s->sb_flush_blend,
+	              s->sb_flush_unsupported );
+
+	dbg->message( "gpu3_report", "atlas pages=%ld page_allocs=%ld entries=%ld uploads=%ld"
+	              " upload_bytes=%llu page_bytes=%llu used_texels=%ld rebuilds=%ld"
+	              " page_recreations=%ld place_failures=%ld metadata_bytes=%ld",
+	              s->at_pages, s->at_page_allocs, s->at_entries, s->at_uploads,
+	              (unsigned long long)s->at_upload_bytes, (unsigned long long)s->at_page_bytes,
+	              s->at_used_texels, s->at_rebuilds, s->at_page_recreations,
+	              s->at_place_failures, s->at_metadata_bytes );
+
+	gpu3_report_atlas();
+
 	// §26. The text counters, separate from the sprite ones. The three
 	// "reuploads by" are the point of the whole cache design and are printed
 	// even when they are zero - a counter that only appears when it is non-zero
@@ -3067,6 +3103,142 @@ static image_id gpu3_pick_transparent()
 	              " 0x8020..0xFFE0; the largest has %ld such texels",
 	              candidates, (unsigned)anz_images, best_n );
 	return best;
+}
+
+
+/* ======================================================================= */
+/* Q19: the controlled sprite scene                                        */
+/* ======================================================================= */
+
+/*
+ * §22. Real sprites - the same four images every capture since Q16b - laid out
+ * so that each thing the batch has to survive is somewhere identifiable:
+ *
+ *   a run of repeats            what the batch is FOR
+ *   distinct sprites            an atlas with more than one entry in play
+ *   overlapping sprites         order, and the hazard rule when one reads
+ *   clipped sprites             four edges and a rectangle that removes all of it
+ *   player 0 and player 1       one atlas entry, two draws
+ *   day and night               one atlas entry, two draws
+ *   the transparent image       the P5 path, which is what reads the target
+ *   sprites at the four corners the atlas edge and the target edge at once
+ *
+ * The count is a parameter because the whole point of §30 is the same scene at
+ * 10, 100 and 1 000 sprites, and a scene whose SHAPE changes with the count
+ * would make those three numbers incomparable.
+ */
+static image_id q19_img[4];
+static int      q19_n_img = 0;
+
+static void gpu3_q19_sprite_block(int sw, int sh, int count)
+{
+	if(  q19_n_img <= 0  ) { return; }
+
+	// --- the repeats. One image, a grid, no overlap: the best case, and the
+	//     one that says what the batch can do when nothing gets in its way.
+	const int per_row = max( 1, (sw - 40) / 34 );
+	for(  int i = 0;  i < count;  i++  ) {
+		const image_id im = q19_img[0];
+		const int x = 20 + (i % per_row) * 34;
+		const int y = 20 + (i / per_row) * 20;
+		if(  y > sh - 200  ) { break; }
+		gfx->draw_color_img( im, x, y, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	const int base = sh - 190;
+
+	// --- distinct sprites, side by side. Four atlas entries, one batch.
+	for(  int k = 0;  k < q19_n_img;  k++  ) {
+		gfx->draw_color_img( q19_img[k], 20 + k * 70, base, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	// --- overlap. A over B, then B over A, then the transparent one over both.
+	//     The third is the case the hazard rule exists for: it READS what the
+	//     two before it wrote, so the batch has to break.
+	gfx->draw_color_img( q19_img[0], 320, base,      0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[1], 336, base + 8,  0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[0], 344, base + 4,  0, true, false  CLIP_NUM_DEFAULT );
+	if(  q19_n_img > 3  ) {
+		gfx->draw_color_img( q19_img[3], 330, base + 6, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	// --- player colour. The same atlas entry, twice, with nothing re-uploaded.
+	gfx->draw_color_img( q19_img[1], 500, base, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[1], 560, base, 1, true, false  CLIP_NUM_DEFAULT );
+
+	/*
+	 * --- day and night. The same atlas entry either way: daynight false takes
+	 *     the all-day table and true takes the day/night one, and the texture is
+	 *     the raw index block in both cases.
+	 *
+	 * The GLOBAL night level is not changed here, and that is a finding rather
+	 * than a convenience. gpu3 uploads the palette in ensure_frame(), so a
+	 * set_daynight_level() in the MIDDLE of a frame does not reach the GPU until
+	 * the next one: this scene drew a sprite 360 pixels different from the
+	 * software renderer until the call was taken out. Q16b's own scene changes
+	 * the night at the top of a frame, which is why nothing had noticed. Night 4
+	 * is therefore exercised the supported way, as a whole run - see the "n4"
+	 * captures - and the limitation is recorded rather than papered over.
+	 */
+	gfx->draw_color_img( q19_img[2], 620, base, 0, true,  false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[2], 680, base, 0, false, false  CLIP_NUM_DEFAULT );
+
+	// --- clipping, one edge at a time, then a clip that removes everything.
+	const int cy = base + 60;
+	gfx->set_clip_rect( 40, cy, 100, cy + 40  CLIP_NUM_DEFAULT, false );
+	gfx->draw_color_img( q19_img[0],  20, cy - 10, 0, true, false  CLIP_NUM_DEFAULT );  // left and top
+	gfx->draw_color_img( q19_img[0], 110, cy + 20, 0, true, false  CLIP_NUM_DEFAULT );  // right and bottom
+	gfx->set_clip_rect( 200, cy, 200, cy  CLIP_NUM_DEFAULT, false );                    // empty
+	gfx->draw_color_img( q19_img[0], 200, cy, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	gfx->draw_color_img( q19_img[0], -400, cy, 0, true, false  CLIP_NUM_DEFAULT );      // fully outside
+
+	// --- the four corners of the target. A sprite hanging off an edge is where
+	//     the background patch and the sprite origin stop agreeing.
+	gfx->draw_color_img( q19_img[0], -8, -8, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[0], sw - 8, -8, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[0], -8, sh - 8, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[0], sw - 8, sh - 8, 0, true, false  CLIP_NUM_DEFAULT );
+
+	/*
+	 * --- a primitive and a text BETWEEN sprites. §27: the batch must break
+	 *     where composition would change, and the picture is the proof.
+	 *
+	 * The three sprites are drawn at the SAME place and the rectangle covers all
+	 * of it. Anything less is a control that cannot fire: the first version put
+	 * a small rectangle near three offset ground tiles, the sprites happened not
+	 * to cover it, and the two controls that break the batch here reported zero
+	 * differing pixels while working perfectly.
+	 */
+	const int ix = 300, iy = cy + 40;
+	const PIXVAL red = gfx->palette_lookup( COL_RED );
+	const PIXVAL white = gfx->palette_lookup( COL_WHITE );
+	// Where the sprite ACTUALLY lands. Guessing produced a rectangle the sprite
+	// overlapped by ten pixels and a string it missed entirely, so two controls
+	// reported nothing while working correctly. get_image_offset is the same
+	// accessor Q16b uses for its straddling cases, and for the same reason.
+	const scr_rect gb = gfx->get_image_offset( q19_img[0] );
+	const int bx = ix + gb.x, by = iy + gb.y, bw = gb.w, bh = gb.h;
+
+	/*
+	 * The three sprites are at DIFFERENT places on purpose. The first version put
+	 * all three on top of each other, and then the order stopped mattering: the
+	 * last sprite covered everything the rectangle and the text could have been
+	 * wrongly composited with, so both controls reported zero while working. A
+	 * later draw that covers the evidence is the same failure as a control that
+	 * never fires.
+	 *
+	 *   S1 at A            R must hide it - so S1 showing through is the tell
+	 *   R over A
+	 *   S2 at A + bw/2     leaves R's left half visible
+	 *   T over S2          S2 must stay under it
+	 *   S3 elsewhere       so nothing later covers T
+	 */
+	gfx->draw_color_img( q19_img[0], ix, iy, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( bx, by, bw, bh, red, false  CLIP_NUM_DEFAULT );
+	gfx->draw_color_img( q19_img[0], ix + bw / 2, iy, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped( bx + bw / 2 + 2, by + bh / 2 - LINESPACE / 2, "Q19", ALIGN_LEFT, white, true );
+	gfx->draw_color_img( q19_img[0], ix, iy + bh + 8, 0, true, false  CLIP_NUM_DEFAULT );
 }
 
 
@@ -3527,6 +3699,10 @@ int gpu3_scene_main()
 	const char *q18 = getenv( "SIMUTRANS_Q18_SCENE" );
 	const bool q18_window = q18 != NULL  &&  strcmp( q18, "window" ) == 0;
 	const bool q18_prims  = q18 != NULL  &&  strcmp( q18, "prims" ) == 0;
+	// Q19 §22. "sprites" is the controlled sprite scene; the count comes from
+	// the environment so §30's 10 / 100 / 1 000 are the same scene three times.
+	const bool q19_sprites = q18 != NULL  &&  strcmp( q18, "sprites" ) == 0;
+	const long q19_count = (e = getenv( "SIMUTRANS_Q19_SPRITES" )) && *e ? atol( e ) : 100;
 	const long q18_click  = (e = getenv( "SIMUTRANS_Q18_CLICK" )) ? atol( e ) : -1;
 	const long q18_cycle  = (e = getenv( "SIMUTRANS_Q18_CYCLE" )) ? atol( e ) : 0;
 	long q18_cycles_done = 0;
@@ -3618,6 +3794,15 @@ int gpu3_scene_main()
 		dbg->message( "gpu3_control", "control 19: a synthetic sprite was asked for."
 		                              " Refused - this route has no code that builds one." );
 	}
+
+	// Q19 §22. The same four real images every earlier phase used. §6's rule
+	// about not fabricating coverage applies to sprites too: a scene of squares
+	// this file drew itself would answer a question nobody asked.
+	q19_n_img = 0;
+	q19_img[q19_n_img++] = img_ground;
+	q19_img[q19_n_img++] = img_station;
+	q19_img[q19_n_img++] = img_vehicle;
+	if(  img_transp != IMG_EMPTY  ) { q19_img[q19_n_img++] = img_transp; }
 
 	gfx->set_player_color_scheme( 1, 24, 40 );
 
@@ -3757,6 +3942,10 @@ int gpu3_scene_main()
 		if(  q18_prims  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q18_prim_block( screen.w, screen.h );
+		}
+		if(  q19_sprites  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q19_sprite_block( screen.w, screen.h, (int)q19_count );
 		}
 		if(  q17_loading  ) {
 			// The real route. loadingscreen_t draws AND flushes on its own, so
