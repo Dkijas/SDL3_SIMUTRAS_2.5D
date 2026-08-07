@@ -598,6 +598,17 @@ bool gpu3_is_ready();
 /// instead of guessing why a second begin_frame was refused.
 bool gpu3_in_frame();
 
+/// Q26 D5/D20/D21, instrumentation. SDL_gpu.h binds a command buffer, a submit
+/// and a swapchain acquire to one thread each; these report whether the binding
+/// held. A mutex cannot answer this question, which is why the question is asked
+/// separately from any locking.
+/// The ids are plain integers here so this header keeps working without SDL.
+void gpu3_report_thread_ownership();
+void gpu3_set_owner_trace(bool on);
+unsigned long long gpu3_window_thread();
+unsigned long long gpu3_cmd_owner();
+long gpu3_wrong_thread_uses();
+
 void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2]);
 
 /// @p img is GPU3_PAL_W * GPU3_PAL_ROWS PIXVALs. Uploaded whole; the tables are

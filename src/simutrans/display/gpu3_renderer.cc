@@ -357,6 +357,103 @@ static Uint32          g_sbuf_bytes = 0;
 static SDL_GPUTransferBuffer *g_sxfer = NULL;
 static Uint32          g_sxfer_bytes = 0;
 
+/* ------------------------------------------------------------------------ */
+/* Q26 D5/D20/D21: who owns the command buffer, and who is actually using it  */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * SDL_gpu.h is explicit in three places and they are the whole reason this
+ * exists:
+ *
+ *   3142  "The command buffer may only be used on the thread it was acquired
+ *          on. The command buffer should be submitted on the thread it was
+ *          acquired on."
+ *   4231  AcquireGPUSwapchainTexture: "You MUST NOT call this function from any
+ *          thread other than the one that created the window."
+ *   4341  SubmitGPUCommandBuffer: "This must be called from the thread the
+ *          command buffer was acquired on."
+ *
+ * A mutex cannot satisfy any of those. It stops two threads from using the
+ * buffer at once and does nothing about a thread using a buffer that is not
+ * its own, which is the violation. So the detector is not a race detector: it
+ * asks, at every SDL_GPU operation, whether THIS thread is the one that
+ * acquired what it is about to touch.
+ *
+ * All of it is counters and a handful of first samples. Nothing changes.
+ */
+enum q26_op_t {
+	Q26_OP_ACQUIRE = 0, Q26_OP_UPLOAD, Q26_OP_RENDER_PASS, Q26_OP_COPY_PASS,
+	Q26_OP_DRAW, Q26_OP_DOWNLOAD, Q26_OP_SUBMIT, Q26_OP_SWAPCHAIN,
+	Q26_OP_TARGET_LIFECYCLE, Q26_OP_COUNT
+};
+
+static const char *const q26_op_name[Q26_OP_COUNT] = {
+	"acquire", "upload", "render_pass", "copy_pass",
+	"draw", "download", "submit", "swapchain", "target_lifecycle"
+};
+
+static SDL_ThreadID g_window_thread = 0;   ///< the thread that created the window
+static SDL_ThreadID g_cmd_owner     = 0;   ///< the thread that acquired g_cmd
+static long g_cmd_serial            = 0;   ///< which command buffer, for samples
+static long q26_frame_no            = 0;   ///< own counter: g_stats is declared later
+
+static SDL_AtomicInt q26_wrong_thread[Q26_OP_COUNT];
+static SDL_AtomicInt q26_right_thread[Q26_OP_COUNT];
+static SDL_AtomicInt q26_wrong_total;
+
+#define Q26_SAMPLES 12
+struct q26_sample_t {
+	long        frame;
+	long        cmd_serial;
+	SDL_ThreadID thread;
+	SDL_ThreadID owner;
+	int         op;
+	const char *site;
+};
+static q26_sample_t q26_sample[Q26_SAMPLES];
+static SDL_AtomicInt q26_n_samples;
+static bool q26_trace = true;              ///< control 1 and §36 turn this off
+
+/*
+ * Controls 2 and 3. A detector that reports zero is indistinguishable from a
+ * detector that is not running, and the whole Q26 decision rests on the number
+ * it reports. So it is mutated on purpose: one control makes every operation
+ * illegal, the other stops checking the busiest site. If neither moves the
+ * total, the total means nothing.
+ */
+enum q26_ctl_t { Q26_CTL_NONE = 0, Q26_CTL_FAKE_OWNER, Q26_CTL_SKIP_DRAW };
+static q26_ctl_t q26_ctl = Q26_CTL_NONE;
+
+/**
+ * Called at every SDL_GPU operation that touches the frame's command buffer.
+ * Returns true when the caller is the owner, so a control can act on it; the
+ * production path ignores the answer, because Q26 measures and does not fix.
+ */
+static bool q26_owner_check(int op, const char *site)
+{
+	if(  !q26_trace  ) { return true; }
+	// Control 3: one wrapper stops reporting. The busiest one, so the loss shows.
+	if(  q26_ctl == Q26_CTL_SKIP_DRAW  &&  op == Q26_OP_DRAW  ) { return true; }
+	const SDL_ThreadID me = SDL_GetCurrentThreadID();
+	const SDL_ThreadID owner = (op == Q26_OP_SWAPCHAIN) ? g_window_thread : g_cmd_owner;
+	if(  owner == 0  ||  me == owner  ) {
+		SDL_AddAtomicInt( &q26_right_thread[op], 1 );
+		return true;
+	}
+	SDL_AddAtomicInt( &q26_wrong_thread[op], 1 );
+	SDL_AddAtomicInt( &q26_wrong_total, 1 );
+	const int n = SDL_AddAtomicInt( &q26_n_samples, 1 );
+	if(  n < Q26_SAMPLES  ) {
+		q26_sample[n].frame = q26_frame_no;
+		q26_sample[n].cmd_serial = g_cmd_serial;
+		q26_sample[n].thread = me;
+		q26_sample[n].owner = owner;
+		q26_sample[n].op = op;
+		q26_sample[n].site = site;
+	}
+	return false;
+}
+
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
 static SDL_GPUTexture *g_swap_tx = NULL;
@@ -1490,6 +1587,13 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	}
 
 	g_window = (SDL_Window *)sdl_window;
+	// Q26 D20. SDL_gpu.h:4231 - the swapchain may only be acquired from the
+	// thread that created the window, so that thread has to be on record.
+	g_window_thread = SDL_GetCurrentThreadID();
+	if(  const char *c = getenv( "SIMUTRANS_Q26_CTL" )  ) {
+		if(  strcmp( c, "fake_owner" ) == 0  ) { q26_ctl = Q26_CTL_FAKE_OWNER; }
+		else if(  strcmp( c, "skip_draw" ) == 0  ) { q26_ctl = Q26_CTL_SKIP_DRAW; }
+	}
 	if(  !g_window  ) { fail( "no window: dr_get_gpu_window() returned NULL" ); return false; }
 
 	// One shader format only. Asking for both would let SDL pick whatever is
@@ -2077,6 +2181,7 @@ void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2])
  */
 static bool upload_r16_into(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 {
+	q26_owner_check( Q26_OP_UPLOAD, "upload_r16_into" );
 	const size_t bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
 	SDL_GPUTransferBufferCreateInfo tci;
 	SDL_zero( tci );
@@ -2139,6 +2244,7 @@ static bool upload_r16_into(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *tex, int w
 
 bool gpu3_upload_tables(const PIXVAL *img)
 {
+	q26_owner_check( Q26_OP_UPLOAD, "gpu3_upload_tables" );
 	/*
 	 * Q21 §24/§43. The palette is a RESOURCE, not a rectangle, and that is why it
 	 * did not become a scheduled command.
@@ -2559,6 +2665,15 @@ bool gpu3_begin_frame()
 
 	g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
 	if(  !g_cmd  ) { fail( "SDL_AcquireGPUCommandBuffer: %s", SDL_GetError() ); return false; }
+	// Q26 D5. This is the moment ownership is established; everything after it
+	// is measured against this thread.
+	g_cmd_owner = SDL_GetCurrentThreadID();
+	// Control 2: an owner nobody can be, so every later operation must be
+	// reported illegal. If the total does not jump, the detector is asleep.
+	if(  q26_ctl == Q26_CTL_FAKE_OWNER  ) { g_cmd_owner = (SDL_ThreadID)0xD15EA5E; }
+	g_cmd_serial++;
+	q26_frame_no++;
+	SDL_AddAtomicInt( &q26_right_thread[Q26_OP_ACQUIRE], 1 );
 	g_stats.command_buffers++;
 	g_stats.f_command_buffers++;
 
@@ -2578,6 +2693,7 @@ bool gpu3_begin_frame()
 		// Control 7: never acquire the swapchain texture, then present anyway.
 		const Uint64 ta0 = SDL_GetTicksNS();
 		if(  g_control != GPU3_CTL_NO_SWAPCHAIN  &&  g_control != GPU3_CTL_W_NO_ACQUIRE  ) {
+			q26_owner_check( Q26_OP_SWAPCHAIN, "swapchain_acquire" );
 			if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
 				g_swap_tx = NULL;
 			}
@@ -2612,6 +2728,7 @@ static void bind_and_push(SDL_GPURenderPass *rp, SDL_GPUTexture *sprite, SDL_GPU
 
 void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_fill_rect" );
 	if(  !g_in_frame  ) { return; }
 	// Writes to the target immediately, so anything deferred goes out first.
 	// Three deferred batches now exist and the invariant is still that at most
@@ -2670,6 +2787,7 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p);
 
 bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_sprite" );
 	if(  !g_in_frame  ) { return false; }
 	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
 
@@ -2879,6 +2997,7 @@ static void sb_count_flush(gpu3_sprite_flush_t why)
  */
 void gpu3_flush_sprites(gpu3_sprite_flush_t why)
 {
+	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_sprites" );
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_sbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_sbatch_pipe  ) { g_n_sbatch = 0; return; }
@@ -3298,6 +3417,7 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 
 void gpu3_flush_batch(gpu3_flush_reason_t why)
 {
+	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_batch" );
 	/*
 	 * Q21. Under the unified path g_batch is not a batch - it is the payload
 	 * array, indexed by the commands still in the list, and it is emptied by the
@@ -3812,6 +3932,7 @@ static void tb_count_flush(gpu3_text_flush_t why)
  */
 void gpu3_flush_text(gpu3_text_flush_t why)
 {
+	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_text" );
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_tbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_tbatch_pipe  ) { g_n_tbatch = 0; return; }
@@ -4296,6 +4417,7 @@ long gpu3_swapchain_generation()      { return g_swap_gen; }
  */
 void gpu3_note_fullscreen_transition()
 {
+	q26_owner_check( Q26_OP_TARGET_LIFECYCLE, "gpu3_note_fullscreen_transition" );
 	if(  !g_dev  ||  !g_window  ) { return; }
 	if(  g_control == GPU3_CTL_W_FS_NO_REAL  ) {
 		// Control 15/33: claim a fullscreen transition and recreate nothing.
@@ -4350,6 +4472,7 @@ void gpu3_note_fullscreen_transition()
  */
 long gpu3_recreate_logical_target()
 {
+	q26_owner_check( Q26_OP_TARGET_LIFECYCLE, "gpu3_recreate_logical_target" );
 	if(  !g_dev  ||  !g_target  ) { return 0; }
 
 	const long pending = gpu3_cl_pending_commands();
@@ -4678,6 +4801,7 @@ static bool q21_upload_buffer(SDL_GPUTransferBuffer *xfer, SDL_GPUBuffer *buf, c
 
 void gpu3_execute_pending(int cut)
 {
+	q26_owner_check( Q26_OP_COPY_PASS, "gpu3_execute_pending" );
 	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) { return; }
 
 	// Control 25: never drain at the end of a frame, so the list still owes work
@@ -5485,6 +5609,10 @@ bool gpu3_probe_contract()
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	// Q26 D5/D20/D21. Three different owners are being asserted here: the frame
+	// closes, the swapchain is acquired against the WINDOW thread, and the
+	// buffer is submitted against the thread that acquired it.
+	q26_owner_check( Q26_OP_SUBMIT, "gpu3_end_frame" );
 	gpu3_execute_pending( GPU3_CUT_FRAME );
 	q21_pass_close( 2 );
 	gpu3_flush_text( GPU3_TB_FRAME );
@@ -5513,6 +5641,7 @@ bool gpu3_end_frame()
 	if(  g_frame_path == GPU3_FRAME_LATE  &&  g_control != GPU3_CTL_W_EARLY_ACQUIRE  ) {
 		const Uint64 ta0 = SDL_GetTicksNS();
 		if(  g_control != GPU3_CTL_NO_SWAPCHAIN  &&  g_control != GPU3_CTL_W_NO_ACQUIRE  ) {
+			q26_owner_check( Q26_OP_SWAPCHAIN, "swapchain_acquire" );
 			if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
 				g_swap_tx = NULL;
 			}
@@ -5816,6 +5945,43 @@ void gpu3_report_text_batch()
 	              (unsigned long long)g_stats.tb_page_bytes );
 }
 
+
+/* Q26 D5/D20/D21. The ownership verdict, reported by the adapter's own report. */
+void gpu3_report_thread_ownership()
+{
+	long wrong = 0, right = 0;
+	for(  int i = 0;  i < Q26_OP_COUNT;  i++  ) {
+		const int w = SDL_GetAtomicInt( &q26_wrong_thread[i] );
+		const int r = SDL_GetAtomicInt( &q26_right_thread[i] );
+		wrong += w; right += r;
+		if(  w  ||  r  ) {
+			dbg->message( "q26_owner", "%-18s right=%d WRONG=%d", q26_op_name[i], r, w );
+		}
+	}
+	dbg->message( "q26_owner", "window_thread=%llu cmd_owner_last=%llu"
+	              " command_buffers=%ld right=%ld WRONG=%ld trace=%d",
+	              (unsigned long long)g_window_thread, (unsigned long long)g_cmd_owner,
+	              g_cmd_serial, right, wrong, (int)q26_trace );
+
+	const int ns = SDL_GetAtomicInt( &q26_n_samples );
+	for(  int i = 0;  i < ns  &&  i < Q26_SAMPLES;  i++  ) {
+		dbg->message( "q26_owner_sample", "#%d frame=%ld cmd=%ld op=%s site=%s"
+		              " thread=%llu owner=%llu",
+		              i, q26_sample[i].frame, q26_sample[i].cmd_serial,
+		              q26_op_name[q26_sample[i].op], q26_sample[i].site,
+		              (unsigned long long)q26_sample[i].thread,
+		              (unsigned long long)q26_sample[i].owner );
+	}
+	if(  ns > Q26_SAMPLES  ) {
+		dbg->message( "q26_owner_sample", "(%d more not sampled)", ns - Q26_SAMPLES );
+	}
+}
+
+
+void gpu3_set_owner_trace(bool on)     { q26_trace = on; }
+unsigned long long gpu3_window_thread(){ return (unsigned long long)g_window_thread; }
+unsigned long long gpu3_cmd_owner()    { return (unsigned long long)g_cmd_owner; }
+long gpu3_wrong_thread_uses()          { return SDL_GetAtomicInt( &q26_wrong_total ); }
 
 const gpu3_stats_t *gpu3_stats()      { return &g_stats; }
 const char *gpu3_driver()             { return g_driver ? g_driver : "(none)"; }

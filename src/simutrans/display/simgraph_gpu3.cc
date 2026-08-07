@@ -41,6 +41,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Q26: the concurrency diagnostics use SDL's threads, atomics and mutex rather
+// than pthreads, so the instrument runs on the same primitives as the renderer.
+#include <SDL3/SDL.h>
+
 #include "../pathes.h"
 #include "../simconst.h"
 #include "../simcolor.h"
@@ -370,6 +374,210 @@ static long q25_reentrant_first = -1; ///< the frame it first happened on
 static const void *q25_reentrant_ret = NULL;  ///< who called ensure_frame then
 static long q25_last_end_frame = -1;  ///< gpu3_frame_no of the last end_frame
 static long q25_last_begin_frame = -1;
+
+
+/* ======================================================================= */
+/* Q26: concurrency diagnostics                                            */
+/* ======================================================================= */
+
+/*
+ * D2/D4/D6. Three questions with one instrument:
+ *
+ *   how many threads are inside the adapter at once, and which callbacks
+ *   does a global lock remove the crash, and at what cost
+ *   does one thread's clip rectangle survive another thread's
+ *
+ * The guard is entered and left around a callback body. It counts, it can
+ * optionally serialise (SIMUTRANS_Q26_LOCK, diagnostic only - §15 is explicit
+ * that this is not a fix and cannot be one, because a mutex does not make a
+ * worker's use of another thread's command buffer legal), and it costs one
+ * branch when everything is off.
+ */
+#define Q26_MAX_THREADS 16
+
+static bool  q26_diag = false;         ///< SIMUTRANS_Q26_DIAG
+static bool  q26_lock_on = false;      ///< SIMUTRANS_Q26_LOCK, D4 only
+static SDL_Mutex *q26_lock = NULL;
+
+static SDL_ThreadID q26_tid[Q26_MAX_THREADS];
+static SDL_AtomicInt q26_n_threads;
+static SDL_ThreadID  q26_main_thread = 0;
+
+/*
+ * The first version of this counted entries, not threads, and reported
+ * max_concurrent=2 on a single-threaded run. It was right about the number and
+ * wrong about the word: `gpu3_draw_base_img` calls `gpu3_draw_color_img`, so a
+ * callback can be inside a callback with nobody else in the building.
+ *
+ * Nesting and concurrency need different answers - a recursive lock survives
+ * the first and not the second - so they are counted apart. Depth is per thread
+ * slot and only that thread writes it; the mask of which slots are in has one
+ * bit per thread and is the only thing that has to be atomic.
+ */
+static SDL_AtomicInt q26_active_mask;   ///< bit per thread slot currently inside
+static int  q26_depth[Q26_MAX_THREADS]; ///< nesting, per thread, no sharing
+static SDL_AtomicInt q26_max_threads_in;///< high-water of DISTINCT threads
+static int  q26_max_depth = 0;          ///< high-water of nesting
+static long q26_nested_entries = 0;
+static SDL_AtomicInt q26_active;        ///< kept: entries in flight, any thread
+static SDL_AtomicInt q26_max_active;
+static SDL_AtomicInt q26_entries;
+static SDL_AtomicInt q26_concurrent_entries;
+static long q26_first_concurrent_frame = -1;
+static int  q26_first_concurrent_cb = -1;
+
+/// per callback: how many entries, and how many found somebody else already in
+static long q26_cb_entries[CB_COUNT];
+static long q26_cb_concurrent[CB_COUNT];
+static int  q26_cb_max_active[CB_COUNT];
+static long q26_cb_threads[CB_COUNT];   ///< bitmask of thread slots seen
+
+// D4 lock metrics
+static long   q26_lock_acquires = 0;
+static long   q26_lock_contended = 0;
+static Uint64 q26_lock_wait_total = 0;
+static Uint64 q26_lock_wait_max = 0;
+#define Q26_WAIT_BUCKETS 24
+static long q26_wait_hist[Q26_WAIT_BUCKETS];   ///< log2 microseconds
+
+// D6 clip census
+static long q26_clip_writes = 0;
+static long q26_clip_cross_thread = 0;      ///< a write over another thread's rect
+static long q26_clip_read_after_foreign = 0;///< a draw under a foreign thread's rect
+static int  q26_clip_last_thread = -1;
+static int  q26_clip_last_num = -1;
+static long q26_clip_num_seen = 0;          ///< bitmask of clip_num values
+static long q26_poly_calls = 0;
+static long q26_poly_cross_thread = 0;
+static int  q26_poly_last_thread = -1;
+
+// D3 decode census
+static SDL_AtomicInt q26_decode_active;
+static long q26_decode_calls = 0;
+static long q26_decode_concurrent = 0;
+
+
+static int q26_thread_slot()
+{
+	const SDL_ThreadID me = SDL_GetCurrentThreadID();
+	const int n = SDL_GetAtomicInt( &q26_n_threads );
+	for(  int i = 0;  i < n  &&  i < Q26_MAX_THREADS;  i++  ) {
+		if(  q26_tid[i] == me  ) { return i; }
+	}
+	const int slot = SDL_AddAtomicInt( &q26_n_threads, 1 );
+	if(  slot < Q26_MAX_THREADS  ) { q26_tid[slot] = me; return slot; }
+	SDL_AddAtomicInt( &q26_n_threads, -1 );
+	return Q26_MAX_THREADS - 1;
+}
+
+
+static inline void q26_wait_note(Uint64 ns)
+{
+	q26_lock_wait_total += ns;
+	if(  ns > q26_lock_wait_max  ) { q26_lock_wait_max = ns; }
+	Uint64 us = ns / 1000;
+	int b = 0;
+	while(  us  &&  b < Q26_WAIT_BUCKETS - 1  ) { us >>= 1; b++; }
+	q26_wait_hist[b]++;
+}
+
+
+struct q26_guard_t {
+	int cb;
+	int slot;
+	bool held;
+
+	explicit q26_guard_t(int c) : cb(c), slot(0), held(false)
+	{
+		if(  !q26_diag  ) { return; }
+		if(  q26_lock_on  &&  q26_lock  ) {
+			// D35: contention is what says how much parallelism there really is
+			// in callback generation, which is the number that decides whether a
+			// serialising design would cost anything at all.
+			const Uint64 t0 = SDL_GetTicksNS();
+			if(  !SDL_TryLockMutex( q26_lock )  ) {
+				q26_lock_contended++;
+				SDL_LockMutex( q26_lock );
+			}
+			q26_wait_note( SDL_GetTicksNS() - t0 );
+			q26_lock_acquires++;
+			held = true;
+		}
+		slot = q26_thread_slot();
+		const int before = SDL_AddAtomicInt( &q26_active, 1 );   // returns previous
+		const int now = before + 1;
+		SDL_AddAtomicInt( &q26_entries, 1 );
+		q26_cb_entries[cb]++;
+		q26_cb_threads[cb] |= 1L << slot;
+		if(  now > q26_cb_max_active[cb]  ) { q26_cb_max_active[cb] = now; }
+		for(  ;;  ) {
+			const int m = SDL_GetAtomicInt( &q26_max_active );
+			if(  now <= m  ||  SDL_CompareAndSwapAtomicInt( &q26_max_active, m, now )  ) { break; }
+		}
+
+		// nesting: only this thread touches its own depth
+		const int depth = ++q26_depth[slot];
+		if(  depth > 1  ) { q26_nested_entries++; }
+		if(  depth > q26_max_depth  ) { q26_max_depth = depth; }
+
+		// concurrency: how many DISTINCT threads are inside right now
+		int threads_in = 0;
+		if(  depth == 1  ) {
+			const int bit = 1 << slot;
+			int mask;
+			for(  ;;  ) {
+				mask = SDL_GetAtomicInt( &q26_active_mask );
+				if(  SDL_CompareAndSwapAtomicInt( &q26_active_mask, mask, mask | bit )  ) { break; }
+			}
+			mask |= bit;
+			for(  int b = 0;  b < Q26_MAX_THREADS;  b++  ) { if(  mask & (1 << b)  ) { threads_in++; } }
+			for(  ;;  ) {
+				const int m = SDL_GetAtomicInt( &q26_max_threads_in );
+				if(  threads_in <= m  ||  SDL_CompareAndSwapAtomicInt( &q26_max_threads_in, m, threads_in )  ) { break; }
+			}
+			if(  threads_in > 1  ) {
+				SDL_AddAtomicInt( &q26_concurrent_entries, 1 );
+				q26_cb_concurrent[cb]++;
+				if(  q26_first_concurrent_frame < 0  ) {
+					q26_first_concurrent_frame = gpu3_frame_no;
+					q26_first_concurrent_cb = cb;
+				}
+			}
+		}
+	}
+
+	~q26_guard_t()
+	{
+		if(  !q26_diag  ) { return; }
+		SDL_AddAtomicInt( &q26_active, -1 );
+		if(  --q26_depth[slot] == 0  ) {
+			const int bit = ~(1 << slot);
+			for(  ;;  ) {
+				const int mask = SDL_GetAtomicInt( &q26_active_mask );
+				if(  SDL_CompareAndSwapAtomicInt( &q26_active_mask, mask, mask & bit )  ) { break; }
+			}
+		}
+		if(  held  ) { SDL_UnlockMutex( q26_lock ); }
+	}
+};
+
+#define Q26_SCOPE(c) q26_guard_t q26_scope_( c )
+
+/*
+ * Q26 §25. The geometry stays unimplemented - that is Q28 - but the clip_num
+ * these arrive with is exactly the thread relationship D6 is asking about, and
+ * it costs nothing to record it while they are already being counted.
+ */
+static void q26_note_poly(int clip_num_v)
+{
+	if(  !q26_diag  ) { return; }
+	const int slot = q26_thread_slot();
+	q26_poly_calls++;
+	q26_clip_num_seen |= 1L << (clip_num_v & 31);
+	if(  q26_poly_last_thread >= 0  &&  q26_poly_last_thread != slot  ) { q26_poly_cross_thread++; }
+	q26_poly_last_thread = slot;
+}
+
 
 
 /* ======================================================================= */
@@ -857,6 +1065,7 @@ static void gpu3_set_light_color(int light_idx, rgb888_t day_colour, rgb888_t ni
 static void gpu3_set_daynight_level(int night)
 {
 	note( CB_set_daynight_level );
+	Q26_SCOPE( CB_set_daynight_level );
 	if(  night != night_shift  ) {
 		night_shift = night;
 		gpu3_calc_base_pal_from_night_shift( night );
@@ -1017,6 +1226,14 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 
 	cb_silent = getenv( "SIMUTRANS_GPU3_SILENT_CALLBACKS" ) != NULL;
 	q25_census = getenv( "SIMUTRANS_Q25_CENSUS" ) != NULL;
+	// Q26. Diagnostics off by default; §36 wants a run with them off to prove
+	// the instrument is not what makes the race disappear.
+	q26_diag = getenv( "SIMUTRANS_Q26_DIAG" ) != NULL;
+	q26_lock_on = getenv( "SIMUTRANS_Q26_LOCK" ) != NULL;   // D4, diagnostic only
+	if(  getenv( "SIMUTRANS_Q26_NO_OWNER_TRACE" )  ) { gpu3_set_owner_trace( false ); }
+	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
+	q26_main_thread = SDL_GetCurrentThreadID();
+	q26_thread_slot();   // slot 0 is always the thread that initialised gpu3
 	gpu3_set_benchmark( getenv( "SIMUTRANS_GPU3_BENCHMARK" ) != NULL );
 
 	display_init = true;
@@ -1301,6 +1518,7 @@ static scr_rect gpu3_get_base_image_offset(image_id id)
 static scr_rect gpu3_get_image_offset(image_id id)
 {
 	note( CB_get_image_offset );
+	Q26_SCOPE( CB_get_image_offset );
 	if(  id >= anz_images  ) { return scr_rect(); }
 	return scr_rect( images[id].x, images[id].y, images[id].w, images[id].h );
 }
@@ -1317,6 +1535,7 @@ static scr_size gpu3_get_best_matching_size(const image_id n, sint16)
 static void gpu3_fit_img_to_width(const image_id, sint16)
 {
 	note( CB_fit_img_to_width );
+	Q26_SCOPE( CB_fit_img_to_width );
 	// MINIMAL: tool icons keep their own size. Rescaling one means a second
 	// zoom state per image, which is exactly what the cache key is not allowed
 	// to carry yet.
@@ -1333,9 +1552,9 @@ static void gpu3_fit_img_to_width(const image_id, sint16)
  * saved, and the number of calls says how much a dirty-rectangle scheme would
  * have had to track.
  */
-static void gpu3_mark_img_dirty(image_id, scr_coord_val, scr_coord_val) { note( CB_mark_img_dirty ); }
-static void gpu3_mark_rect_dirty_wc(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val) { note( CB_mark_rect_dirty_wc ); }
-static void gpu3_mark_rect_dirty_clip(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val  CLIP_NUM_DEF_NOUSE) { note( CB_mark_rect_dirty_clip ); }
+static void gpu3_mark_img_dirty(image_id, scr_coord_val, scr_coord_val) { note( CB_mark_img_dirty ); Q26_SCOPE( CB_mark_img_dirty ); }
+static void gpu3_mark_rect_dirty_wc(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val) { note( CB_mark_rect_dirty_wc ); Q26_SCOPE( CB_mark_rect_dirty_wc ); }
+static void gpu3_mark_rect_dirty_clip(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val  CLIP_NUM_DEF) { note( CB_mark_rect_dirty_clip ); Q26_SCOPE( CB_mark_rect_dirty_clip ); q26_note_poly( clip_num ); }
 static void gpu3_mark_screen_dirty() { note( CB_mark_screen_dirty ); }
 
 
@@ -1425,6 +1644,7 @@ static void ensure_frame()
 static void gpu3_flush_framebuffer()
 {
 	note( CB_flush_framebuffer );
+	Q26_SCOPE( CB_flush_framebuffer );
 	ensure_frame();
 	if(  frame_open  ) {
 		gpu3_end_frame();
@@ -1486,6 +1706,7 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
                                 const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_color_img );
+	Q26_SCOPE( CB_draw_color_img );
 	if(  prim_off() & PRIM_OFF_SPRITE  ) { return; }
 	if(  n >= anz_images  ) { return; }
 	sprites_requested++;
@@ -1516,9 +1737,23 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 	const uint32 key = ((uint32)n << 4) | (uint32)zoom_factor;
 
 	if(  !gpu3_sprite_resident( key )  ) {
+		/*
+		 * D3 §13. `decode_scratch` hands out ONE global buffer. Trunk protects
+		 * the equivalent - `recode_img` and `rezoom_img` - with mutexes; this has
+		 * none, so two workers decoding at once write the same memory and both
+		 * upload whatever is left. It is a second race, independent of the
+		 * command buffer, and it is not in the crash backtrace because it
+		 * corrupts pixels rather than pointers.
+		 */
+		if(  q26_diag  ) {
+			q26_decode_calls++;
+			if(  SDL_AddAtomicInt( &q26_decode_active, 1 ) > 0  ) { q26_decode_concurrent++; }
+		}
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h );
 		decodes++;
-		if(  !rle_to_rect( im->base_data, im->len, w, h, rect )  ) {
+		const bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
+		if(  q26_diag  ) { SDL_AddAtomicInt( &q26_decode_active, -1 ); }
+		if(  !ok  ) {
 			decode_failures++;
 			dbg->warning( "gpu3_draw_color_img", "image %u: RLE does not decode to %dx%d", n, w, h );
 			return;
@@ -1692,6 +1927,7 @@ static void gpu3_draw_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, 
 static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_rect_clipped );
+	Q26_SCOPE( CB_draw_rect_clipped );
 	ensure_frame();
 	if(  !frame_open  ) { return; }
 	gpu3_fb_internal( xp, yp, w, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
@@ -1701,6 +1937,7 @@ static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord
 static void gpu3_draw_vline_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_vline_clipped );
+	Q26_SCOPE( CB_draw_vline_clipped );
 	ensure_frame();
 	if(  !frame_open  ) { return; }
 	gpu3_vl_internal( xp, yp, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
@@ -2051,9 +2288,30 @@ static void gpu3_draw_array_cb(scr_coord_val xp, scr_coord_val yp, scr_coord_val
 /* clipping                                                                */
 /* ======================================================================= */
 
-static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF_NOUSE, bool fit)
+static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF, bool fit)
 {
 	note( CB_set_clip_rect );
+	Q26_SCOPE( CB_set_clip_rect );
+	/*
+	 * D6. Trunk keeps one `clipping_info_t` per thread and indexes it with this
+	 * very parameter; gpu3 has one rectangle and, until this line, did not even
+	 * name the parameter. So the question is not academic: with four bands, four
+	 * threads write four different rectangles into the same variable, and the
+	 * last writer decides what everyone else is clipped to.
+	 */
+#ifdef MULTI_THREAD
+	if(  q26_diag  ) {
+		const int slot = q26_thread_slot();
+		q26_clip_writes++;
+		q26_clip_num_seen |= 1L << (clip_num & 31);
+		if(  q26_clip_last_thread >= 0  &&  q26_clip_last_thread != slot
+		     &&  q26_clip_last_num != clip_num  ) {
+			q26_clip_cross_thread++;
+		}
+		q26_clip_last_thread = slot;
+		q26_clip_last_num = clip_num;
+	}
+#endif
 	// Q18: the batch goes out before the clip moves. Every rectangle in it was
 	// already clipped on the CPU, so this is not needed for correctness - but a
 	// batch that spans a clip change is a batch nobody can reason about, and
@@ -2096,6 +2354,7 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF_NOUSE0)
 {
 	note( CB_get_clip_rect );
+	Q26_SCOPE( CB_get_clip_rect );
 	return clip_rect;
 }
 
@@ -2124,6 +2383,7 @@ static bool clip_swap_active = false;
 static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_push_clip_rect );
+	Q26_SCOPE( CB_push_clip_rect );
 	assert( !clip_swap_active );
 	clip_rect_swap = clip_rect;
 	clip_swap_active = true;
@@ -2154,6 +2414,7 @@ static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
 static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
 {
 	note( CB_pop_clip_rect );
+	Q26_SCOPE( CB_pop_clip_rect );
 	prim_clip_changes++;
 	gpu3_flush_batch( GPU3_FLUSH_CLIP );
 	// Control 15: clear the flag but keep the live rectangle. Nothing underflows
@@ -2294,6 +2555,7 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
 static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_img_aux );
+	Q26_SCOPE( CB_draw_img_aux );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_img_aux, __builtin_return_address( 0 ) );
 
@@ -2333,6 +2595,7 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_rezoomed_img_blend );
+	Q26_SCOPE( CB_draw_rezoomed_img_blend );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_blend, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -2351,6 +2614,7 @@ static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val, scr_co
 static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_rezoomed_img_alpha );
+	Q26_SCOPE( CB_draw_rezoomed_img_alpha );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_alpha, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -2369,6 +2633,7 @@ static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alpham
 static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_base_img );
+	Q26_SCOPE( CB_draw_base_img );
 	// trunk: when the tile raster width equals the base tile raster width - which
 	// is what zoom 1/1 means, and Q18 refuses any other zoom exactly as Q16b did
 	// - this IS draw_color_img. The other branch draws the unzoomed image at a
@@ -2881,6 +3146,7 @@ static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, 
                                               bool, sint32 len  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_text_clipped_n );
+	Q26_SCOPE( CB_draw_text_clipped_n );
 	tx_strings_requested++;
 	if(  prim_off() & PRIM_OFF_TEXT  ) { return 0; }
 	if(  !txt  ||  !gpu3_font.is_loaded()  ) { return 0; }
@@ -3145,9 +3411,9 @@ static bool gpu3_take_screenshot(const scr_rect &, const char *)
 }
 
 #ifdef MULTI_THREAD
-static void gpu3_add_poly_clip(int, int, int, int, int  CLIP_NUM_DEF_NOUSE) { note( CB_add_poly_clip ); }
-static void gpu3_clear_all_poly_clip(const sint8) { note( CB_clear_all_poly_clip ); }
-static void gpu3_activate_ribi_clip(int  CLIP_NUM_DEF_NOUSE) { note( CB_activate_ribi_clip ); }
+static void gpu3_add_poly_clip(int, int, int, int, int  CLIP_NUM_DEF) { note( CB_add_poly_clip ); q26_note_poly( clip_num ); }
+static void gpu3_clear_all_poly_clip(const sint8 clip_num) { note( CB_clear_all_poly_clip ); q26_note_poly( clip_num ); }
+static void gpu3_activate_ribi_clip(int  CLIP_NUM_DEF) { note( CB_activate_ribi_clip ); q26_note_poly( clip_num ); }
 #else
 static void gpu3_add_poly_clip(int, int, int, int, int) { note( CB_add_poly_clip ); }
 static void gpu3_clear_all_poly_clip() { note( CB_clear_all_poly_clip ); }
@@ -3425,6 +3691,65 @@ static void gpu3_report()
 		              q25_begin_ok, q25_begin_refused, q25_end_calls,
 		              q25_reentrant, q25_reentrant_first, q25_reentrant_ret );
 	}
+
+	/* ------------------------------------------------------------------ */
+	/* Q26: the concurrency verdict                                       */
+	/* ------------------------------------------------------------------ */
+	if(  q26_diag  ) {
+		const int nth = SDL_GetAtomicInt( &q26_n_threads );
+		dbg->message( "q26_threads", "threads_seen=%d main=%llu num_threads_setting=%d",
+		              nth, (unsigned long long)q26_main_thread, (int)env_t::num_threads );
+		for(  int i = 0;  i < nth  &&  i < Q26_MAX_THREADS;  i++  ) {
+			dbg->message( "q26_threads", "slot %d id=%llu%s", i,
+			              (unsigned long long)q26_tid[i],
+			              q26_tid[i] == q26_main_thread ? "  (main)" : "" );
+		}
+
+		dbg->message( "q26_conc", "entries=%d concurrent_entries=%d max_threads_in=%d"
+		              " max_entries_in_flight=%d nested_entries=%ld max_nesting=%d"
+		              " first_concurrent_frame=%ld first_concurrent_cb=%s",
+		              SDL_GetAtomicInt( &q26_entries ),
+		              SDL_GetAtomicInt( &q26_concurrent_entries ),
+		              SDL_GetAtomicInt( &q26_max_threads_in ),
+		              SDL_GetAtomicInt( &q26_max_active ),
+		              q26_nested_entries, q26_max_depth,
+		              q26_first_concurrent_frame,
+		              q26_first_concurrent_cb >= 0 ? cb_name[q26_first_concurrent_cb] : "-" );
+
+		for(  int i = 0;  i < CB_COUNT;  i++  ) {
+			if(  !q26_cb_entries[i]  ) { continue; }
+			int nt = 0;
+			for(  int b = 0;  b < 32;  b++  ) { if(  q26_cb_threads[i] & (1L << b)  ) { nt++; } }
+			dbg->message( "q26_cb", "%-26s entries=%ld concurrent=%ld max_active=%d threads=%d",
+			              cb_name[i], q26_cb_entries[i], q26_cb_concurrent[i],
+			              q26_cb_max_active[i], nt );
+		}
+
+		dbg->message( "q26_clip", "writes=%ld cross_thread_overwrites=%ld"
+		              " reads_after_foreign=%ld clip_nums_seen=0x%lx"
+		              " poly_calls=%ld poly_cross_thread=%ld",
+		              q26_clip_writes, q26_clip_cross_thread, q26_clip_read_after_foreign,
+		              q26_clip_num_seen, q26_poly_calls, q26_poly_cross_thread );
+
+		dbg->message( "q26_decode", "decodes=%ld concurrent=%ld (one global decode_buf)",
+		              q26_decode_calls, q26_decode_concurrent );
+
+		if(  q26_lock_on  ) {
+			dbg->message( "q26_lock", "acquires=%ld contended=%ld wait_total_us=%llu"
+			              " wait_max_us=%llu",
+			              q26_lock_acquires, q26_lock_contended,
+			              (unsigned long long)(q26_lock_wait_total / 1000),
+			              (unsigned long long)(q26_lock_wait_max / 1000) );
+			for(  int b = 0;  b < Q26_WAIT_BUCKETS;  b++  ) {
+				if(  q26_wait_hist[b]  ) {
+					dbg->message( "q26_lock", "wait < %ld us : %ld", 1L << b, q26_wait_hist[b] );
+				}
+			}
+		}
+	}
+	// D5 is reported even without the adapter diagnostics: the ownership
+	// question is the renderer's, and it must be answerable on a plain run.
+	gpu3_report_thread_ownership();
 
 	const long alive = (s->textures_created - s->textures_destroyed)
 	                   + (s->pipelines_created - s->pipelines_destroyed)
