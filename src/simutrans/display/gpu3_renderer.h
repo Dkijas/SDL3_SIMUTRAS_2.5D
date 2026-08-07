@@ -193,6 +193,25 @@ struct gpu3_stats_t {
 	long u_sched_high_water;      ///< closed runs held before an execution
 	long u_executions;            ///< times the schedule was drained
 	long u_barriers;              ///< commands that had to empty the list first
+	long intermediate_submits;    ///< Q22: submits inside a frame
+
+	/*
+	 * Q22. Generations rather than counters, because §21 asks for "the window
+	 * was resized" and "a GPU resource was rebuilt" to stop being the same
+	 * number - they were, and a resize that quietly kept the old target looked
+	 * identical to one that rebuilt it.
+	 */
+	long w_swapchain_gen;         ///< bumped when the swapchain is recreated
+	long w_target_gen;            ///< bumped when the LOGICAL target is recreated
+	long w_scratch_recreations;
+	long w_atlas_recreations;     ///< sprite pages
+	long w_cov_recreations;       ///< coverage pages
+	long w_late_acquires, w_late_acquire_misses;
+	long w_offscreen_submits;     ///< command buffers submitted with no swapchain
+	long w_pal_inline_uploads;    ///< palette copies recorded into the live buffer
+	long w_pal_transitions;       ///< mid-frame palette changes seen
+	long w_cb_reuse_attempts;     ///< §27: a submitted buffer touched again
+	long w_frames_no_present;     ///< late acquire found nothing; g_target kept
 
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
@@ -361,7 +380,29 @@ enum gpu3_control_t {
 	GPU3_CTL_U_LEAK_PENDING  = 312,  ///< 25: the list still owes work at shutdown
 	GPU3_CTL_U_SNAP_FULL     = 313,  ///< 29: reuse goes up and the frame gets slower
 	GPU3_CTL_U_PALETTE_LATE  = 314,  ///< 32: a mid-frame palette applied out of order
-	GPU3_CTL_U_WAW_UNREACHED = 315   ///< 30: a mutation its own scene cannot reach
+	GPU3_CTL_U_WAW_UNREACHED = 315,  ///< 30: a mutation its own scene cannot reach
+
+	/*
+	 * Q22. Ids from 501. The ones about a stale capture, a backend that is not
+	 * the one asked for and a shader hash are in the harness, for the fifth phase
+	 * running: they are not mistakes this binary can make.
+	 */
+	GPU3_CTL_W_EARLY_ACQUIRE = 501,  ///< 1: acquire back at begin_frame
+	GPU3_CTL_W_PAL_NO_COPY   = 502,  ///< 2: the palette drains but never uploads
+	GPU3_CTL_W_PAL_NO_DRAIN  = 503,  ///< 3: the palette uploads without draining
+	GPU3_CTL_W_PAL_LAST_WINS = 504,  ///< 4: every transition uploads the FINAL state
+	GPU3_CTL_W_PAL_FIRST_WINS= 505,  ///< 5: only the first transition is uploaded
+	GPU3_CTL_W_DOUBLE_ACQUIRE= 506,  ///< 6: acquire twice in one frame
+	GPU3_CTL_W_NO_ACQUIRE    = 507,  ///< 7: never acquire, present anyway
+	GPU3_CTL_W_CB_REUSE      = 508,  ///< 9: record into a submitted command buffer
+	GPU3_CTL_W_OFFSCREEN_PRES= 509,  ///< 10: the offscreen buffer acquires too
+	GPU3_CTL_W_RESIZE_NO_REAL= 510,  ///< 14/32: resize that does not recreate
+	GPU3_CTL_W_FS_NO_REAL    = 511,  ///< 15/33: fullscreen that does not recreate
+	GPU3_CTL_W_RESIZE_DROP   = 512,  ///< 12: pending commands lost on resize
+	GPU3_CTL_W_FS_DROP       = 513,  ///< 13: pending commands lost on fullscreen
+	GPU3_CTL_W_ATLAS_REBUILD = 514,  ///< 18: the atlas rebuilt for no reason
+	GPU3_CTL_W_STALE_PRESENT = 515,  ///< 18b: the final copy uses the previous frame
+	GPU3_CTL_W_UNREACHED     = 516   ///< 29: a mutation its own scene cannot reach
 };
 
 
@@ -377,12 +418,41 @@ enum gpu3_command_path_t {
 
 gpu3_command_path_t gpu3_command_path();
 
+
+/*
+ * Q22 §26: which frame model is in force. Same contract as the three before it -
+ * two values, both selectable, neither a fallback for the other.
+ */
+enum gpu3_frame_path_t {
+	GPU3_FRAME_LEGACY = 0,   ///< Q16b: the swapchain is acquired in begin_frame
+	GPU3_FRAME_LATE   = 1    ///< Q22: acquired only when presentation begins
+};
+
+gpu3_frame_path_t gpu3_frame_path();
+
+/// Q22 §19/§21: replace the logical target, whether or not the size changed.
+/// Returns the new logical-target generation, or 0 if nothing happened.
+long gpu3_recreate_logical_target();
+
+/// Q22 §21: generations, so "the window was resized" and "a GPU resource was
+/// rebuilt" stop being the same number.
+long gpu3_logical_target_generation();
+long gpu3_swapchain_generation();
+
+/// Q22 §21: a fullscreen transition really recreated the swapchain. Counted
+/// apart from a resize, because they rebuild different things.
+void gpu3_note_fullscreen_transition();
+
 /// Drains everything pending to the GPU. Public because the mandatory points
 /// (§28) live in this file and in simgraph_gpu3 both.
 void gpu3_execute_pending(int cut);
 
 /// Q21 §38/§39: the run/pass/snapshot census, and the scheduler's own cost.
 void gpu3_report_commands();
+
+/// Q22 §5: runs the offscreen-submit + late-acquire sequence on the live device
+/// and checks the pixels. The header says it is legal; this says the driver agrees.
+bool gpu3_probe_contract();
 
 
 /// §22: which text path is in force. There is no third value and no silent
