@@ -512,7 +512,14 @@ void gpu3_note_fullscreen_transition();
 
 /// Drains everything pending to the GPU. Public because the mandatory points
 /// (§28) live in this file and in simgraph_gpu3 both.
-void gpu3_execute_pending(int cut);
+/*
+ * Q26 step 4. The four materialisation entry points carry the CALLER's name so
+ * the census can answer "which caller, and can a worker get there" without a
+ * label I picked by hand. __func__ in the macro expands in the caller, so the
+ * name is the enclosing function's - including the ones in simgraph_gpu3.
+ */
+void gpu3_execute_pending_at(int cut, const char *site);
+#define gpu3_execute_pending(cut) gpu3_execute_pending_at( (cut), __func__ )
 
 /// Q21 §38/§39: the run/pass/snapshot census, and the scheduler's own cost.
 void gpu3_report_commands();
@@ -564,7 +571,8 @@ enum gpu3_text_flush_t {
 	GPU3_TB_UNSUPPORTED
 };
 
-void gpu3_flush_text(gpu3_text_flush_t why);
+void gpu3_flush_text_at(gpu3_text_flush_t why, const char *site);
+#define gpu3_flush_text(why) gpu3_flush_text_at( (why), __func__ )
 
 /// Q20 §25/§34: the coverage atlas occupancy and the batch census.
 void gpu3_report_text_batch();
@@ -696,7 +704,8 @@ enum gpu3_flush_reason_t {
 	GPU3_FLUSH_TARGET
 };
 
-void gpu3_flush_batch(gpu3_flush_reason_t why);
+void gpu3_flush_batch_at(gpu3_flush_reason_t why, const char *site);
+#define gpu3_flush_batch(why) gpu3_flush_batch_at( (why), __func__ )
 
 /// Q19. Why a SPRITE batch was emitted. §33 asks for this census by name: it is
 /// the only thing that says what stands between the ratio measured and a
@@ -716,7 +725,8 @@ enum gpu3_sprite_flush_t {
 	GPU3_SB_UNSUPPORTED
 };
 
-void gpu3_flush_sprites(gpu3_sprite_flush_t why);
+void gpu3_flush_sprites_at(gpu3_sprite_flush_t why, const char *site);
+#define gpu3_flush_sprites(why) gpu3_flush_sprites_at( (why), __func__ )
 
 /// A raw PIXVAL block, uploaded and blitted. draw_array is not a span list and
 /// not a sprite: it carries no palette indices and resolves nothing.

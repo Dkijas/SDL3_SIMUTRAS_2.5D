@@ -674,6 +674,73 @@ static long q26_clip_alias = 0;         ///< the same, for the clip detector ind
 static int  q26_clip_clipnum[MAX_THREADS];
 
 
+/*
+ * Q26 step 4A. Instrumentation only - nothing here changes what is drawn.
+ *
+ * The question is where a global palette transition really happens: who writes
+ * the state, who notices it is dirty, on which thread, and in what order
+ * relative to the threaded band rendering. Three generation counters make the
+ * three events distinguishable, because "the state changed", "the transition
+ * was published" and "the GPU executed it" are not the same moment and the
+ * single `tables_dirty` bool cannot tell them apart.
+ */
+enum q4a_writer_t { Q4A_W_DAYNIGHT = 0, Q4A_W_PLAYER, Q4A_W_LIGHT, Q4A_W_INIT, Q4A_W_COUNT };
+static const char *const q4a_writer_name[Q4A_W_COUNT] = {
+	"set_daynight_level", "set_player_color_scheme", "set_light_color", "init/rebuild_all_day"
+};
+
+static SDL_AtomicInt q4a_desired_gen;    ///< bumped by every palette-state writer
+static SDL_AtomicInt q4a_executed_gen;   ///< bumped when the upload is recorded
+static SDL_AtomicInt q4a_tick;           ///< order token, bumped only at events
+
+static long q4a_writer_owner[Q4A_W_COUNT];
+static long q4a_writer_worker[Q4A_W_COUNT];
+
+static long q4a_dirty_seen_owner  = 0;   ///< ensure_frame found tables_dirty
+static long q4a_dirty_seen_worker = 0;
+static long q4a_rebuild_owner  = 0;      ///< actually ran gpu3_rebuild_tables
+static long q4a_rebuild_worker = 0;
+static long q4a_rebuild_dup_gen = 0;     ///< a second rebuild for one generation
+static int  q4a_last_rebuilt_gen = -1;
+static long q4a_gen_max_observers = 0;   ///< most rebuilds seen for one generation
+static long q4a_gen_observers = 0;
+
+static SDL_AtomicInt q4a_pal_image_active;   ///< two threads inside the shared scratch
+static long q4a_pal_image_concurrent = 0;
+
+/// Per frame, to place the transition relative to the threaded section.
+static int  q4a_pal_tick_this_frame    = -1;
+static int  q4a_worker_tick_this_frame = -1;
+static long q4a_pal_before_workers = 0;
+static long q4a_pal_after_workers  = 0;
+static long q4a_frames_with_transition = 0;
+
+/// §34. Forces a day/night change on every frame, through the real callback,
+/// from the real caller, on whatever thread trunk calls it on. Research only.
+static int q4a_force = 0;
+
+static long q4a_write_in_frame = 0;   ///< a live frame existed at the write
+static long q4a_write_no_frame = 0;   ///< it did not: G2 would have nowhere to record
+
+static bool gpu3_is_owner();   ///< defined with the frame ownership, below
+
+/// Records a palette-state write and returns the generation it produced.
+static void q4a_note_write(int which)
+{
+	if(  !q26_diag  ) { return; }
+	if(  gpu3_is_owner()  ) { q4a_writer_owner[which]++; }
+	else                    { q4a_writer_worker[which]++; }
+	/*
+	 * §36/§39. G2 stands or falls here: the owner can only apply a transition at
+	 * the point of the write if there is a live frame to record the copy into.
+	 * "The owner knew first" is not enough - it has to be able to act.
+	 */
+	if(  frame_open  &&  gpu3_is_ready()  ) { q4a_write_in_frame++; }
+	else                                    { q4a_write_no_frame++; }
+	SDL_AddAtomicInt( &q4a_desired_gen, 1 );
+	q4a_pal_tick_this_frame = SDL_AddAtomicInt( &q4a_tick, 1 );
+}
+
 static int q26_thread_slot()
 {
 	const SDL_ThreadID me = SDL_GetCurrentThreadID();
@@ -929,6 +996,31 @@ static void gpu3_calc_base_pal_from_night_shift(const int night)
 static void gpu3_rebuild_tables()
 {
 	static PIXVAL pal_image[GPU3_PAL_W * GPU3_PAL_ROWS];
+
+	/*
+	 * §9/§21. One buffer, function-local static, written by whichever thread got
+	 * here. This counts how often two threads are inside it at once - which is
+	 * not the same question as how often a worker gets here at all, and it is
+	 * the one no existing counter answers.
+	 */
+	if(  q26_diag  ) {
+		const bool owner = gpu3_is_owner();
+		if(  SDL_AddAtomicInt( &q4a_pal_image_active, 1 ) > 0  ) { q4a_pal_image_concurrent++; }
+		if(  owner  ) { q4a_rebuild_owner++; } else { q4a_rebuild_worker++; }
+		const int gen = SDL_GetAtomicInt( &q4a_desired_gen );
+		if(  gen == q4a_last_rebuilt_gen  ) {
+			// §17: several workers noticing one generation must not become
+			// several rebuilds. Today they do, and this is the number.
+			q4a_rebuild_dup_gen++;
+			q4a_gen_observers++;
+		}
+		else {
+			if(  q4a_gen_observers > q4a_gen_max_observers  ) { q4a_gen_max_observers = q4a_gen_observers; }
+			q4a_gen_observers = 1;
+			q4a_last_rebuilt_gen = gen;
+		}
+	}
+
 	memset( pal_image, 0, sizeof(pal_image) );
 
 	for(  int i = 0;  i < RGBMAPSIZE;  i++  ) {
@@ -943,6 +1035,10 @@ static void gpu3_rebuild_tables()
 	gpu3_set_player_offsets( player_offsets );
 	gpu3_upload_tables( pal_image );
 	tables_dirty = false;
+	if(  q26_diag  ) {
+		SDL_AddAtomicInt( &q4a_executed_gen, 1 );
+		SDL_AddAtomicInt( &q4a_pal_image_active, -1 );
+	}
 }
 
 
@@ -1303,6 +1399,7 @@ static void gpu3_set_player_color_scheme(const int player, const uint8 col1, con
 {
 	note( CB_set_player_color_scheme );
 	if(  player_offsets[player][0] != col1  ||  player_offsets[player][1] != col2  ) {
+		q4a_note_write( Q4A_W_PLAYER );
 		player_offsets[player][0] = col1;
 		player_offsets[player][1] = col2;
 		gpu3_rebuild_all_day();
@@ -1312,6 +1409,7 @@ static void gpu3_set_player_color_scheme(const int player, const uint8 col1, con
 static void gpu3_set_light_color(int light_idx, rgb888_t day_colour, rgb888_t night_colour)
 {
 	note( CB_set_light_color );
+	q4a_note_write( Q4A_W_LIGHT );
 	day_lights[light_idx]   = day_colour;
 	night_lights[light_idx] = night_colour;
 	tables_dirty = true;
@@ -1321,7 +1419,16 @@ static void gpu3_set_daynight_level(int night)
 {
 	note( CB_set_daynight_level );
 	Q26_SCOPE( CB_set_daynight_level );
+	/*
+	 * §34. tutorial64 changes the level a handful of times in two minutes, which
+	 * is not enough to exercise anything. The forced value goes through THIS
+	 * callback, from trunk's own caller, on trunk's own thread - the only part
+	 * that is synthetic is the number. The picture flickers; that is the price
+	 * of a transition per frame and it is a research control, not a mode.
+	 */
+	if(  q4a_force  ) { night = (int)(gpu3_frame_no % 5); }
 	if(  night != night_shift  ) {
+		q4a_note_write( Q4A_W_DAYNIGHT );
 		night_shift = night;
 		gpu3_calc_base_pal_from_night_shift( night );
 	}
@@ -1483,6 +1590,7 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	// the instrument is not what makes the race disappear.
 	q26_diag = getenv( "SIMUTRANS_Q26_DIAG" ) != NULL;
 	q26_lock_on = getenv( "SIMUTRANS_Q26_LOCK" ) != NULL;   // D4, diagnostic only
+	q4a_force = getenv( "SIMUTRANS_Q26_PAL_FORCE" ) != NULL;   // §34, research only
 	if(  getenv( "SIMUTRANS_Q26_NO_OWNER_TRACE" )  ) { gpu3_set_owner_trace( false ); }
 	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
 	if(  const char *c = getenv( "SIMUTRANS_Q26_SLOT_CTL" )  ) {
@@ -1862,6 +1970,20 @@ static void ensure_frame()
 	 * from being expressible, because the upload had to reach the GPU in order
 	 * with the draws around it and there was no way to put it there.
 	 */
+	/*
+	 * Q26 4A. Two things are recorded before the branch runs, because both are
+	 * about WHERE in the frame this thread arrived, not about what it does:
+	 * the first worker entry of the frame, and who saw the tables dirty.
+	 */
+	if(  q26_diag  ) {
+		const bool owner = gpu3_is_owner();
+		if(  !owner  &&  q4a_worker_tick_this_frame < 0  ) {
+			q4a_worker_tick_this_frame = SDL_AddAtomicInt( &q4a_tick, 1 );
+		}
+		if(  frame_open  &&  tables_dirty  ) {
+			if(  owner  ) { q4a_dirty_seen_owner++; } else { q4a_dirty_seen_worker++; }
+		}
+	}
 	if(  frame_open  &&  tables_dirty  &&  gpu3_is_ready()  ) {
 		gpu3_rebuild_tables();
 		return;
@@ -1933,6 +2055,24 @@ static void gpu3_flush_framebuffer()
 		dbg->message( "q25_reentrant", "leak frame=%ld: flush left in_frame=1 (frame_open=%d)",
 		              gpu3_frame_no, (int)frame_open );
 	}
+	/*
+	 * Q26 4A §32. The frame is over, so the two ticks recorded during it can be
+	 * compared: a palette write that happened BEFORE the first worker entered a
+	 * drawing entry point is a transition the owner could have applied on its
+	 * own, and one that happened after is not.
+	 */
+	if(  q26_diag  &&  q4a_pal_tick_this_frame >= 0  ) {
+		q4a_frames_with_transition++;
+		if(  q4a_worker_tick_this_frame < 0  ||  q4a_pal_tick_this_frame < q4a_worker_tick_this_frame  ) {
+			q4a_pal_before_workers++;
+		}
+		else {
+			q4a_pal_after_workers++;
+		}
+	}
+	q4a_pal_tick_this_frame    = -1;
+	q4a_worker_tick_this_frame = -1;
+
 	gpu3_frame_no++;
 
 	/*
@@ -4074,6 +4214,28 @@ static void gpu3_report()
 		              q26_owner_frame_opens, q26_worker_frame_open_refused,
 		              gpu3_window_thread() );
 
+		/* Q26 step 4A: the global palette transition, measured rather than argued. */
+		for(  int w = 0;  w < Q4A_W_COUNT;  w++  ) {
+			if(  q4a_writer_owner[w]  ||  q4a_writer_worker[w]  ) {
+				dbg->message( "q4a_writer", "%-24s owner=%ld worker=%ld%s",
+				              q4a_writer_name[w], q4a_writer_owner[w], q4a_writer_worker[w],
+				              q4a_writer_worker[w] > 0 ? "   <-- WORKER REACHABLE" : "" );
+			}
+		}
+		if(  q4a_gen_observers > q4a_gen_max_observers  ) { q4a_gen_max_observers = q4a_gen_observers; }
+		dbg->message( "q4a_gen", "desired=%d executed=%d force=%d write_in_frame=%ld write_no_frame=%ld",
+		              SDL_GetAtomicInt( &q4a_desired_gen ), SDL_GetAtomicInt( &q4a_executed_gen ), q4a_force,
+		              q4a_write_in_frame, q4a_write_no_frame );
+		dbg->message( "q4a_dirty", "seen_owner=%ld seen_worker=%ld"
+		              " rebuild_owner=%ld rebuild_worker=%ld dup_same_gen=%ld max_observers_per_gen=%ld",
+		              q4a_dirty_seen_owner, q4a_dirty_seen_worker,
+		              q4a_rebuild_owner, q4a_rebuild_worker,
+		              q4a_rebuild_dup_gen, q4a_gen_max_observers );
+		dbg->message( "q4a_order", "frames_with_transition=%ld pal_before_first_worker=%ld"
+		              " pal_after_first_worker=%ld pal_image_concurrent_writers=%ld",
+		              q4a_frames_with_transition, q4a_pal_before_workers,
+		              q4a_pal_after_workers, q4a_pal_image_concurrent );
+
 		if(  q26_lock_on  ) {
 			dbg->message( "q26_lock", "acquires=%ld contended=%ld wait_total_us=%llu"
 			              " wait_max_us=%llu",
@@ -6118,6 +6280,31 @@ int gpu3_scene_main()
 		ms_flush += dr_time() - t_flush0;
 
 		if(  is_gpu  &&  f == cap_frame  ) {
+			/*
+			 * Q26 step 4A, and a regression of my own that this cut found.
+			 *
+			 * Step 3 made gpu3_flush_framebuffer OPEN the next frame before it
+			 * returns, because the owner is the only thread allowed to. dr_flush
+			 * therefore leaves a frame open, and gpu3_readback refuses to run
+			 * inside one - so every capture after step 3 failed with "readback
+			 * inside a frame" and wrote no file at all.
+			 *
+			 * Nothing in the game reads back, so no picture changed and no counter
+			 * moved. What it silently switched off is the pixel oracle: the Q22 and
+			 * Q23 comparisons that every later phase is supposed to be validated
+			 * against. A phase that cannot capture cannot be wrong, which is worse
+			 * than failing.
+			 *
+			 * The frame is closed here rather than in the readback, because the
+			 * seam step 3 established is that the OWNER opens and closes frames and
+			 * this loop is the owner. The next drawing call reopens it as usual.
+			 */
+			if(  frame_open  ) {
+				gpu3_end_frame();
+				q25_end_calls++;
+				q25_last_end_frame = gpu3_frame_no;
+				frame_open = false;
+			}
 			const int w = gpu3_target_width(), h = gpu3_target_height();
 			PIXVAL *fb = MALLOCN( PIXVAL, (size_t)w * h );
 			int rw = 0, rh = 0;

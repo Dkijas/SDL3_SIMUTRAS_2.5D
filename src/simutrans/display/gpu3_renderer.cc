@@ -384,12 +384,12 @@ static Uint32          g_sxfer_bytes = 0;
 enum q26_op_t {
 	Q26_OP_ACQUIRE = 0, Q26_OP_UPLOAD, Q26_OP_RENDER_PASS, Q26_OP_COPY_PASS,
 	Q26_OP_DRAW, Q26_OP_DOWNLOAD, Q26_OP_SUBMIT, Q26_OP_SWAPCHAIN,
-	Q26_OP_TARGET_LIFECYCLE, Q26_OP_COUNT
+	Q26_OP_TARGET_LIFECYCLE, Q26_OP_DRAIN, Q26_OP_END_PASS, Q26_OP_COUNT
 };
 
 static const char *const q26_op_name[Q26_OP_COUNT] = {
 	"acquire", "upload", "render_pass", "copy_pass",
-	"draw", "download", "submit", "swapchain", "target_lifecycle"
+	"draw", "download", "submit", "swapchain", "target_lifecycle", "drain", "end_pass"
 };
 
 static SDL_ThreadID g_window_thread = 0;   ///< the thread that created the window
@@ -424,16 +424,59 @@ static bool q26_trace = true;              ///< control 1 and §36 turn this off
 enum q26_ctl_t { Q26_CTL_NONE = 0, Q26_CTL_FAKE_OWNER, Q26_CTL_SKIP_DRAW };
 static q26_ctl_t q26_ctl = Q26_CTL_NONE;
 
+/// Q26 step 4: SIMUTRANS_Q26_CAP lowers every batch threshold so the capacity
+/// route can be reached by a scene that never reaches the compiled one.
+static int g_q26_cap = 0;
+
 /**
  * Called at every SDL_GPU operation that touches the frame's command buffer.
  * Returns true when the caller is the owner, so a control can act on it; the
  * production path ignores the answer, because Q26 measures and does not fix.
  */
+/*
+ * Q26 step 4, the census. The question the step opens with is not "how many
+ * violations" but "WHICH CALLER, and can a worker get there". So every
+ * checkpoint now also lands in a table keyed by the caller's name - the sites
+ * pass __func__, so the name is the enclosing function and not a label I chose.
+ *
+ * Insertion is racy on purpose: two threads can claim two rows for one key. The
+ * report merges rows by (name, op) rather than pretending the race is not
+ * there. Counting is atomic, so no count is lost either way.
+ */
+#define Q26_ROUTES 192
+struct q26_route_t {
+	const char *site;
+	int         op;
+	SDL_AtomicInt owner_calls;
+	SDL_AtomicInt worker_calls;
+};
+static q26_route_t q26_route[Q26_ROUTES];
+static SDL_AtomicInt q26_n_routes;
+static long q26_routes_lost = 0;
+
+static void q26_note_route(const char *site, int op, bool owner)
+{
+	const int n = SDL_GetAtomicInt( &q26_n_routes );
+	for(  int i = 0;  i < n;  i++  ) {
+		if(  q26_route[i].site == site  &&  q26_route[i].op == op  ) {
+			SDL_AddAtomicInt( owner ? &q26_route[i].owner_calls : &q26_route[i].worker_calls, 1 );
+			return;
+		}
+	}
+	const int slot = SDL_AddAtomicInt( &q26_n_routes, 1 );
+	if(  slot >= Q26_ROUTES  ) { q26_routes_lost++; return; }
+	q26_route[slot].site = site;
+	q26_route[slot].op   = op;
+	SDL_AddAtomicInt( owner ? &q26_route[slot].owner_calls : &q26_route[slot].worker_calls, 1 );
+}
+
+
 static bool q26_owner_check(int op, const char *site)
 {
 	if(  !q26_trace  ) { return true; }
 	// Control 3: one wrapper stops reporting. The busiest one, so the loss shows.
 	if(  q26_ctl == Q26_CTL_SKIP_DRAW  &&  op == Q26_OP_DRAW  ) { return true; }
+	q26_note_route( site, op, SDL_GetCurrentThreadID() == g_window_thread );
 	const SDL_ThreadID me = SDL_GetCurrentThreadID();
 	const SDL_ThreadID owner = (op == Q26_OP_SWAPCHAIN) ? g_window_thread : g_cmd_owner;
 	if(  owner == 0  ||  me == owner  ) {
@@ -453,6 +496,58 @@ static bool q26_owner_check(int op, const char *site)
 	}
 	return false;
 }
+
+/*
+ * Q26 step 4, correcting my own instrument before I trust it.
+ *
+ * Steps 1-3 put the render-pass checkpoint at the ENTRY of gpu3_flush_batch,
+ * gpu3_flush_sprites and gpu3_flush_text. All three return immediately on the
+ * unified path - the production path - so those checkpoints counted a call that
+ * opens no pass at all. The "10 857 wrong render passes" I reported after step 3
+ * is therefore an upper bound on wrapper entries, in exactly the same way the
+ * draw counter was, and I would rather find that here than defend it later.
+ *
+ * These two wrappers sit on the SDL entry points themselves, so a pass is
+ * counted when a pass is actually begun and never otherwise. The macros below
+ * catch every existing call site and every future one.
+ */
+static SDL_GPURenderPass *q26_begin_render_pass(SDL_GPUCommandBuffer *cb,
+	const SDL_GPUColorTargetInfo *cti, Uint32 n,
+	const SDL_GPUDepthStencilTargetInfo *dsi, const char *site)
+{
+	q26_owner_check( Q26_OP_RENDER_PASS, site );
+	return SDL_BeginGPURenderPass( cb, cti, n, dsi );
+}
+
+static SDL_GPUCopyPass *q26_begin_copy_pass(SDL_GPUCommandBuffer *cb, const char *site)
+{
+	q26_owner_check( Q26_OP_COPY_PASS, site );
+	return SDL_BeginGPUCopyPass( cb );
+}
+
+/*
+ * Ending a pass is a command-buffer operation too, and it is the one the first
+ * census missed. q21_pass_yield() closes the render pass the OWNER opened, and
+ * anything that drains reaches it - so a worker can close the owner's pass
+ * without ever opening one of its own, and a counter that only watches Begin
+ * reports zero while it happens.
+ */
+static void q26_end_render_pass(SDL_GPURenderPass *rp, const char *site)
+{
+	q26_owner_check( Q26_OP_END_PASS, site );
+	SDL_EndGPURenderPass( rp );
+}
+
+static void q26_end_copy_pass(SDL_GPUCopyPass *cp, const char *site)
+{
+	q26_owner_check( Q26_OP_END_PASS, site );
+	SDL_EndGPUCopyPass( cp );
+}
+
+#define SDL_BeginGPURenderPass(cb, cti, n, dsi) q26_begin_render_pass( (cb), (cti), (n), (dsi), __func__ )
+#define SDL_BeginGPUCopyPass(cb)                q26_begin_copy_pass( (cb), __func__ )
+#define SDL_EndGPURenderPass(rp)                q26_end_render_pass( (rp), __func__ )
+#define SDL_EndGPUCopyPass(cp)                  q26_end_copy_pass( (cp), __func__ )
 
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
@@ -1573,6 +1668,25 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		 * it" are questions with measurements rather than opinions. Both default
 		 * to on: this is a fix, not an experiment behind a flag.
 		 */
+		/*
+		 * Q26 step 4. The capacity stress harness.
+		 *
+		 * The census says the real workload never fills a batch: the sprite
+		 * high-water is 288 against a capacity of 16 384, so GPU3_CUT_CAPACITY is
+		 * not a route the game takes - it is a route the code HAS. §21 forbids
+		 * answering capacity by enlarging the arrays, and the same argument
+		 * forbids declaring the route safe because the arrays are large.
+		 *
+		 * So the threshold is lowered instead of the workload being enlarged, and
+		 * the question "does a worker materialise GPU work when a batch fills"
+		 * gets an answer from the REAL scene at the REAL thread count. Diagnostic
+		 * only: unset, every cap is the compiled one.
+		 */
+		if(  const char *cap = SDL_getenv( "SIMUTRANS_Q26_CAP" )  ) {
+			const int n = SDL_atoi( cap );
+			if(  n > 0  ) { g_q26_cap = n; }
+		}
+
 		if(  const char *ti = SDL_getenv( "GPU3_TARGET_INIT" )  ) { g_target_init = SDL_atoi( ti ) != 0; }
 		if(  const char *rr = SDL_getenv( "GPU3_TARGET_REDRAW" )  ) { g_redraw_on_recreate = SDL_atoi( rr ) != 0; }
 		g_poison = SDL_getenv( "GPU3_TARGET_POISON" ) != NULL;
@@ -2995,9 +3109,16 @@ static void sb_count_flush(gpu3_sprite_flush_t why)
  * A batch with no readers skips the copy pass entirely, and on a real window
  * that is most of them.
  */
-void gpu3_flush_sprites(gpu3_sprite_flush_t why)
+void gpu3_flush_sprites_at(gpu3_sprite_flush_t why, const char *site)
 {
-	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_sprites" );
+	/*
+	 * Q26 step 4. The checkpoint is now DRAIN, not RENDER_PASS, and it carries
+	 * the CALLER's name rather than this function's. A drain request and a pass
+	 * are two different events: on the unified path this one returns on the next
+	 * line without opening anything, and counting it as a render pass is how the
+	 * step-3 report ended up with a number four times too large.
+	 */
+	q26_owner_check( Q26_OP_DRAIN, site );
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_sbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_sbatch_pipe  ) { g_n_sbatch = 0; return; }
@@ -3221,7 +3342,7 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	 * reader rule are Q19's and are not being rewritten.
 	 */
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		if(  g_n_sbatch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_SPRITE_BATCH)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 	}
 	// --- the four reasons this sprite cannot join the batch in progress ---
 	else if(  g_n_sbatch > 0  ) {
@@ -3358,6 +3479,7 @@ static bool ensure_vertex_room(int rects)
 
 void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_solid_rect" );
 	if(  !g_in_frame  ) { return; }
 	/*
 	 * Q19. Two deferred batches now exist, and the rule that keeps them ordered
@@ -3395,7 +3517,7 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	if(  y + h > g_th  ) { h = g_th - y; }
 	if(  w <= 0  ||  h <= 0  ) { g_stats.pr_rejected++; return; }
 
-	if(  g_n_batch >= GPU3_MAX_BATCH  ) {
+	if(  g_n_batch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_BATCH)  ) {
 		if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 		else { gpu3_flush_batch( GPU3_FLUSH_FULL ); }
 	}
@@ -3415,9 +3537,9 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 }
 
 
-void gpu3_flush_batch(gpu3_flush_reason_t why)
+void gpu3_flush_batch_at(gpu3_flush_reason_t why, const char *site)
 {
-	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_batch" );
+	q26_owner_check( Q26_OP_DRAIN, site );   // see gpu3_flush_sprites_at
 	/*
 	 * Q21. Under the unified path g_batch is not a batch - it is the payload
 	 * array, indexed by the commands still in the list, and it is emptied by the
@@ -3552,6 +3674,7 @@ void gpu3_flush_batch(gpu3_flush_reason_t why)
 
 bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_array" );
 	if(  !g_in_frame  ) { return false; }
 	/*
 	 * Q21 §22: draw_array uploads a texture, and an upload is a copy pass, which
@@ -3930,9 +4053,9 @@ static void tb_count_flush(gpu3_text_flush_t why)
  * it stood before the batch began - which is what each run would have seen
  * drawn on its own, because no run is admitted that overlaps another.
  */
-void gpu3_flush_text(gpu3_text_flush_t why)
+void gpu3_flush_text_at(gpu3_text_flush_t why, const char *site)
 {
-	q26_owner_check( Q26_OP_RENDER_PASS, "gpu3_flush_text" );
+	q26_owner_check( Q26_OP_DRAIN, site );   // see gpu3_flush_sprites_at
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_tbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_tbatch_pipe  ) { g_n_tbatch = 0; return; }
@@ -4113,7 +4236,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	// and it is the SAME question. Q20's rule does not change; what changes is
 	// that it is asked against every pending run rather than against one batch.
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_tbatch >= GPU3_MAX_TEXT_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		if(  g_n_tbatch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_TEXT_BATCH)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 	}
 	// --- the reasons this run cannot join the batch in progress ----------
 	else if(  g_n_tbatch > 0  ) {
@@ -4184,6 +4307,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 
 bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_text_run" );
 	if(  !g_in_frame  ) { return false; }
 	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  ) {
 		// Control 11 of Q19: let the SPRITE batch survive a text draw.
@@ -4284,6 +4408,7 @@ bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
                     int clip_x0, int clip_y0, int clip_x1, int clip_y1)
 {
+	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_tint" );
 	if(  !g_in_frame  ) { return false; }
 	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  ) {
 		gpu3_flush_sprites( GPU3_SB_TINT );
@@ -4315,7 +4440,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 	 * is a full-screen triangle. Setting a scissor inside a pass is free.
 	 */
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_tints >= GPU3_MAX_TINT  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		if(  g_n_tints >= (g_q26_cap ? g_q26_cap : GPU3_MAX_TINT)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 		const int slot = g_n_tints;
 		gpu3_tint_t *t = &g_tints[g_n_tints++];
 		t->x0 = x0; t->y0 = y0; t->x1 = x1; t->y1 = y1;
@@ -4650,7 +4775,7 @@ static bool q21_spay_room(int need)
  */
 static void q21_emit(const gpu3_run_out_t *run)
 {
-	if(  g_n_sched >= GPU3_MAX_SCHED  ) {
+	if(  g_n_sched >= (g_q26_cap ? g_q26_cap : GPU3_MAX_SCHED)  ) {
 		// Refused rather than dropped. §43 wants the pressure counted; a schedule
 		// that quietly lost a run would be a picture nobody could explain.
 		gpu3_execute_pending( GPU3_CUT_CAPACITY );
@@ -4799,10 +4924,24 @@ static bool q21_upload_buffer(SDL_GPUTransferBuffer *xfer, SDL_GPUBuffer *buf, c
 }
 
 
-void gpu3_execute_pending(int cut)
+/*
+ * Q26 step 4 census. Every drain, by caller, by cut reason, by thread, and
+ * whether it MATERIALISED anything - a drain that finds an empty list is a
+ * different event from one that opens passes, and the step-4 target is about
+ * the second kind.
+ */
+static SDL_AtomicInt q26_cut_calls[GPU3_CUT_REASONS][2];   ///< [cut][worker?]
+
+void gpu3_execute_pending_at(int cut, const char *site)
 {
-	q26_owner_check( Q26_OP_COPY_PASS, "gpu3_execute_pending" );
+	q26_owner_check( Q26_OP_DRAIN, site );
 	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) { return; }
+
+	{
+		const int w = (SDL_GetCurrentThreadID() == g_window_thread) ? 0 : 1;
+		const int c = (cut >= 0  &&  cut < GPU3_CUT_REASONS) ? cut : GPU3_CUT_UNSUPPORTED;
+		SDL_AddAtomicInt( &q26_cut_calls[c][w], 1 );
+	}
 
 	// Control 25: never drain at the end of a frame, so the list still owes work
 	// when the device is torn down. Nothing holds a GPU handle, which is exactly
@@ -5974,6 +6113,38 @@ void gpu3_report_thread_ownership()
 	}
 	if(  ns > Q26_SAMPLES  ) {
 		dbg->message( "q26_owner_sample", "(%d more not sampled)", ns - Q26_SAMPLES );
+	}
+
+	/*
+	 * Q26 step 4, the route census. One row per (caller, operation), merged by
+	 * name because the racy insertion above can claim two rows for one key.
+	 * "worker" is any thread that is not the one that created the window.
+	 */
+	const int nr = min( SDL_GetAtomicInt( &q26_n_routes ), Q26_ROUTES );
+	for(  int i = 0;  i < nr;  i++  ) {
+		if(  q26_route[i].site == NULL  ) { continue; }
+		long owner = 0, worker = 0;
+		bool first = true;
+		for(  int j = 0;  j < nr;  j++  ) {
+			if(  q26_route[j].site == NULL  ||  q26_route[j].op != q26_route[i].op  ) { continue; }
+			if(  strcmp( q26_route[j].site, q26_route[i].site ) != 0  ) { continue; }
+			if(  j < i  ) { first = false; break; }
+			owner  += SDL_GetAtomicInt( &q26_route[j].owner_calls );
+			worker += SDL_GetAtomicInt( &q26_route[j].worker_calls );
+		}
+		if(  !first  ) { continue; }
+		dbg->message( "q26_route", "%-14s %-28s owner=%ld worker=%ld%s",
+		              q26_op_name[q26_route[i].op], q26_route[i].site,
+		              owner, worker, worker > 0 ? "   <-- WORKER REACHABLE" : "" );
+	}
+	dbg->message( "q26_route", "rows=%d capacity=%d lost=%ld", nr, Q26_ROUTES, q26_routes_lost );
+
+	for(  int c = 0;  c < GPU3_CUT_REASONS;  c++  ) {
+		const int o = SDL_GetAtomicInt( &q26_cut_calls[c][0] );
+		const int w = SDL_GetAtomicInt( &q26_cut_calls[c][1] );
+		if(  o  ||  w  ) {
+			dbg->message( "q26_cut", "%-12s owner=%d worker=%d", gpu3_cl_cut_name( c ), o, w );
+		}
 	}
 }
 
