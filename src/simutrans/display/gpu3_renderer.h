@@ -171,6 +171,29 @@ struct gpu3_stats_t {
 	long tb_pipeline_binds;
 	long tb_string_runs, tb_glyph_runs;   ///< which Q17 path each run came from
 
+	/*
+	 * Q21: the unified command list.
+	 *
+	 * These deliberately do NOT reuse the three batches' counters. The claim of
+	 * this phase is that the four things the three phases before it all called
+	 * "a flush" are four different things with four different costs, and one
+	 * merged counter is exactly how that stayed invisible for three phases.
+	 */
+	long u_runs;                  ///< runs handed to the executor
+	long u_draws;                 ///< physical draws it produced
+	long u_passes;                ///< render passes opened
+	long u_pass_breaks;           ///< passes closed before the frame ended
+	long u_pass_break_snapshot;   ///< ... because a reader needed a fresh copy
+	long u_pass_break_legacy;     ///< ... because a single-path draw needed its own
+	long u_pass_break_frame, u_pass_break_target;
+	long u_pipeline_switches;     ///< pipeline changes INSIDE one render pass
+	long u_snap_created, u_snap_reused;
+	long u_snap_inval_write, u_snap_inval_bounds;
+	uint64 u_snap_texels;         ///< how much was actually copied
+	long u_sched_high_water;      ///< closed runs held before an execution
+	long u_executions;            ///< times the schedule was drained
+	long u_barriers;              ///< commands that had to empty the list first
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -314,8 +337,52 @@ enum gpu3_control_t {
 	GPU3_CTL_X_LEAK_BUFFER   = 213,  ///< 21: the batch buffer is alive at exit
 	GPU3_CTL_X_RESIZE_CACHE  = 214,  ///< 22: resize throws the coverage atlas away
 	GPU3_CTL_X_UTF8_CODEPOINT= 215,  ///< 27: n counts codepoints instead of bytes
-	GPU3_CTL_X_ALPHA_ONCE    = 216   ///< 28: the glyph path converts alpha once
+	GPU3_CTL_X_ALPHA_ONCE    = 216,  ///< 28: the glyph path converts alpha once
+
+	/*
+	 * Q21. Ids from 301. The scheduler's own mutations are NOT here - they live
+	 * in gpu3_cl_control_t, because the scheduler is a separate file with a
+	 * separate seam and a control that reached across it would be testing the
+	 * wrong thing. Numbers 26-28 and 31 of the §48 list are in neither: a backend
+	 * that is not the one asked for, a stale shader hash, a stale capture and a
+	 * control that only checks its own switch are made and caught in the harness.
+	 */
+	GPU3_CTL_U_SPRITE_NOREAD = 301,  ///< 7: every sprite declared write-only
+	GPU3_CTL_U_TEXT_NOREAD   = 302,  ///< 8: text declared write-only
+	GPU3_CTL_U_SNAP_STALE    = 303,  ///< 9: a snapshot reused after a writer
+	GPU3_CTL_U_SNAP_ALWAYS   = 304,  ///< 10: a snapshot per run, never reused
+	GPU3_CTL_U_CLIP_LATE     = 305,  ///< 12: the clip of the previous command
+	GPU3_CTL_U_PUSH_NO_APPLY = 306,  ///< 14: push_clip_rect does not narrow
+	GPU3_CTL_U_POP_WRONG     = 307,  ///< 15: pop_clip_rect restores the wrong entry
+	GPU3_CTL_U_SWAP_WRONG    = 308,  ///< 16: swap_clip_rect does not swap back
+	GPU3_CTL_U_SNAP_OFF1     = 309,  ///< 21: the snapshot origin is one off
+	GPU3_CTL_U_CROSS_TARGET  = 310,  ///< 22: a run survives a target change
+	GPU3_CTL_U_LOSE_RESIZE   = 311,  ///< 23/24: pending commands dropped, not drawn
+	GPU3_CTL_U_LEAK_PENDING  = 312,  ///< 25: the list still owes work at shutdown
+	GPU3_CTL_U_SNAP_FULL     = 313,  ///< 29: reuse goes up and the frame gets slower
+	GPU3_CTL_U_PALETTE_LATE  = 314,  ///< 32: a mid-frame palette applied out of order
+	GPU3_CTL_U_WAW_UNREACHED = 315   ///< 30: a mutation its own scene cannot reach
 };
+
+
+/*
+ * Q21 §18: which scheduler is in force. There is no third value and no silent
+ * fallback - asking for the unified path and getting the legacy one would make
+ * every comparison in this phase a comparison of the same thing with itself.
+ */
+enum gpu3_command_path_t {
+	GPU3_COMMANDS_LEGACY  = 0,   ///< Q18/Q19/Q20: three batches, at most one non-empty
+	GPU3_COMMANDS_UNIFIED = 1    ///< Q21: one ordered list, local dependency analysis
+};
+
+gpu3_command_path_t gpu3_command_path();
+
+/// Drains everything pending to the GPU. Public because the mandatory points
+/// (§28) live in this file and in simgraph_gpu3 both.
+void gpu3_execute_pending(int cut);
+
+/// Q21 §38/§39: the run/pass/snapshot census, and the scheduler's own cost.
+void gpu3_report_commands();
 
 
 /// §22: which text path is in force. There is no third value and no silent

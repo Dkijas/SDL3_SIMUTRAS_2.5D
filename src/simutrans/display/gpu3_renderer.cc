@@ -15,9 +15,17 @@
 #include "gpu3_renderer.h"
 #include "gpu3_shader_manifest.h"
 #include "gpu3_sprite_atlas.h"
+#include "gpu3_command_list.h"
 
 #include "../simdebug.h"
 #include "../macros.h"
+
+
+/// Q21. Everything that opens a render pass of its own has to close the shared
+/// one first, and those call sites are older than the shared pass is.
+static void q21_pass_yield();
+static void q21_emit(const gpu3_run_out_t *run);
+static void q21_pass_close(int why);
 
 
 #define GPU3_MAX_SPRITES 4096
@@ -217,6 +225,62 @@ struct gpu3_tvertex_t {
 static SDL_GPUTexture *g_cov[GPU3_ATLAS_MAX_PAGES];
 static int  g_cov_size = 0;
 static gpu3_text_path_t g_text_path = GPU3_TEXT_BATCH;
+
+/// Q21. Declared here rather than beside the executor because the RECORDING
+/// points are all above it, and every one of them has to know which of the two
+/// schedulers it is feeding.
+static gpu3_command_path_t g_cmd_path = GPU3_COMMANDS_LEGACY;
+
+/// The tint payload. The only kind whose item struct did not already exist,
+/// because Q17 put a tint straight on the GPU instead of into a list.
+struct gpu3_tint_t { Sint32 x0, y0, x1, y1; Uint16 colour; };
+#define GPU3_MAX_TINT 256
+static gpu3_tint_t g_tints[GPU3_MAX_TINT];
+static int g_n_tints = 0;
+
+/*
+ * The schedule: runs that have closed but have not reached the GPU yet.
+ *
+ * A closed run is not drawn on the spot, and the reason is worth stating where
+ * the structure is rather than where the loop is: vertices reach the GPU
+ * through a copy pass, a copy pass cannot be opened inside a render pass, and
+ * so drawing each run as it closes would cost a render pass per run - which is
+ * the cost this phase exists to remove.
+ */
+#define GPU3_MAX_SCHED 2048
+
+struct gpu3_sched_t {
+	int    type, group;
+	int    first, count;         ///< into g_spay / g_sseq
+	Sint32 wx0, wy0, wx1, wy1;
+	Sint32 rx0, ry0, rx1, ry1;
+	bool   reads;
+	int    cut;
+	Uint32 first_seq;
+	int    voff;                 ///< first quad of this run in its staging array
+};
+
+static gpu3_sched_t g_sched[GPU3_MAX_SCHED];
+static int     g_n_sched = 0;
+static Uint32 *g_spay = NULL, *g_sseq = NULL;
+static int     g_spay_n = 0, g_spay_cap = 0;
+
+static SDL_GPURenderPass *g_pass = NULL;
+static int g_pass_pipe = -1;          ///< 0 sprite, 1 text, 2 solid, 3 tint
+static int g_pass_group = -1;
+
+/// The live snapshot: what it covers, and what has been written over it since.
+static bool   g_snap_valid = false;
+static Sint32 g_snap_x0 = 0, g_snap_y0 = 0, g_snap_x1 = 0, g_snap_y1 = 0;
+static bool   g_sd_any = false;
+static Sint32 g_sd_x0 = 0, g_sd_y0 = 0, g_sd_x1 = 0, g_sd_y1 = 0;
+
+/// §15/§33: the area a snapshot covers is a question, not a constant. All three
+/// answers are implemented so the report can carry numbers instead of an
+/// argument. SIMUTRANS_GPU3_SNAPSHOT picks one.
+enum gpu3_snap_mode_t { GPU3_SNAP_RUN = 0, GPU3_SNAP_SPAN, GPU3_SNAP_FULL };
+static gpu3_snap_mode_t g_snap_mode = GPU3_SNAP_SPAN;
+static int g_probe_px = -1, g_probe_py = -1;
 
 static SDL_GPUGraphicsPipeline *g_tbatch_pipe = NULL;
 static gpu3_tbi_t     g_tbatch[GPU3_MAX_TEXT_BATCH];
@@ -1064,6 +1128,16 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	{
 		const char *c = SDL_getenv( "SIMUTRANS_GPU3_CONTROL" );
 		g_control = (gpu3_control_t)(c ? SDL_atoi( c ) : 0);
+		/*
+		 * Q21: ids 401 and up belong to the SCHEDULER, which is a different file
+		 * with a different seam. They travel through the same environment variable
+		 * because a run must still be wrong in exactly one way at a time, and two
+		 * switches would let it be wrong in two.
+		 */
+		if(  (int)g_control >= 401  ) {
+			gpu3_cl_set_control( (gpu3_cl_control_t)((int)g_control - 400) );
+			g_control = GPU3_CTL_NONE;
+		}
 		if(  g_control != GPU3_CTL_NONE  ) {
 			dbg->message( "gpu3_control", "negative control %d active - this run is"
 			              " deliberately wrong and its output is not a result", (int)g_control );
@@ -1122,6 +1196,44 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		}
 	}
 	memset( g_cov, 0, sizeof(g_cov) );
+
+	/*
+	 * Q21 §18. Same contract again, for the third time and deliberately: two
+	 * values, both selectable, neither a fallback for the other. A run that asked
+	 * for the unified scheduler and quietly got the legacy one would compare a
+	 * thing with itself and report that nothing changed.
+	 */
+	{
+		const char *cp = SDL_getenv( "GPU3_COMMAND_PATH" );
+		if(  !cp  ) { cp = SDL_getenv( "SIMUTRANS_GPU3_COMMAND_PATH" ); }
+		if(  !cp  ||  SDL_strcmp( cp, "legacy" ) == 0  ) { g_cmd_path = GPU3_COMMANDS_LEGACY; }
+		else if(  SDL_strcmp( cp, "unified" ) == 0  )    { g_cmd_path = GPU3_COMMANDS_UNIFIED; }
+		else {
+			fail( "GPU3_COMMAND_PATH=\"%s\" is not \"legacy\" or \"unified\"", cp );
+			return false;
+		}
+		if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
+		     &&  (g_sprite_path != GPU3_SPRITE_ATLAS  ||  g_text_path != GPU3_TEXT_BATCH)  ) {
+			// The list schedules quads. The single paths do not produce any, and
+			// pretending otherwise would be the silent fallback §18 forbids.
+			fail( "GPU3_COMMAND_PATH=unified needs the atlas sprite path and the batch text path" );
+			return false;
+		}
+
+		const char *sm = SDL_getenv( "SIMUTRANS_GPU3_SNAPSHOT" );
+		if(  !sm  ||  SDL_strcmp( sm, "span" ) == 0  ) { g_snap_mode = GPU3_SNAP_SPAN; }
+		else if(  SDL_strcmp( sm, "run" ) == 0  )      { g_snap_mode = GPU3_SNAP_RUN; }
+		else if(  SDL_strcmp( sm, "full" ) == 0  )     { g_snap_mode = GPU3_SNAP_FULL; }
+		else { fail( "SIMUTRANS_GPU3_SNAPSHOT=\"%s\" is not run, span or full", sm ); return false; }
+
+		gpu3_cl_set_emit( q21_emit );
+		gpu3_cl_reset();
+		// §8. Off by default: it is one entry per command and a ring scan per
+		// emitted command, which is validation cost and not something a timing run
+		// should be paying.
+		gpu3_cl_trace_enable( SDL_getenv( "SIMUTRANS_GPU3_TRACE" ) != NULL );
+		if(  const char *pp = SDL_getenv( "SIMUTRANS_GPU3_PROBE_PX" )  ) { sscanf( pp, "%d,%d", &g_probe_px, &g_probe_py ); }
+	}
 
 	g_window = (SDL_Window *)sdl_window;
 	if(  !g_window  ) { fail( "no window: dr_get_gpu_window() returned NULL" ); return false; }
@@ -1378,6 +1490,23 @@ void gpu3_destroy()
 	const Uint64 t0 = SDL_GetTicksNS();
 	if(  !g_dev  ) { return; }
 
+	/*
+	 * §31: shut down with commands pending. Control 25 keeps them, which is a
+	 * leak of a different kind from Q16b's - nothing holds a GPU handle, but the
+	 * list still says work is owed, and "pending commands = 0" is a claim this
+	 * phase makes and therefore has to be able to fail.
+	 */
+	if(  g_control != GPU3_CTL_U_LEAK_PENDING  ) {
+		q21_pass_close( 2 );
+		gpu3_cl_reset();
+		g_n_sched = 0;
+		g_spay_n = 0;
+		g_n_tints = 0;
+	}
+	free( g_spay ); g_spay = NULL;
+	free( g_sseq ); g_sseq = NULL;
+	g_spay_cap = 0;
+
 	// Control 14: keep one sprite texture alive on purpose. The counters at the
 	// end must show it; if resources_alive still reads 0, the counters are the
 	// thing that is broken.
@@ -1588,6 +1717,14 @@ bool gpu3_resize(int w, int h)
 
 	// Q18. Anything still in the batch belongs to the OLD target size, so it goes
 	// out before the target changes underneath it.
+	/*
+	 * Q21 §29: the target is about to be replaced, so anything pending has to be
+	 * MATERIALISED, not dropped. It is the one place where "never lose a command
+	 * silently" is a rule about a resize rather than about a scheduler, and
+	 * control 23 is what happens when the list is simply emptied instead.
+	 */
+	gpu3_execute_pending( GPU3_CUT_TARGET );
+	q21_pass_close( 3 );
 	gpu3_flush_text( GPU3_TB_TARGET );
 	gpu3_flush_sprites( GPU3_SB_TARGET );
 	gpu3_flush_batch( GPU3_FLUSH_TARGET );
@@ -1631,6 +1768,32 @@ void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2])
 
 bool gpu3_upload_tables(const PIXVAL *img)
 {
+	/*
+	 * Q21 §24/§43. The palette is a RESOURCE, not a rectangle, and that is why it
+	 * did not become a scheduled command.
+	 *
+	 * A mid-frame day/night change needs the draws already recorded to keep the
+	 * old palette. Executing the list first is not enough: the upload goes on its
+	 * own command buffer with its own fence, so it can land before this frame's
+	 * command buffer is submitted and the whole frame ends up with the new table.
+	 * Making it land in order needs a SUBMIT boundary, and a submit boundary needs
+	 * the swapchain texture to be acquired at the END of a frame rather than at
+	 * the start - which is a change to the frame model, not to the scheduler. §43
+	 * says only fix this if it fits cleanly. It does not. It stays a known
+	 * limitation, now with a precise reason instead of an observation.
+	 *
+	 * Control 32 is what a mis-ordered palette looks like, so the detector that
+	 * would catch it if this were ever fixed is itself tested.
+	 */
+	// Control 32: a mid-frame palette change never reaches the GPU at all. The
+	// first version skipped alternate uploads and cancelled itself out over two
+	// frames; dropping every in-frame upload is the mutation that reaches the
+	// behaviour, and the night sprite then draws in day colours.
+	if(  g_control == GPU3_CTL_U_PALETTE_LATE  &&  g_in_frame  ) { return true; }
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  &&  g_in_frame  ) {
+		gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
+		q21_pass_yield();
+	}
 	if(  !g_dev  ||  !g_pal  ) { return false; }
 	if(  !upload_r16( g_pal, GPU3_PAL_W, GPU3_PAL_ROWS, img )  ) { return false; }
 	g_stats.table_uploads++;
@@ -1961,6 +2124,15 @@ bool gpu3_begin_frame()
 	g_stats.f_upload_bytes = 0;
 	g_stats.f_command_buffers = 0;
 
+	// Q21: the list is per frame. A snapshot never survives one either - the
+	// target it was copied from is about to be written over by the background.
+	gpu3_cl_reset();
+	g_n_sched = 0;
+	g_spay_n = 0;
+	g_n_tints = 0;
+	g_snap_valid = false;
+	g_sd_any = false;
+
 	g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
 	if(  !g_cmd  ) { fail( "SDL_AcquireGPUCommandBuffer: %s", SDL_GetError() ); return false; }
 	g_stats.command_buffers++;
@@ -2006,6 +2178,13 @@ void gpu3_fill_rect(int x, int y, int w, int h, PIXVAL colour)
 	// Writes to the target immediately, so anything deferred goes out first.
 	// Three deferred batches now exist and the invariant is still that at most
 	// one of them is ever non-empty.
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		// A fill writes straight to the target with a pass of its own, so it is a
+		// materialisation point like any other. In practice it is the frame's
+		// background and the list is empty when it arrives.
+		gpu3_execute_pending( GPU3_CUT_TARGET );
+		q21_pass_yield();
+	}
 	gpu3_flush_text( GPU3_TB_PRIM );
 	gpu3_flush_sprites( GPU3_SB_PRIM );
 	const int x0 = max( x, 0 );
@@ -2066,7 +2245,13 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 
 	// Q20 control 2: let the text batch survive a sprite. The text then lands
 	// under sprites that were logically drawn after it.
-	if(  g_control != GPU3_CTL_X_CROSS_SPRITE  ) { gpu3_flush_text( GPU3_TB_SPRITE ); }
+	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  &&  g_control != GPU3_CTL_X_CROSS_SPRITE  ) {
+		gpu3_flush_text( GPU3_TB_SPRITE );
+	}
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  &&  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+		return sprite_batch_add( p );
+	}
 
 	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
 		// The solid-rectangle batch is flushed here and not the other way round:
@@ -2077,6 +2262,7 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	}
 
 	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { gpu3_execute_pending( GPU3_CUT_UNSUPPORTED ); q21_pass_yield(); }
 	if(  !g_sprite_pipe  ) { fail( "draw with no pipeline" ); return false; }
 
 	// The scissor is the real clipping. It is intersected here and nowhere in
@@ -2251,6 +2437,7 @@ static void sb_count_flush(gpu3_sprite_flush_t why)
  */
 void gpu3_flush_sprites(gpu3_sprite_flush_t why)
 {
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_sbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_sbatch_pipe  ) { g_n_sbatch = 0; return; }
 
@@ -2457,8 +2644,22 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	 */
 	const bool reads = (p->blend != 0)  ||  (s->n_transparent > 0);
 
+	/*
+	 * Q21: under the unified path none of the four reasons below is evaluated
+	 * here at all. They are questions about a BATCH, and there is no batch any
+	 * more - there is a list, and the scheduler asks the same questions later
+	 * with more information than this function has, because by then it also
+	 * knows what came after.
+	 *
+	 * What stays here is the item, unchanged: the quad, the clip already applied
+	 * on the CPU, and the reader flag. §19 - the atlas, the quad format and the
+	 * reader rule are Q19's and are not being rewritten.
+	 */
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+	}
 	// --- the four reasons this sprite cannot join the batch in progress ---
-	if(  g_n_sbatch > 0  ) {
+	else if(  g_n_sbatch > 0  ) {
 		if(  s->page != g_sbatch_page  ) { gpu3_flush_sprites( GPU3_SB_PAGE ); }
 		else if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_flush_sprites( GPU3_SB_FULL ); }
 		else if(  reads  &&  g_control != GPU3_CTL_A_CROSS_BLEND  ) {
@@ -2475,7 +2676,10 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 		}
 	}
 
-	if(  g_n_sbatch == 0  ) {
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		// the scheduler owns the bounds; nothing to accumulate here
+	}
+	else if(  g_n_sbatch == 0  ) {
 		if(  g_sbatch_page >= 0  &&  g_sbatch_page != s->page  ) { g_stats.sb_page_switches++; }
 		g_sbatch_page = s->page;
 		g_sb_dirty_x0 = x0; g_sb_dirty_y0 = y0; g_sb_dirty_x1 = x1; g_sb_dirty_y1 = y1;
@@ -2513,7 +2717,17 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	                     | ((p->blend  & 0x07) << 7) );
 	it->outline = p->outline;
 	it->reads_target = reads;
-	g_n_sbatch++;
+	const int slot = g_n_sbatch++;
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		// Control 7: declare every sprite write-only. The classification is not a
+		// label on the resource - it is what the shader does - and a sprite with an
+		// alpha texel that says it reads nothing gets no snapshot and blends
+		// against whatever the scratch happens to hold.
+		const bool decl = reads  &&  g_control != GPU3_CTL_U_SPRITE_NOREAD;
+		gpu3_cl_add( GPU3_CMD_SPRITE, s->page, decl ? GPU3_CF_READS : 0,
+		             it->qx, it->qy, it->qx + it->qw, it->qy + it->qh, (uint32)slot );
+	}
 
 	g_stats.sb_logical++;
 	if(  reads  ) { g_stats.sb_bg_items++; }
@@ -2592,8 +2806,10 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	 * with one hazard test would group across the interleave. Q19 does not build
 	 * one - §33 asks what blocks batching, and this is the answer, measured.
 	 */
-	if(  g_control != GPU3_CTL_A_CROSS_PRIM  ) { gpu3_flush_sprites( GPU3_SB_PRIM ); }
-	if(  g_control != GPU3_CTL_X_CROSS_PRIM  ) { gpu3_flush_text( GPU3_TB_PRIM ); }
+	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  ) {
+		if(  g_control != GPU3_CTL_A_CROSS_PRIM  ) { gpu3_flush_sprites( GPU3_SB_PRIM ); }
+		if(  g_control != GPU3_CTL_X_CROSS_PRIM  ) { gpu3_flush_text( GPU3_TB_PRIM ); }
+	}
 	g_stats.pr_logical++;
 
 	// Control 13: drop the draw and say nothing. The counters above still move,
@@ -2614,11 +2830,21 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	if(  y + h > g_th  ) { h = g_th - y; }
 	if(  w <= 0  ||  h <= 0  ) { g_stats.pr_rejected++; return; }
 
-	if(  g_n_batch >= GPU3_MAX_BATCH  ) { gpu3_flush_batch( GPU3_FLUSH_FULL ); }
+	if(  g_n_batch >= GPU3_MAX_BATCH  ) {
+		if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		else { gpu3_flush_batch( GPU3_FLUSH_FULL ); }
+	}
 
+	const int slot = g_n_batch;
 	gpu3_prim_t *p = &g_batch[g_n_batch++];
 	p->x = x; p->y = y; p->w = w; p->h = h;
 	p->colour = (Uint32)colour;
+
+	// A solid rectangle carries its own colour and consults nothing: WRITE_ONLY,
+	// and the only kind in this renderer that is unconditionally so. §9.
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		gpu3_cl_add( GPU3_CMD_SOLID, 0, 0, x, y, x + w, y + h, (uint32)slot );
+	}
 	g_stats.pr_batched++;
 	if(  g_n_batch > g_stats.pr_buffer_high_water  ) { g_stats.pr_buffer_high_water = g_n_batch; }
 }
@@ -2626,6 +2852,20 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 
 void gpu3_flush_batch(gpu3_flush_reason_t why)
 {
+	/*
+	 * Q21. Under the unified path g_batch is not a batch - it is the payload
+	 * array, indexed by the commands still in the list, and it is emptied by the
+	 * executor and by nobody else.
+	 *
+	 * This guard is not defensive tidiness. Without it, gpu3_set_clip_rect still
+	 * called this from simgraph_gpu3 on every clip change, which drew whatever
+	 * rectangles happened to be recorded AND reset the counter - so the next
+	 * rectangle reused payload slot 0 and every command already in the list
+	 * pointed at somebody else's rectangle. It cost two pixels in one row of one
+	 * scene: the only place that changes the clip while rectangles are pending.
+	 * A whole-picture failure would have been easier to find than this was.
+	 */
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }
 	if(  g_n_batch == 0  ) { return; }
 	if(  !g_in_frame  ||  !g_solid_pipe  ) { g_n_batch = 0; return; }
 
@@ -2747,9 +2987,26 @@ void gpu3_flush_batch(gpu3_flush_reason_t why)
 bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 {
 	if(  !g_in_frame  ) { return false; }
-	gpu3_flush_sprites( GPU3_SB_UNSUPPORTED );
-	gpu3_flush_text( GPU3_TB_UNSUPPORTED );
-	gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+	/*
+	 * Q21 §22: draw_array uploads a texture, and an upload is a copy pass, which
+	 * cannot happen inside a render pass. So it is a BARRIER: it takes its place
+	 * in the list, everything before it goes out, and then it draws its own way -
+	 * exactly Q18's way, unchanged. It is a batch break and a render-pass break,
+	 * and it is not a submit.
+	 */
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		if(  w > 0  &&  h > 0  ) {
+			gpu3_cl_add( GPU3_CMD_ARRAY, 0, GPU3_CF_SOLO | GPU3_CF_BARRIER, x, y, x + w, y + h, 0 );
+		}
+		gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
+		q21_pass_yield();
+		g_stats.u_barriers++;
+	}
+	else {
+		gpu3_flush_sprites( GPU3_SB_UNSUPPORTED );
+		gpu3_flush_text( GPU3_TB_UNSUPPORTED );
+		gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+	}
 	if(  w <= 0  ||  h <= 0  ) {
 		// Control 15: an empty array that still reads the pointer. trunk's own
 		// guard is `if (w > 0 && h > 0)`, and removing it is the mistake.
@@ -2979,6 +3236,10 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 static bool copy_background(int px, int py, int pw, int ph)
 {
 	if(  pw <= 0  ||  ph <= 0  ) { return false; }
+	// A copy pass cannot be opened inside a render pass, and under Q21 there may
+	// be one open. This is the boundary §13 wants named rather than called a
+	// flush: a background-copy boundary, which is also a render-pass boundary.
+	q21_pass_yield();
 	if(  !ensure_scratch( pw, ph )  ) { return false; }
 	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
 	SDL_GPUTextureLocation src, dst;
@@ -2994,6 +3255,7 @@ static bool copy_background(int px, int py, int pw, int ph)
 
 static void text_pass(SDL_GPUTexture *cov, const Sint32 *params, int x0, int y0, int x1, int y1)
 {
+	q21_pass_yield();
 	SDL_GPUColorTargetInfo cti;
 	SDL_zero( cti );
 	cti.texture = g_target;
@@ -3100,6 +3362,7 @@ static void tb_count_flush(gpu3_text_flush_t why)
  */
 void gpu3_flush_text(gpu3_text_flush_t why)
 {
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { return; }   // see gpu3_flush_batch
 	if(  g_n_tbatch <= 0  ) { return; }
 	if(  !g_in_frame  ||  !g_tbatch_pipe  ) { g_n_tbatch = 0; return; }
 
@@ -3275,8 +3538,14 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	}
 	g_stats.tx_draws++; g_stats.f_tx_draws++;
 
+	// Q21: same as the sprite path - the overlap question is the scheduler's now,
+	// and it is the SAME question. Q20's rule does not change; what changes is
+	// that it is asked against every pending run rather than against one batch.
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		if(  g_n_tbatch >= GPU3_MAX_TEXT_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+	}
 	// --- the reasons this run cannot join the batch in progress ----------
-	if(  g_n_tbatch > 0  ) {
+	else if(  g_n_tbatch > 0  ) {
 		if(  e->page != g_tbatch_page  ) { gpu3_flush_text( GPU3_TB_PAGE ); }
 		else if(  g_n_tbatch >= GPU3_MAX_TEXT_BATCH  ) { gpu3_flush_text( GPU3_TB_FULL ); }
 		else if(  g_control != GPU3_CTL_X_JOIN_OVERLAP  ) {
@@ -3298,7 +3567,10 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 		}
 	}
 
-	if(  g_n_tbatch == 0  ) {
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		// the scheduler owns the bounds
+	}
+	else if(  g_n_tbatch == 0  ) {
 		g_tbatch_page = e->page;
 		g_tb_dirty_x0 = x0; g_tb_dirty_y0 = y0; g_tb_dirty_x1 = x1; g_tb_dirty_y1 = y1;
 	}
@@ -3317,7 +3589,18 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	it->ox = (Sint16)p->cov_x; it->oy = (Sint16)p->cov_y;
 	it->w = (Uint16)p->cov_w;  it->h = (Uint16)p->cov_h;
 	it->colour = p->colour;
-	g_n_tbatch++;
+	const int slot = g_n_tbatch++;
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		// Every text run READS. blend_alpha32 takes the background as an operand
+		// and even alpha 0 goes through it, so there is no write-only text and the
+		// flag is not a decision - it is a fact about the shader. §9.
+		// Control 8: text declared write-only. Every antialiased edge in the frame
+		// then composes against a stale scratch.
+		gpu3_cl_add( GPU3_CMD_TEXT, e->page,
+		             (g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
+		             it->qx, it->qy, it->qx + it->qw, it->qy + it->qh, (uint32)slot );
+	}
 
 	g_stats.tb_logical++;
 
@@ -3331,9 +3614,11 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 {
 	if(  !g_in_frame  ) { return false; }
-	// Control 11 of Q19: let the SPRITE batch survive a text draw.
-	if(  g_control != GPU3_CTL_A_CROSS_TEXT  ) { gpu3_flush_sprites( GPU3_SB_TEXT ); }
-	gpu3_flush_batch( GPU3_FLUSH_TEXT );
+	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  ) {
+		// Control 11 of Q19: let the SPRITE batch survive a text draw.
+		if(  g_control != GPU3_CTL_A_CROSS_TEXT  ) { gpu3_flush_sprites( GPU3_SB_TEXT ); }
+		gpu3_flush_batch( GPU3_FLUSH_TEXT );
+	}
 	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
 
 	if(  g_text_path == GPU3_TEXT_BATCH  ) {
@@ -3429,9 +3714,11 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
                     int clip_x0, int clip_y0, int clip_x1, int clip_y1)
 {
 	if(  !g_in_frame  ) { return false; }
-	gpu3_flush_sprites( GPU3_SB_TINT );
-	gpu3_flush_text( GPU3_TB_TINT );
-	gpu3_flush_batch( GPU3_FLUSH_TINT );
+	if(  g_cmd_path == GPU3_COMMANDS_LEGACY  ) {
+		gpu3_flush_sprites( GPU3_SB_TINT );
+		gpu3_flush_text( GPU3_TB_TINT );
+		gpu3_flush_batch( GPU3_FLUSH_TINT );
+	}
 	if(  !g_text_pipe  ) { fail( "tint with no pipeline" ); return false; }
 
 	// §19 allows a minimal tint_rect, not an approximate one. trunk has four
@@ -3449,6 +3736,23 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 	int y1 = min( min( y + h, clip_y1 ), g_th );
 	if(  x1 <= x0  ||  y1 <= y0  ) { return true; }
 
+	/*
+	 * Q21 §23: the semantics do not move - still the 50% case and nothing else.
+	 * What moves is that a tint no longer needs a copy pass and a render pass of
+	 * its own. It is a reader with a rectangle like any other, and the only thing
+	 * it needs that the batched kinds do not is the scissor, because its shader
+	 * is a full-screen triangle. Setting a scissor inside a pass is free.
+	 */
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		if(  g_n_tints >= GPU3_MAX_TINT  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		const int slot = g_n_tints;
+		gpu3_tint_t *t = &g_tints[g_n_tints++];
+		t->x0 = x0; t->y0 = y0; t->x1 = x1; t->y1 = y1;
+		t->colour = colour;
+		gpu3_cl_add( GPU3_CMD_TINT, 0, GPU3_CF_READS | GPU3_CF_SOLO, x0, y0, x1, y1, (uint32)slot );
+		return true;
+	}
+
 	if(  !copy_background( x0, y0, x1 - x0, y1 - y0 )  ) { return true; }
 
 	Sint32 params[12];
@@ -3465,9 +3769,567 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* Q21: the unified command list                                              */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The executor. The scheduler lives in gpu3_command_list.cc and knows nothing
+ * about any of this; what it hands over is a run - a group of commands of one
+ * kind that can become consecutive draws - and the order the runs must go in.
+ *
+ * The one structural thing to understand here is why a closed run is NOT drawn
+ * immediately. Vertices reach the GPU through a copy pass, and a copy pass
+ * cannot be opened inside a render pass. Emitting each run as it closes would
+ * therefore mean a render pass per run, which is exactly the cost Q21 exists to
+ * remove. So a closed run is only SCHEDULED, and the drawing happens in one
+ * drain: every run's vertices are built and uploaded first, and then the runs
+ * are recorded into as few render passes as their dependencies allow.
+ *
+ * A render pass ends for exactly two reasons: a reader needs a fresh snapshot
+ * of the target, which is a copy pass, or something outside this path wants to
+ * open a pass of its own. Neither of them is "the next command is text".
+ */
+
+static gpu3_timing_t t_cl_rec   = { "cmd_record",   {}, 0, 0 };
+static gpu3_timing_t t_cl_sched = { "cmd_schedule", {}, 0, 0 };
+static gpu3_timing_t t_cl_exec  = { "cmd_execute",  {}, 0, 0 };
+static gpu3_timing_t t_cl_snap  = { "cmd_snapshot", {}, 0, 0 };
+
+gpu3_command_path_t gpu3_command_path() { return g_cmd_path; }
+
+
+static inline bool q21_hit(Sint32 ax0, Sint32 ay0, Sint32 ax1, Sint32 ay1,
+                           Sint32 bx0, Sint32 by0, Sint32 bx1, Sint32 by1)
+{
+	return ax0 < bx1  &&  bx0 < ax1  &&  ay0 < by1  &&  by0 < ay1;
+}
+
+
+static void q21_pass_close(int why)
+{
+	if(  !g_pass  ) { return; }
+	SDL_EndGPURenderPass( g_pass );
+	g_pass = NULL;
+	g_pass_pipe = -1;
+	g_pass_group = -1;
+	g_stats.u_pass_breaks++;
+	switch(  why  ) {
+		case 0: g_stats.u_pass_break_snapshot++; break;
+		case 1: g_stats.u_pass_break_legacy++;   break;
+		case 2: g_stats.u_pass_break_frame++;    break;
+		default: g_stats.u_pass_break_target++;  break;
+	}
+	g_target_loaded = true;
+}
+
+
+static bool q21_pass_open()
+{
+	if(  g_pass  ) { return true; }
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	// Always LOAD: a pass covers the quads inside it and nothing else, so what
+	// is around them has to survive - including the background fill.
+	cti.load_op = SDL_GPU_LOADOP_LOAD;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+	g_pass = SDL_BeginGPURenderPass( g_cmd, &cti, 1, NULL );
+	if(  !g_pass  ) { fail( "unified render pass: %s", SDL_GetError() ); return false; }
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( g_pass, &vp );
+	SDL_Rect sc = { 0, 0, g_tw, g_th };
+	SDL_SetGPUScissor( g_pass, &sc );
+	g_stats.render_passes++; g_stats.f_render_passes++;
+	g_stats.u_passes++;
+	return true;
+}
+
+
+/// Everything outside this path that wants a pass of its own - the single sprite
+/// draw, a fill, a text_pass, any copy - has to close the shared one first.
+static void q21_pass_yield()
+{
+	q21_pass_close( 1 );
+}
+
+
+static bool q21_spay_room(int need)
+{
+	if(  need <= g_spay_cap  ) { return true; }
+	int cap = g_spay_cap ? g_spay_cap : 4096;
+	while(  cap < need  ) { cap *= 2; }
+	Uint32 *a = (Uint32 *)realloc( g_spay, sizeof(Uint32) * (size_t)cap );
+	if(  !a  ) { return false; }
+	Uint32 *b = (Uint32 *)realloc( g_sseq, sizeof(Uint32) * (size_t)cap );
+	if(  !b  ) { g_spay = a; return false; }
+	g_spay = a; g_sseq = b; g_spay_cap = cap;
+	return true;
+}
+
+
+/*
+ * The emitter. It does NOT draw: it copies the run's payload indices out of the
+ * command list - which reuses its storage every execution - and remembers the
+ * run's shape. Everything that touches SDL happens in the drain below.
+ */
+static void q21_emit(const gpu3_run_out_t *run)
+{
+	if(  g_n_sched >= GPU3_MAX_SCHED  ) {
+		// Refused rather than dropped. §43 wants the pressure counted; a schedule
+		// that quietly lost a run would be a picture nobody could explain.
+		gpu3_execute_pending( GPU3_CUT_CAPACITY );
+	}
+	if(  !q21_spay_room( g_spay_n + run->count )  ) { return; }
+
+	gpu3_sched_t *s = &g_sched[g_n_sched++];
+	s->type = run->type; s->group = run->group;
+	s->first = g_spay_n; s->count = run->count;
+	s->wx0 = run->wx0; s->wy0 = run->wy0; s->wx1 = run->wx1; s->wy1 = run->wy1;
+	s->rx0 = run->rx0; s->ry0 = run->ry0; s->rx1 = run->rx1; s->ry1 = run->ry1;
+	s->reads = run->reads;
+	s->cut = run->cut;
+	s->first_seq = run->first_seq;
+	s->voff = 0;
+
+	for(  int i = 0;  i < run->count;  i++  ) {
+		const gpu3_cmd_t *c = gpu3_cl_cmd( run->idx[i] );
+		g_spay[g_spay_n] = c ? c->payload : 0;
+		g_sseq[g_spay_n] = c ? c->seq : 0;
+		g_spay_n++;
+	}
+	g_stats.u_runs++;
+	if(  g_n_sched > g_stats.u_sched_high_water  ) { g_stats.u_sched_high_water = g_n_sched; }
+}
+
+
+/*
+ * Can the live snapshot serve this run?
+ *
+ * Two ways it cannot, and they are counted apart because they say different
+ * things. "bounds" means the snapshot is fine but does not reach far enough,
+ * which is an argument about how much to copy. "write" means something has been
+ * drawn into the region since, which is a real dependency and no choice of area
+ * would have avoided it.
+ */
+static bool q21_snap_ok(const gpu3_sched_t *s)
+{
+	// Control 10: never reuse. Correct, and it is Q17's cost back again with a
+	// list on top of it - the picture is perfect and the phase is undone.
+	if(  g_control == GPU3_CTL_U_SNAP_ALWAYS  ) { return false; }
+	if(  !g_snap_valid  ) { return false; }
+	if(  s->rx0 < g_snap_x0  ||  s->ry0 < g_snap_y0  ||
+	     s->rx1 > g_snap_x1  ||  s->ry1 > g_snap_y1  ) {
+		g_stats.u_snap_inval_bounds++;
+		return false;
+	}
+	// Control 9: reuse it anyway. The reader then blends against the target as it
+	// was before the writer it is sitting on top of - which is the one thing a
+	// snapshot exists to prevent, and the reason WAR and RAW are counted apart.
+	if(  g_control == GPU3_CTL_U_SNAP_STALE  ) { return true; }
+	if(  g_sd_any  &&  q21_hit( s->rx0, s->ry0, s->rx1, s->ry1, g_sd_x0, g_sd_y0, g_sd_x1, g_sd_y1 )  ) {
+		g_stats.u_snap_inval_write++;
+		return false;
+	}
+	return true;
+}
+
+
+/// How far forward one snapshot can serve, in SPAN mode: every later reader
+/// whose region nothing in between has written to.
+static void q21_snap_rect(int from, Sint32 *ox0, Sint32 *oy0, Sint32 *ox1, Sint32 *oy1)
+{
+	const gpu3_sched_t *s = &g_sched[from];
+	Sint32 x0 = s->rx0, y0 = s->ry0, x1 = s->rx1, y1 = s->ry1;
+
+	// Control 29: copy the whole target every time. Snapshot REUSE goes up,
+	// because containment never fails again - and the frame gets slower, because
+	// a megabyte is being blitted to save a hundred bytes of copy. A counter
+	// moving the right way is not a result.
+	if(  g_snap_mode == GPU3_SNAP_FULL  ||  g_control == GPU3_CTL_U_SNAP_FULL  ) {
+		*ox0 = 0; *oy0 = 0; *ox1 = g_tw; *oy1 = g_th;
+		return;
+	}
+	if(  g_snap_mode == GPU3_SNAP_SPAN  ) {
+		Sint32 wx0 = s->wx0, wy0 = s->wy0, wx1 = s->wx1, wy1 = s->wy1;
+		for(  int j = from + 1;  j < g_n_sched;  j++  ) {
+			const gpu3_sched_t *o = &g_sched[j];
+			if(  o->reads  ) {
+				// A later reader can share this snapshot only if nothing between
+				// here and there has written where it reads.
+				if(  q21_hit( o->rx0, o->ry0, o->rx1, o->ry1, wx0, wy0, wx1, wy1 )  ) { break; }
+				if(  o->rx0 < x0  ) { x0 = o->rx0; }
+				if(  o->ry0 < y0  ) { y0 = o->ry0; }
+				if(  o->rx1 > x1  ) { x1 = o->rx1; }
+				if(  o->ry1 > y1  ) { y1 = o->ry1; }
+			}
+			if(  o->wx0 < wx0  ) { wx0 = o->wx0; }
+			if(  o->wy0 < wy0  ) { wy0 = o->wy0; }
+			if(  o->wx1 > wx1  ) { wx1 = o->wx1; }
+			if(  o->wy1 > wy1  ) { wy1 = o->wy1; }
+		}
+	}
+	*ox0 = x0; *oy0 = y0; *ox1 = x1; *oy1 = y1;
+}
+
+
+static void q21_note_writes(const gpu3_sched_t *s)
+{
+	if(  !g_sd_any  ) {
+		g_sd_x0 = s->wx0; g_sd_y0 = s->wy0; g_sd_x1 = s->wx1; g_sd_y1 = s->wy1;
+		g_sd_any = true;
+		return;
+	}
+	if(  s->wx0 < g_sd_x0  ) { g_sd_x0 = s->wx0; }
+	if(  s->wy0 < g_sd_y0  ) { g_sd_y0 = s->wy0; }
+	if(  s->wx1 > g_sd_x1  ) { g_sd_x1 = s->wx1; }
+	if(  s->wy1 > g_sd_y1  ) { g_sd_y1 = s->wy1; }
+}
+
+
+static void q21_bind_pipeline(int which, int group)
+{
+	if(  g_pass_pipe == which  &&  g_pass_group == group  ) { return; }
+	if(  g_pass_pipe >= 0  ) { g_stats.u_pipeline_switches++; }
+	switch(  which  ) {
+		case 0: SDL_BindGPUGraphicsPipeline( g_pass, g_sbatch_pipe ); g_stats.sb_pipeline_binds++; break;
+		case 1: SDL_BindGPUGraphicsPipeline( g_pass, g_tbatch_pipe ); g_stats.tb_pipeline_binds++; break;
+		case 2: SDL_BindGPUGraphicsPipeline( g_pass, g_solid_pipe );  g_stats.pr_pipeline_binds++; break;
+		default: SDL_BindGPUGraphicsPipeline( g_pass, g_text_pipe );  g_stats.tx_pipeline_binds++; break;
+	}
+	g_pass_pipe = which;
+	g_pass_group = group;
+}
+
+
+static bool q21_upload_buffer(SDL_GPUTransferBuffer *xfer, SDL_GPUBuffer *buf, const void *src, Uint32 bytes)
+{
+	if(  bytes == 0  ) { return true; }
+	void *map = SDL_MapGPUTransferBuffer( g_dev, xfer, true );
+	if(  !map  ) { fail( "map unified transfer buffer: %s", SDL_GetError() ); return false; }
+	memcpy( map, src, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, xfer );
+
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+	SDL_GPUTransferBufferLocation loc;
+	SDL_zero( loc );
+	loc.transfer_buffer = xfer; loc.offset = 0;
+	SDL_GPUBufferRegion reg;
+	SDL_zero( reg );
+	reg.buffer = buf; reg.offset = 0; reg.size = bytes;
+	SDL_UploadToGPUBuffer( cp, &loc, &reg, true );
+	SDL_EndGPUCopyPass( cp );
+	g_stats.copy_passes++; g_stats.f_copy_passes++;
+	return true;
+}
+
+
+void gpu3_execute_pending(int cut)
+{
+	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) { return; }
+
+	// Control 25: never drain at the end of a frame, so the list still owes work
+	// when the device is torn down. Nothing holds a GPU handle, which is exactly
+	// why the sprite-texture counters cannot catch it.
+	if(  g_control == GPU3_CTL_U_LEAK_PENDING  &&  cut == GPU3_CUT_FRAME  ) { return; }
+
+	// Controls 22 and 23: a target change either takes the pending work with it
+	// (22, the run survives into a target that no longer exists) or throws it
+	// away (23, the commands are simply lost). Both are silent in every counter
+	// except the picture, which is the point of §29.
+	if(  cut == GPU3_CUT_TARGET  &&  g_control == GPU3_CTL_U_CROSS_TARGET  ) { return; }
+	if(  cut == GPU3_CUT_TARGET  &&  g_control == GPU3_CTL_U_LOSE_RESIZE  ) {
+		gpu3_cl_reset();
+		g_n_sched = 0; g_spay_n = 0;
+		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0;
+		return;
+	}
+
+	const Uint64 ts0 = SDL_GetTicksNS();
+	gpu3_cl_flush( cut );
+	t_add( &t_cl_sched, SDL_GetTicksNS() - ts0 );
+
+	if(  g_n_sched == 0  ) {
+		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0; g_spay_n = 0;
+		return;
+	}
+	if(  !g_in_frame  ) {
+		g_n_sched = 0; g_spay_n = 0;
+		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0;
+		return;
+	}
+
+	const Uint64 te0 = SDL_GetTicksNS();
+	g_stats.u_executions++;
+
+	// --- vertices for every run, in schedule order ------------------------
+	int n_sq = 0, n_tq = 0, n_pq = 0;
+	for(  int i = 0;  i < g_n_sched;  i++  ) {
+		gpu3_sched_t *s = &g_sched[i];
+		switch(  s->type  ) {
+			case GPU3_CMD_SPRITE: s->voff = n_sq; n_sq += s->count; break;
+			case GPU3_CMD_TEXT:   s->voff = n_tq; n_tq += s->count; break;
+			case GPU3_CMD_SOLID:  s->voff = n_pq; n_pq += s->count; break;
+			default: break;
+		}
+	}
+	if(  n_sq > 0  &&  !ensure_sprite_vertex_room( n_sq )  ) { return; }
+	if(  n_tq > 0  &&  !ensure_text_vertex_room( n_tq )  )   { return; }
+	if(  n_pq > 0  &&  !ensure_vertex_room( n_pq )  )        { return; }
+
+	const Uint64 tb0 = SDL_GetTicksNS();
+	for(  int i = 0;  i < g_n_sched;  i++  ) {
+		const gpu3_sched_t *s = &g_sched[i];
+		for(  int k = 0;  k < s->count;  k++  ) {
+			const int pi = (int)g_spay[s->first + k];
+			if(  s->type == GPU3_CMD_SPRITE  ) {
+				const gpu3_sbi_t *it = &g_sbatch[pi];
+				const float x0 = (float)it->qx,             y0 = (float)it->qy;
+				const float x1 = (float)(it->qx + it->qw),  y1 = (float)(it->qy + it->qh);
+				gpu3_svertex_t *v = &g_sverts[(s->voff + k) * 6];
+				for(  int q = 0;  q < 6;  q++  ) {
+					v[q].ax = it->ax; v[q].ay = it->ay;
+					v[q].ox = it->ox; v[q].oy = it->oy;
+					v[q].w = it->w; v[q].h = it->h;
+					v[q].packed = it->packed; v[q].outline = it->outline;
+				}
+				v[0].x = x0; v[0].y = y0;  v[1].x = x1; v[1].y = y0;  v[2].x = x0; v[2].y = y1;
+				v[3].x = x1; v[3].y = y0;  v[4].x = x1; v[4].y = y1;  v[5].x = x0; v[5].y = y1;
+			}
+			else if(  s->type == GPU3_CMD_TEXT  ) {
+				const gpu3_tbi_t *it = &g_tbatch[pi];
+				const float x0 = (float)it->qx,             y0 = (float)it->qy;
+				const float x1 = (float)(it->qx + it->qw),  y1 = (float)(it->qy + it->qh);
+				gpu3_tvertex_t *v = &g_tverts[(s->voff + k) * 6];
+				for(  int q = 0;  q < 6;  q++  ) {
+					v[q].ax = it->ax; v[q].ay = it->ay;
+					v[q].ox = it->ox; v[q].oy = it->oy;
+					v[q].w = it->w; v[q].h = it->h;
+					v[q].colour = it->colour; v[q].pad = 0;
+				}
+				v[0].x = x0; v[0].y = y0;  v[1].x = x1; v[1].y = y0;  v[2].x = x0; v[2].y = y1;
+				v[3].x = x1; v[3].y = y0;  v[4].x = x1; v[4].y = y1;  v[5].x = x0; v[5].y = y1;
+			}
+			else if(  s->type == GPU3_CMD_SOLID  ) {
+				const gpu3_prim_t &r = g_batch[pi];
+				const float x0 = (float)r.x,         y0 = (float)r.y;
+				const float x1 = (float)(r.x + r.w), y1 = (float)(r.y + r.h);
+				gpu3_vertex_t *v = &g_verts[(s->voff + k) * 6];
+				v[0].x = x0; v[0].y = y0;  v[1].x = x1; v[1].y = y0;  v[2].x = x0; v[2].y = y1;
+				v[3].x = x1; v[3].y = y0;  v[4].x = x1; v[4].y = y1;  v[5].x = x0; v[5].y = y1;
+				for(  int q = 0;  q < 6;  q++  ) { v[q].colour = r.colour; }
+			}
+		}
+	}
+	t_add( &t_cl_exec, SDL_GetTicksNS() - tb0 );
+
+	// --- one copy pass per kind that has anything, BEFORE any render pass --
+	q21_pass_yield();
+	if(  n_sq > 0  ) {
+		const Uint32 bytes = (Uint32)(sizeof(gpu3_svertex_t) * (size_t)n_sq * 6);
+		if(  !q21_upload_buffer( g_sxfer, g_sbuf, g_sverts, bytes )  ) { return; }
+		g_stats.sb_buffer_bytes += bytes;
+		if(  n_sq > g_stats.sb_buffer_high_water  ) { g_stats.sb_buffer_high_water = n_sq; }
+	}
+	if(  n_tq > 0  ) {
+		const Uint32 bytes = (Uint32)(sizeof(gpu3_tvertex_t) * (size_t)n_tq * 6);
+		if(  !q21_upload_buffer( g_txfer, g_tbuf, g_tverts, bytes )  ) { return; }
+		g_stats.tb_buffer_bytes += bytes;
+		if(  n_tq > g_stats.tb_buffer_high_water  ) { g_stats.tb_buffer_high_water = n_tq; }
+	}
+	if(  n_pq > 0  ) {
+		const Uint32 bytes = (Uint32)(sizeof(gpu3_vertex_t) * (size_t)n_pq * 6);
+		if(  !q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes )  ) { return; }
+		g_stats.pr_buffer_bytes += bytes;
+	}
+
+	// --- the runs, in order ----------------------------------------------
+	const Sint32 vcfg[4] = { g_tw, g_th, 0, 0 };
+
+	for(  int i = 0;  i < g_n_sched;  i++  ) {
+		const gpu3_sched_t *s = &g_sched[i];
+		if(  s->count == 0  ) { continue; }   // a barrier's placeholder
+
+		if(  s->reads  &&  !q21_snap_ok( s )  ) {
+			// The only reason this path ends a render pass.
+			q21_pass_close( 0 );
+			Sint32 sx0, sy0, sx1, sy1;
+			q21_snap_rect( i, &sx0, &sy0, &sx1, &sy1 );
+			const Uint64 tc0 = SDL_GetTicksNS();
+			if(  g_control != GPU3_CTL_X_NO_BG  &&  !copy_background( sx0, sy0, sx1 - sx0, sy1 - sy0 )  ) { continue; }
+			t_add( &t_cl_snap, SDL_GetTicksNS() - tc0 );
+			g_snap_valid = true;
+			// Control 21: tell the shader the snapshot starts one pixel from where
+			// it does. Everything that blends then samples its neighbour.
+			g_snap_x0 = sx0 + (g_control == GPU3_CTL_U_SNAP_OFF1 ? 1 : 0);
+			g_snap_y0 = sy0; g_snap_x1 = sx1; g_snap_y1 = sy1;
+			g_sd_any = false;
+			g_stats.u_snap_created++;
+			g_stats.u_snap_texels += (uint64)(sx1 - sx0) * (uint64)(sy1 - sy0);
+			g_stats.tb_bg_copies += (s->type == GPU3_CMD_TEXT) ? 1 : 0;
+			g_stats.sb_bg_copies += (s->type == GPU3_CMD_SPRITE) ? 1 : 0;
+		}
+		else if(  s->reads  ) {
+			g_stats.u_snap_reused++;
+		}
+
+		if(  !q21_pass_open()  ) { return; }
+
+		for(  int k = 0;  k < s->count;  k++  ) { gpu3_cl_trace_note_exec( g_sseq[s->first + k] ); }
+
+		/*
+		 * The pixel probe. SIMUTRANS_GPU3_PROBE_PX=x,y prints every run that
+		 * touches one pixel, in execution order, with the snapshot in force.
+		 *
+		 * It exists because two differing pixels are not something to reason about
+		 * from a census: the ordering trace said the order was right, so what was
+		 * left was composition, and composition is a question about WHICH
+		 * background a particular draw read.
+		 */
+		if(  g_probe_px == -2
+		     ||  (g_probe_px >= 0
+		          &&  g_probe_px >= s->wx0  &&  g_probe_px < s->wx1
+		          &&  g_probe_py >= s->wy0  &&  g_probe_py < s->wy1)  ) {
+			dbg->message( "q21_px", "seq %u type %d count %d reads %d  write %d,%d..%d,%d"
+			              "  snapshot %d,%d..%d,%d",
+			              s->first_seq, s->type, s->count, (int)s->reads,
+			              s->wx0, s->wy0, s->wx1, s->wy1,
+			              g_snap_x0, g_snap_y0, g_snap_x1, g_snap_y1 );
+		}
+
+		if(  s->type == GPU3_CMD_SPRITE  ) {
+			q21_bind_pipeline( 0, s->group );
+			SDL_GPUTextureSamplerBinding b[3];
+			b[0].texture = (s->group >= 0 && g_atlas[s->group]) ? g_atlas[s->group] : g_null; b[0].sampler = g_nearest;
+			b[1].texture = g_pal;                                                             b[1].sampler = g_nearest;
+			b[2].texture = s->reads ? g_scratch : g_null;                                     b[2].sampler = g_nearest;
+			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 3 );
+
+			Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+			memset( params, 0, sizeof(params) );
+			memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+			params[16] = g_snap_x0;
+			params[17] = g_snap_y0;
+			params[18] = 1;
+			SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
+			SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
+
+			SDL_GPUBufferBinding vb;
+			SDL_zero( vb );
+			vb.buffer = g_sbuf; vb.offset = 0;
+			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
+			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			g_stats.sb_draws++; g_stats.sb_vertices += s->count * 6;
+		}
+		else if(  s->type == GPU3_CMD_TEXT  ) {
+			q21_bind_pipeline( 1, s->group );
+			SDL_GPUTextureSamplerBinding b[2];
+			b[0].texture = (s->group >= 0 && g_cov[s->group]) ? g_cov[s->group] : g_null; b[0].sampler = g_nearest;
+			b[1].texture = g_scratch;                                                     b[1].sampler = g_nearest;
+			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 2 );
+
+			Sint32 params[12];
+			memset( params, 0, sizeof(params) );
+			params[2] = ((g_control == GPU3_CTL_T_COV_SCALE16) ? 1 : 0)
+			            | ((g_control == GPU3_CTL_T_ALPHA_INV) ? 2 : 0);
+			params[8] = g_snap_x0;
+			params[9] = g_snap_y0;
+			SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
+			SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
+
+			SDL_GPUBufferBinding vb;
+			SDL_zero( vb );
+			vb.buffer = g_tbuf; vb.offset = 0;
+			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
+			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			g_stats.tb_draws++; g_stats.tb_vertices += s->count * 6;
+		}
+		else if(  s->type == GPU3_CMD_SOLID  ) {
+			q21_bind_pipeline( 2, s->group );
+			Sint32 fparams[4];
+			memset( fparams, 0, sizeof(fparams) );
+			fparams[0] = (g_control == GPU3_CTL_P_DOUBLE_CONV) ? 1 : 0;
+			SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
+			SDL_PushGPUFragmentUniformData( g_cmd, 0, fparams, sizeof(fparams) );
+
+			SDL_GPUBufferBinding vb;
+			SDL_zero( vb );
+			vb.buffer = g_vbuf; vb.offset = 0;
+			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
+			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			g_stats.pr_draws++; g_stats.pr_vertices += (long)s->count * 6;
+		}
+		else if(  s->type == GPU3_CMD_TINT  ) {
+			// The tint shader is a full-screen triangle limited by the scissor, so
+			// it is the one kind that has to touch the pass state. Setting the
+			// scissor inside a pass is legal and the pass survives it - which is
+			// the whole difference from Q17, where it cost a pass of its own.
+			const gpu3_tint_t *t = &g_tints[g_spay[s->first]];
+			q21_bind_pipeline( 3, -1 );
+			SDL_Rect sc = { t->x0, t->y0, t->x1 - t->x0, t->y1 - t->y0 };
+			SDL_SetGPUScissor( g_pass, &sc );
+
+			SDL_GPUTextureSamplerBinding b[2];
+			b[0].texture = g_null;    b[0].sampler = g_nearest;
+			b[1].texture = g_scratch; b[1].sampler = g_nearest;
+			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 2 );
+
+			Sint32 params[12];
+			memset( params, 0, sizeof(params) );
+			params[0] = (Sint32)t->colour;
+			params[1] = 1;                // MODE_TINT
+			params[8] = g_snap_x0;
+			params[9] = g_snap_y0;
+			params[10] = 2;               // blend50_t
+			SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
+			SDL_DrawGPUPrimitives( g_pass, 3, 1, 0, 0 );
+			g_stats.tint_draws++;
+
+			SDL_Rect full = { 0, 0, g_tw, g_th };
+			SDL_SetGPUScissor( g_pass, &full );
+		}
+
+		g_stats.draws++; g_stats.f_draws++; g_stats.u_draws++;
+		q21_note_writes( s );
+		g_target_loaded = true;
+	}
+
+	g_n_sched = 0;
+	g_spay_n = 0;
+	g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0;
+	t_add( &t_cl_rec, 0 );
+}
+
+
+void gpu3_report_commands()
+{
+	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) {
+		dbg->message( "q21", "command path: legacy (three batches, at most one non-empty)" );
+		return;
+	}
+	dbg->message( "q21", "command path: unified, snapshot mode %s",
+	              g_snap_mode == GPU3_SNAP_RUN ? "run" : (g_snap_mode == GPU3_SNAP_SPAN ? "span" : "full") );
+	gpu3_cl_report();
+	dbg->message( "q21", "executor: %ld runs, %ld draws, %ld passes opened, %ld broken",
+	              g_stats.u_runs, g_stats.u_draws, g_stats.u_passes, g_stats.u_pass_breaks );
+	dbg->message( "q21", "  pass breaks: snapshot %ld  legacy path %ld  frame %ld  target %ld",
+	              g_stats.u_pass_break_snapshot, g_stats.u_pass_break_legacy,
+	              g_stats.u_pass_break_frame, g_stats.u_pass_break_target );
+	dbg->message( "q21", "  pipeline switches inside a pass: %ld", g_stats.u_pipeline_switches );
+	dbg->message( "q21", "  snapshots: %ld created, %ld reused, invalidated by write %ld / bounds %ld, %llu texels",
+	              g_stats.u_snap_created, g_stats.u_snap_reused,
+	              g_stats.u_snap_inval_write, g_stats.u_snap_inval_bounds,
+	              (unsigned long long)g_stats.u_snap_texels );
+	dbg->message( "q21", "  executions %ld, schedule high-water %ld runs, barriers %ld",
+	              g_stats.u_executions, g_stats.u_sched_high_water, g_stats.u_barriers );
+}
+
+
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	gpu3_execute_pending( GPU3_CUT_FRAME );
+	q21_pass_close( 2 );
 	gpu3_flush_text( GPU3_TB_FRAME );
 	gpu3_flush_sprites( GPU3_SB_FRAME );
 	gpu3_flush_batch( GPU3_FLUSH_FRAME );
@@ -3533,6 +4395,10 @@ bool gpu3_end_frame()
 
 bool gpu3_readback(PIXVAL *out, int *w, int *h)
 {
+	// §28: a readback returns pixels, so everything logically before it has to
+	// have become pixels.
+	gpu3_execute_pending( GPU3_CUT_READBACK );
+	q21_pass_close( 2 );
 	gpu3_flush_text( GPU3_TB_SUBMIT );
 	gpu3_flush_sprites( GPU3_SB_SUBMIT );
 	gpu3_flush_batch( GPU3_FLUSH_SUBMIT );
