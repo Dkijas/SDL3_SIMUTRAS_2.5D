@@ -270,6 +270,109 @@ static long decodes = 0;
 
 
 /* ======================================================================= */
+/* Q25: the real-workload census                                           */
+/* ======================================================================= */
+
+/*
+ * Q25 §31 wants both halves of the caller question answered and refuses to let
+ * either stand in for the other: a grep says who CAN call a callback, and this
+ * says who DID, during a real game, with a count attached.
+ *
+ * The dynamic half is the return address of the caller. Nothing in common code
+ * is touched to get it - the stub already exists and already runs - and the
+ * address is turned back into a file and a line after the run with addr2line
+ * against the very binary that produced it.
+ *
+ * Everything here is off unless SIMUTRANS_Q25_CENSUS is set, and everything
+ * here only counts. It draws nothing, changes no semantics and, when the
+ * variable is unset, costs one predictable branch on a path that is already a
+ * no-op.
+ */
+#define Q25_SITES 1024
+#define Q25_MODES 1024
+
+struct q25_site_t {
+	const void *ret;
+	int   cb;
+	long  calls;
+	long  first_frame;
+};
+
+struct q25_mode_t {
+	uint64 key;
+	int    cb;
+	long   calls;
+};
+
+static q25_site_t q25_site[Q25_SITES];
+static q25_mode_t q25_mode[Q25_MODES];
+static long q25_site_overflow = 0;
+static long q25_mode_overflow = 0;
+static bool q25_census = false;
+
+/// §9 asks for the ranges too, not only the combinations.
+static long  q25_aux_calls = 0;
+static sint32 q25_aux_xmin = 0x7FFFFFFF, q25_aux_xmax = -0x7FFFFFFF;
+static sint32 q25_aux_ymin = 0x7FFFFFFF, q25_aux_ymax = -0x7FFFFFFF;
+static long  q25_aux_bad_id = 0;
+static long  q25_aux_clipped_out = 0;
+static long  q25_aux_zoom_other = 0;
+
+static inline uint32 q25_hash(uint64 k)
+{
+	k ^= k >> 33; k *= 0xFF51AFD7ED558CCDull;
+	k ^= k >> 33; k *= 0xC4CEB9FE1A85EC53ull;
+	return (uint32)(k >> 33);
+}
+
+
+static void q25_note_site(int cb, const void *ret)
+{
+	if(  !q25_census  ) { return; }
+	uint32 h = q25_hash( (uint64)(uintptr_t)ret ^ ((uint64)cb << 56) );
+	for(  int i = 0;  i < 32;  i++  ) {
+		q25_site_t &s = q25_site[ (h + i) & (Q25_SITES - 1) ];
+		if(  s.ret == ret  &&  s.cb == cb  ) { s.calls++; return; }
+		if(  s.ret == NULL  &&  s.calls == 0  ) {
+			s.ret = ret; s.cb = cb; s.calls = 1; s.first_frame = gpu3_frame_no;
+			return;
+		}
+	}
+	q25_site_overflow++;
+}
+
+
+static void q25_note_mode(int cb, uint64 key)
+{
+	if(  !q25_census  ) { return; }
+	uint32 h = q25_hash( key ^ ((uint64)cb << 56) );
+	for(  int i = 0;  i < 32;  i++  ) {
+		q25_mode_t &m = q25_mode[ (h + i) & (Q25_MODES - 1) ];
+		if(  m.calls  &&  m.key == key  &&  m.cb == cb  ) { m.calls++; return; }
+		if(  m.calls == 0  ) { m.key = key; m.cb = cb; m.calls = 1; return; }
+	}
+	q25_mode_overflow++;
+}
+
+
+/*
+ * §22/§23. The renderer refuses a second begin_frame and says so, but "it is
+ * called from several places" is not a cause and this file has exactly one
+ * call site. What is recorded here is therefore the pair of flags, not the
+ * pair of callers: `frame_open` here and `g_in_frame` there, and which of them
+ * moved without the other.
+ */
+static long q25_begin_ok = 0;         ///< begin_frame calls that returned true
+static long q25_begin_refused = 0;    ///< begin_frame calls that returned false
+static long q25_end_calls = 0;        ///< end_frame calls this file made
+static long q25_reentrant = 0;        ///< refusals while the renderer was in a frame
+static long q25_reentrant_first = -1; ///< the frame it first happened on
+static const void *q25_reentrant_ret = NULL;  ///< who called ensure_frame then
+static long q25_last_end_frame = -1;  ///< gpu3_frame_no of the last end_frame
+static long q25_last_begin_frame = -1;
+
+
+/* ======================================================================= */
 /* palette - trunk's construction, rebuilt here                            */
 /* ======================================================================= */
 
@@ -913,6 +1016,7 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	clip_rect.xx = disp_actual_width; clip_rect.yy = disp_height;
 
 	cb_silent = getenv( "SIMUTRANS_GPU3_SILENT_CALLBACKS" ) != NULL;
+	q25_census = getenv( "SIMUTRANS_Q25_CENSUS" ) != NULL;
 	gpu3_set_benchmark( getenv( "SIMUTRANS_GPU3_BENCHMARK" ) != NULL );
 
 	display_init = true;
@@ -1179,6 +1283,17 @@ static scr_rect gpu3_get_base_image_offset(image_id id)
 {
 	note( CB_get_base_image_offset );
 	if(  id >= anz_images  ) { return scr_rect(); }
+	// §19. High-risk and, unlike the two beside it, actually reached. What the
+	// caller does with the answer is the question, so the caller is recorded and
+	// every answer is logged rather than summarised: 88 lines is not a flood.
+	if(  q25_census  ) {
+		q25_note_site( CB_get_base_image_offset, __builtin_return_address( 0 ) );
+		dbg->message( "q25_gbio", "id=%u -> x=%d y=%d w=%d h=%d (img x=%d y=%d w=%d h=%d) ret=%p",
+		              id, (int)images[id].base_x, (int)images[id].base_y,
+		              (int)images[id].base_w, (int)images[id].base_h,
+		              (int)images[id].x, (int)images[id].y, (int)images[id].w, (int)images[id].h,
+		              __builtin_return_address( 0 ) );
+	}
 	return scr_rect( images[id].base_x, images[id].base_y, images[id].base_w, images[id].base_h );
 }
 
@@ -1267,7 +1382,26 @@ static void ensure_frame()
 		return;
 	}
 	if(  frame_open  ||  !gpu3_is_ready()  ) { return; }
-	if(  !gpu3_begin_frame()  ) { return; }
+	/*
+	 * §23. Both flags, read at the one moment they can disagree. `frame_open` is
+	 * false or we would not be here; if the renderer says it IS in a frame then
+	 * the two have come apart, and the frame numbers of the last begin and the
+	 * last end say which side moved.
+	 */
+	if(  q25_census  &&  gpu3_in_frame()  ) {
+		q25_reentrant++;
+		if(  q25_reentrant_first < 0  ) {
+			q25_reentrant_first = gpu3_frame_no;
+			q25_reentrant_ret = __builtin_return_address( 0 );
+		}
+		dbg->message( "q25_reentrant", "#%ld frame=%ld frame_open=0 in_frame=1"
+		              " last_begin=%ld last_end=%ld begins=%ld ends=%ld caller=%p",
+		              q25_reentrant, gpu3_frame_no, q25_last_begin_frame, q25_last_end_frame,
+		              q25_begin_ok, q25_end_calls, __builtin_return_address( 0 ) );
+	}
+	if(  !gpu3_begin_frame()  ) { q25_begin_refused++; return; }
+	q25_begin_ok++;
+	q25_last_begin_frame = gpu3_frame_no;
 	frame_open = true;
 	if(  tables_dirty  ) { gpu3_rebuild_tables(); }
 	/*
@@ -1294,7 +1428,15 @@ static void gpu3_flush_framebuffer()
 	ensure_frame();
 	if(  frame_open  ) {
 		gpu3_end_frame();
+		q25_end_calls++;
+		q25_last_end_frame = gpu3_frame_no;
 		frame_open = false;
+	}
+	// §23. The other half of the divergence: the renderer still in a frame after
+	// this file believes it closed one.
+	if(  q25_census  &&  gpu3_in_frame()  ) {
+		dbg->message( "q25_reentrant", "leak frame=%ld: flush left in_frame=1 (frame_open=%d)",
+		              gpu3_frame_no, (int)frame_open );
 	}
 	gpu3_frame_no++;
 }
@@ -2143,9 +2285,87 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
 		}
 	}
 }
-static void gpu3_draw_img_aux(const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_img_aux ); }
-static void gpu3_draw_rezoomed_img_blend(const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rezoomed_img_blend ); }
-static void gpu3_draw_rezoomed_img_alpha(const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rezoomed_img_alpha ); }
+/*
+ * Q25. Still a no-op - §32 says renderer semantics change by nothing in this
+ * phase - but no longer an anonymous one. The parameters the real game arrives
+ * with are what decides how big Q26 is, so they are counted here and nowhere
+ * else, because this is the only place they all pass through.
+ */
+static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_img_aux );
+	if(  !q25_census  ) { return; }
+	q25_note_site( CB_draw_img_aux, __builtin_return_address( 0 ) );
+
+	q25_aux_calls++;
+	if(  xp < q25_aux_xmin  ) { q25_aux_xmin = xp; }
+	if(  xp > q25_aux_xmax  ) { q25_aux_xmax = xp; }
+	if(  yp < q25_aux_ymin  ) { q25_aux_ymin = yp; }
+	if(  yp > q25_aux_ymax  ) { q25_aux_ymax = yp; }
+	if(  zoom_factor != ZOOM_NEUTRAL  ) { q25_aux_zoom_other++; }
+
+	uint8 flags = 0xFF;   // 0xFF = the id names no image
+	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
+	else { q25_aux_bad_id++; }
+
+	// clip state, as three bits: is the rect the whole screen, and does this
+	// image land outside it at all
+	const bool full_clip = clip_rect.x <= 0 && clip_rect.y <= 0
+	                       && clip_rect.xx >= disp_actual_width && clip_rect.yy >= disp_height;
+	bool outside = false;
+	if(  flags != 0xFF  ) {
+		const sint16 x0 = xp + images[n].x, y0 = yp + images[n].y;
+		outside = x0 >= clip_rect.xx || y0 >= clip_rect.yy
+		          || x0 + images[n].w <= clip_rect.x || y0 + images[n].h <= clip_rect.y;
+	}
+	if(  outside  ) { q25_aux_clipped_out++; }
+
+	const uint64 key = ((uint64)(uint8)player_nr)
+	                 | ((uint64)(daynight ? 1 : 0)   <<  8)
+	                 | ((uint64)(dirty    ? 1 : 0)   <<  9)
+	                 | ((uint64)(full_clip? 1 : 0)   << 10)
+	                 | ((uint64)(outside  ? 1 : 0)   << 11)
+	                 | ((uint64)flags                << 12)
+	                 | ((uint64)zoom_factor          << 20);
+	q25_note_mode( CB_draw_img_aux, key );
+}
+
+static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_rezoomed_img_blend );
+	if(  !q25_census  ) { return; }
+	q25_note_site( CB_draw_rezoomed_img_blend, __builtin_return_address( 0 ) );
+	uint8 flags = 0xFF;
+	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
+	// §14: only the blend modes the game actually asks for. The top bits of a
+	// FLAGGED_PIXVAL are the mode; the low bits are the colour it blends with.
+	const uint64 key = ((uint64)(colour & 0xE000u) >> 13)
+	                 | ((uint64)(uint8)player_nr   <<  8)
+	                 | ((uint64)(daynight ? 1 : 0) << 16)
+	                 | ((uint64)(dirty    ? 1 : 0) << 17)
+	                 | ((uint64)flags              << 18)
+	                 | ((uint64)(colour & 0x1FFFu) << 32);
+	q25_note_mode( CB_draw_rezoomed_img_blend, key );
+}
+
+static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_rezoomed_img_alpha );
+	if(  !q25_census  ) { return; }
+	q25_note_site( CB_draw_rezoomed_img_alpha, __builtin_return_address( 0 ) );
+	uint8 flags = 0xFF;
+	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
+	// §13: whether the alpha is a constant or a second image is the whole
+	// question, so the alphamap's presence is a bit of the key, not a range.
+	const uint64 key = ((uint64)(alpha_flags & 0xFFu))
+	                 | ((uint64)(alphamap != IMG_EMPTY ? 1 : 0) <<  8)
+	                 | ((uint64)(uint8)player_nr                <<  9)
+	                 | ((uint64)(daynight ? 1 : 0)              << 17)
+	                 | ((uint64)(dirty    ? 1 : 0)              << 18)
+	                 | ((uint64)flags                           << 19)
+	                 | ((uint64)((colour & 0xE000u) >> 13)      << 27);
+	q25_note_mode( CB_draw_rezoomed_img_alpha, key );
+}
 static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_base_img );
@@ -2174,9 +2394,18 @@ static void gpu3_draw_stretch_map(const stretch_map_t &imag, scr_rect area)
 	prim_stretch_drawn++;
 }
 
-static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect, FLAGGED_PIXVAL)
+static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect area, FLAGGED_PIXVAL colour)
 {
 	note( CB_draw_stretch_map_blend );
+	if(  q25_census  ) {
+		q25_note_site( CB_draw_stretch_map_blend, __builtin_return_address( 0 ) );
+		// §15: 576 calls could be a background nobody sees or the frame of every
+		// window on screen. The size is what tells the two apart.
+		q25_note_mode( CB_draw_stretch_map_blend,
+		               ((uint64)(colour & 0xE000u) >> 13)
+		               | ((uint64)(uint16)area.w << 16)
+		               | ((uint64)(uint16)area.h << 32) );
+	}
 	// The blended variant needs display_three_blend_row, which needs
 	// draw_base_img_blend, which is the blend path Q16b never exercised. It is
 	// UNSUPPORTED and says so rather than falling through to the unblended
@@ -3139,6 +3368,63 @@ static void gpu3_report()
 	dbg->message( "gpu3_report", "callbacks total=%d implemented=%d minimal=%d unsupported=%d"
 	              " unsupported_reached=%d silenced=%d",
 	              CB_COUNT, n_impl, n_min, n_unsup, n_unsup_hit, (int)cb_silent );
+
+	/* ------------------------------------------------------------------ */
+	/* Q25: the census                                                    */
+	/* ------------------------------------------------------------------ */
+	if(  q25_census  ) {
+		// Sites first, sorted by weight, because §12 asks for the callers that
+		// explain most of the volume and not for all of them in address order.
+		int order[Q25_SITES];
+		int n = 0;
+		for(  int i = 0;  i < Q25_SITES;  i++  ) {
+			if(  q25_site[i].calls  ) { order[n++] = i; }
+		}
+		for(  int a = 0;  a < n;  a++  ) {
+			for(  int b = a + 1;  b < n;  b++  ) {
+				if(  q25_site[order[b]].calls > q25_site[order[a]].calls  ) {
+					const int t = order[a]; order[a] = order[b]; order[b] = t;
+				}
+			}
+		}
+		for(  int k = 0;  k < n;  k++  ) {
+			const q25_site_t &st = q25_site[order[k]];
+			dbg->message( "q25_site", "%-26s ret=%p calls=%ld first_frame=%ld",
+			              cb_name[st.cb], st.ret, st.calls, st.first_frame );
+		}
+		dbg->message( "q25_site", "sites=%d overflow=%ld", n, q25_site_overflow );
+
+		int morder[Q25_MODES];
+		int m = 0;
+		for(  int i = 0;  i < Q25_MODES;  i++  ) {
+			if(  q25_mode[i].calls  ) { morder[m++] = i; }
+		}
+		for(  int a = 0;  a < m;  a++  ) {
+			for(  int b = a + 1;  b < m;  b++  ) {
+				if(  q25_mode[morder[b]].calls > q25_mode[morder[a]].calls  ) {
+					const int t = morder[a]; morder[a] = morder[b]; morder[b] = t;
+				}
+			}
+		}
+		for(  int k = 0;  k < m;  k++  ) {
+			const q25_mode_t &md = q25_mode[morder[k]];
+			dbg->message( "q25_mode", "%-26s key=%016llx calls=%ld",
+			              cb_name[md.cb], (unsigned long long)md.key, md.calls );
+		}
+		dbg->message( "q25_mode", "modes=%d overflow=%ld", m, q25_mode_overflow );
+
+		dbg->message( "q25_aux", "calls=%ld x=[%d..%d] y=[%d..%d] bad_id=%ld"
+		              " clipped_out=%ld zoom_other=%ld",
+		              q25_aux_calls,
+		              q25_aux_calls ? (int)q25_aux_xmin : 0, q25_aux_calls ? (int)q25_aux_xmax : 0,
+		              q25_aux_calls ? (int)q25_aux_ymin : 0, q25_aux_calls ? (int)q25_aux_ymax : 0,
+		              q25_aux_bad_id, q25_aux_clipped_out, q25_aux_zoom_other );
+
+		dbg->message( "q25_frame", "begin_ok=%ld begin_refused=%ld end_calls=%ld"
+		              " reentrant=%ld first_at=%ld caller=%p",
+		              q25_begin_ok, q25_begin_refused, q25_end_calls,
+		              q25_reentrant, q25_reentrant_first, q25_reentrant_ret );
+	}
 
 	const long alive = (s->textures_created - s->textures_destroyed)
 	                   + (s->pipelines_created - s->pipelines_destroyed)

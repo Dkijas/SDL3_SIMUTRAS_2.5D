@@ -2532,6 +2532,12 @@ void gpu3_report_atlas()
 /* frame                                                                      */
 /* ------------------------------------------------------------------------ */
 
+bool gpu3_in_frame()
+{
+	return g_in_frame;
+}
+
+
 bool gpu3_begin_frame()
 {
 	if(  !g_dev  ||  !g_target  ) { return false; }
