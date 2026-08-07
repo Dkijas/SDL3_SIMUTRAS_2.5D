@@ -41,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../pathes.h"
 #include "../simconst.h"
 #include "../simcolor.h"
 #include "../simdebug.h"
@@ -50,6 +51,11 @@
 #include "../descriptor/image.h"
 #include "../dataobj/environment.h"
 #include "../simloadingscreen.h"
+#include "../dataobj/translator.h"
+#include "../gui/simwin.h"
+#include "../gui/sound_frame.h"
+#include "../gui/gui_theme.h"
+#include "../simevent.h"
 
 #include "font.h"
 #include "simgraph.h"
@@ -118,28 +124,28 @@
 	GPU3_X(fit_img_to_width,            MINIMAL) \
 	GPU3_X(move_scroll_band,            UNSUPPORTED) \
 	GPU3_X(set_image_procs,             IMPLEMENTED) \
-	GPU3_X(draw_img_aligned,            UNSUPPORTED) \
+	GPU3_X(draw_img_aligned,            IMPLEMENTED) \
 	GPU3_X(draw_img_aux,                UNSUPPORTED) \
 	GPU3_X(draw_rezoomed_img_blend,     UNSUPPORTED) \
 	GPU3_X(draw_rezoomed_img_alpha,     UNSUPPORTED) \
 	GPU3_X(draw_color_img,              IMPLEMENTED) \
-	GPU3_X(draw_base_img,               UNSUPPORTED) \
+	GPU3_X(draw_base_img,               IMPLEMENTED) \
 	GPU3_X(draw_base_img_blend,         UNSUPPORTED) \
 	GPU3_X(draw_base_img_alpha,         UNSUPPORTED) \
-	GPU3_X(draw_stretch_map,            UNSUPPORTED) \
+	GPU3_X(draw_stretch_map,            IMPLEMENTED) \
 	GPU3_X(draw_stretch_map_blend,      UNSUPPORTED) \
 	GPU3_X(blend_colors,                IMPLEMENTED) \
 	GPU3_X(tint_rect,                   MINIMAL) \
 	GPU3_X(draw_rect,                   IMPLEMENTED) \
 	GPU3_X(draw_rect_clipped,           IMPLEMENTED) \
-	GPU3_X(draw_rect_colors_clipped,    UNSUPPORTED) \
-	GPU3_X(draw_rounded_rect_clipped,   UNSUPPORTED) \
-	GPU3_X(draw_vline_clipped,          UNSUPPORTED) \
+	GPU3_X(draw_rect_colors_clipped,    IMPLEMENTED) \
+	GPU3_X(draw_rounded_rect_clipped,   IMPLEMENTED) \
+	GPU3_X(draw_vline_clipped,          IMPLEMENTED) \
 	GPU3_X(flush_framebuffer,           IMPLEMENTED) \
 	GPU3_X(set_cursor_visible,          MINIMAL) \
 	GPU3_X(set_default_cursor,          MINIMAL) \
 	GPU3_X(set_show_load_cursor,        MINIMAL) \
-	GPU3_X(draw_array,                  UNSUPPORTED) \
+	GPU3_X(draw_array,                  IMPLEMENTED) \
 	GPU3_X(font_has_character,          IMPLEMENTED) \
 	GPU3_X(get_char_width,              IMPLEMENTED) \
 	GPU3_X(get_number_width,            IMPLEMENTED) \
@@ -149,19 +155,19 @@
 	GPU3_X(calc_multiline_text_size,    IMPLEMENTED) \
 	GPU3_X(calc_text_index_for_width,   IMPLEMENTED) \
 	GPU3_X(draw_text_clipped_n,         IMPLEMENTED) \
-	GPU3_X(draw_multiline_text,         UNSUPPORTED) \
-	GPU3_X(draw_text_ellipsis_shadowed, UNSUPPORTED) \
-	GPU3_X(draw_text_outlined,          UNSUPPORTED) \
-	GPU3_X(draw_text_shadowed,          UNSUPPORTED) \
+	GPU3_X(draw_multiline_text,         IMPLEMENTED) \
+	GPU3_X(draw_text_ellipsis_shadowed, IMPLEMENTED) \
+	GPU3_X(draw_text_outlined,          IMPLEMENTED) \
+	GPU3_X(draw_text_shadowed,          IMPLEMENTED) \
 	GPU3_X(draw_box3d,                  MINIMAL) \
 	GPU3_X(draw_box3d_clipped,          MINIMAL) \
-	GPU3_X(draw_textbox3d_clipped,      UNSUPPORTED) \
-	GPU3_X(draw_line,                   UNSUPPORTED) \
-	GPU3_X(draw_line_dotted,            UNSUPPORTED) \
-	GPU3_X(draw_empty_circle,           UNSUPPORTED) \
-	GPU3_X(draw_filled_circle,          UNSUPPORTED) \
-	GPU3_X(draw_bezier,                 UNSUPPORTED) \
-	GPU3_X(draw_right_triangle,         UNSUPPORTED) \
+	GPU3_X(draw_textbox3d_clipped,      IMPLEMENTED) \
+	GPU3_X(draw_line,                   IMPLEMENTED) \
+	GPU3_X(draw_line_dotted,            IMPLEMENTED) \
+	GPU3_X(draw_empty_circle,           IMPLEMENTED) \
+	GPU3_X(draw_filled_circle,          IMPLEMENTED) \
+	GPU3_X(draw_bezier,                 IMPLEMENTED) \
+	GPU3_X(draw_right_triangle,         IMPLEMENTED) \
 	GPU3_X(draw_signal_direction,       UNSUPPORTED) \
 	GPU3_X(take_screenshot,             MINIMAL) \
 	GPU3_X(set_clip_rect,               IMPLEMENTED) \
@@ -527,7 +533,7 @@ static void            gpu3_flush_framebuffer          ();
 static void            gpu3_set_cursor_visible         (bool);
 static void            gpu3_set_default_cursor         (int);
 static void            gpu3_set_show_load_cursor       (bool);
-static void            gpu3_draw_array                 (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, const PIXVAL *);
+static void            gpu3_draw_array_cb               (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, const PIXVAL *);
 static scr_coord_val   gpu3_calc_text_width_n          (const char *, size_t);
 static scr_size        gpu3_calc_multiline_text_size   (const char *);
 static size_t          gpu3_calc_text_index_for_width  (const char *, scr_coord_val);
@@ -639,7 +645,7 @@ simgraph_t g_simgraph_gpu3 = {
 	/*.set_cursor_visible          =*/ gpu3_set_cursor_visible,
 	/*.set_default_cursor          =*/ gpu3_set_default_cursor,
 	/*.set_show_load_cursor        =*/ gpu3_set_show_load_cursor,
-	/*.draw_array                  =*/ gpu3_draw_array,
+	/*.draw_array                  =*/ gpu3_draw_array_cb,
 	/*.font_has_character          =*/ gpu3_font_has_character,
 	/*.get_char_width              =*/ gpu3_get_char_width,
 	/*.get_number_width            =*/ gpu3_get_number_width,
@@ -751,16 +757,49 @@ static void gpu3_set_daynight_level(int night)
 	}
 }
 
+#define GPU3_ONE_OUT 0x7BEFu
+#define GPU3_TWO_OUT 0x39E7u
+#define GPU3_MASK_32 0x07E0F81Fu
+
+static inline PIXVAL gpu3_shr1(PIXVAL c) { return (PIXVAL)((c >> 1) & GPU3_ONE_OUT); }
+static inline PIXVAL gpu3_shr2(PIXVAL c) { return (PIXVAL)((c >> 2) & GPU3_TWO_OUT); }
+
+static PIXVAL gpu3_blend_alpha32(PIXVAL background, PIXVAL foreground, int alpha)
+{
+	const uint32 b = ((uint32)((background << 16) | background)) & GPU3_MASK_32;
+	const uint32 f = ((uint32)((foreground << 16) | foreground)) & GPU3_MASK_32;
+	const uint32 r = ((f * (uint32)alpha + (32u - (uint32)alpha) * b) >> 5) & GPU3_MASK_32;
+	return (PIXVAL)((r | (r >> 16)) & 0xFFFFu);
+}
+
+
 static PIXVAL gpu3_blend_colors(PIXVAL background, PIXVAL foreground, int percent_blend)
 {
 	note( CB_blend_colors );
-	// The same integer arithmetic the shader does, on the CPU, for the callers
-	// that only want a colour and never touch the framebuffer.
-	const uint32 alpha = (uint32)((percent_blend * 32) / 100);
-	const uint32 b = ((uint32)((background << 16) | background)) & 0x07E0F81Fu;
-	const uint32 f = ((uint32)((foreground << 16) | foreground)) & 0x07E0F81Fu;
-	const uint32 r = ((f * alpha + (32u - alpha) * b) >> 5) & 0x07E0F81Fu;
-	return (PIXVAL)((r | (r >> 16)) & 0xFFFFu);
+	/*
+	 * Q18 fixes what Q16b got wrong here, and the way it was found is the
+	 * reason the real window was worth opening.
+	 *
+	 * Q16b implemented this as the general alpha32 formula and marked it
+	 * IMPLEMENTED. trunk's display_blend_colors_alpha32 has FOUR special cases
+	 * before that formula - 0, 8, 16 and 24 - and they are not shortcuts that
+	 * agree with it. shr1(b)+shr1(f) and (b+f)>>1 disagree whenever both channel
+	 * values are odd, and 25 % and 75 % are their own formulas again.
+	 *
+	 * Nothing in Q16b or Q17 noticed, because their scenes never let the result
+	 * reach a compared pixel. sound_frame_t derives every shade of its frame,
+	 * its borders and its buttons from a 25 % blend, and the whole window came
+	 * out one bit brighter in red and green - 47 034 pixels.
+	 */
+	const int alpha = (percent_blend * 32) / 100;
+	switch(  alpha  ) {
+		case 0:  return background;
+		case 8:  return (PIXVAL)(gpu3_shr1( background ) + gpu3_shr2( background ) + gpu3_shr2( foreground ));
+		case 16: return (PIXVAL)(gpu3_shr1( background ) + gpu3_shr1( foreground ));
+		case 24: return (PIXVAL)(gpu3_shr2( background ) + gpu3_shr1( foreground ) + gpu3_shr2( foreground ));
+		case 32: return foreground;
+		default: return gpu3_blend_alpha32( background, foreground, alpha );
+	}
 }
 
 
@@ -842,6 +881,29 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	}
 	gpu3_rebuild_all_day();
 	gpu3_rebuild_tables();
+
+	/*
+	 * Q18. The font is loaded HERE, with trunk's own three-step fallback,
+	 * because simgraph16_init() does and the rest of the engine depends on the
+	 * order rather than only on the outcome.
+	 *
+	 * Leaving it out was a Q16b gap that survived Q17 without being seen. It
+	 * does not break text - the loading screen loads a font eventually - it
+	 * breaks LAYOUT: gui_theme_t::init_gui_defaults() computes gui_label_size
+	 * from LINESPACE, and LINESPACE is 1 until a font is loaded. sound_frame_t
+	 * came out 283 pixels tall on gpu3 and 356 on the software renderer, and
+	 * every widget below the first label sat two pixels high.
+	 */
+	if(  !gfx->load_font( env_t::fontname.c_str(), false )  ) {
+		env_t::fontname = dr_get_system_font();
+		if(  !gfx->load_font( env_t::fontname.c_str(), false )  ) {
+			env_t::fontname = FONT_PATH_X "cyr.bdf";
+			if(  !gfx->load_font( env_t::fontname.c_str(), false )  ) {
+				dr_fatal_notify( "No fonts found!" );
+				return false;
+			}
+		}
+	}
 
 	clip_rect.x = 0; clip_rect.y = 0;
 	clip_rect.w = disp_actual_width; clip_rect.h = disp_height;
@@ -952,6 +1014,62 @@ static long tx_clip_rejects = 0;        ///< drawn, but the scissor removed part
 static long tx_overlaps = 0;
 static long tx_missing_glyphs = 0;
 static long tx_composes = 0;
+
+/// §32 and §46 want these per family, so they are per family. A single
+/// "primitives drawn" would not say which one stopped being reached.
+static long prim_rect_requests = 0, prim_rect_drawn = 0, prim_rect_rejected = 0;
+static long prim_vline_requests = 0, prim_vline_drawn = 0;
+static long prim_line_requests = 0, prim_line_drawn = 0;
+static long prim_dotted_requests = 0, prim_dotted_drawn = 0;
+static long prim_circle_requests = 0, prim_circle_drawn = 0;
+static long prim_bezier_requests = 0, prim_bezier_drawn = 0;
+static long prim_triangle_requests = 0, prim_triangle_drawn = 0;
+static long prim_array_requests = 0, prim_array_drawn = 0;
+static long prim_stretch_requests = 0, prim_stretch_drawn = 0;
+static long prim_clip_changes = 0;
+static PIXVAL *array_buf = NULL;
+static size_t  array_cap = 0;
+
+/// §30: a family can be switched off, so the pixels it contributes can be
+/// measured by difference instead of by a rectangle drawn from memory.
+enum {
+	PRIM_OFF_RECT    = 1 << 0,
+	PRIM_OFF_LINE    = 1 << 1,
+	PRIM_OFF_ARRAY   = 1 << 2,
+	PRIM_OFF_CIRCLE  = 1 << 3,
+	PRIM_OFF_BEZIER  = 1 << 4,
+	PRIM_OFF_ROUND   = 1 << 5,
+	PRIM_OFF_BOX     = 1 << 6,
+	PRIM_OFF_TINT    = 1 << 7,
+	PRIM_OFF_TEXT    = 1 << 8,
+	PRIM_OFF_SPRITE  = 1 << 9,
+	PRIM_OFF_STRETCH = 1 << 10
+};
+
+static int prim_disabled = -1;
+
+static int prim_off()
+{
+	if(  prim_disabled < 0  ) {
+		const char *e = getenv( "SIMUTRANS_Q18_DISABLE" );
+		prim_disabled = 0;
+		if(  e  ) {
+			if(  strstr( e, "rect" )    ) { prim_disabled |= PRIM_OFF_RECT; }
+			if(  strstr( e, "line" )    ) { prim_disabled |= PRIM_OFF_LINE; }
+			if(  strstr( e, "array" )   ) { prim_disabled |= PRIM_OFF_ARRAY; }
+			if(  strstr( e, "circle" )  ) { prim_disabled |= PRIM_OFF_CIRCLE; }
+			if(  strstr( e, "bezier" )  ) { prim_disabled |= PRIM_OFF_BEZIER; }
+			if(  strstr( e, "round" )   ) { prim_disabled |= PRIM_OFF_ROUND; }
+			if(  strstr( e, "box" )     ) { prim_disabled |= PRIM_OFF_BOX; }
+			if(  strstr( e, "tint" )    ) { prim_disabled |= PRIM_OFF_TINT; }
+			if(  strstr( e, "text" )    ) { prim_disabled |= PRIM_OFF_TEXT; }
+			if(  strstr( e, "sprite" )  ) { prim_disabled |= PRIM_OFF_SPRITE; }
+			if(  strstr( e, "stretch" ) ) { prim_disabled |= PRIM_OFF_STRETCH; }
+			dbg->message( "gpu3_q18", "families disabled: %s (mask 0x%X)", e, prim_disabled );
+		}
+	}
+	return prim_disabled;
+}
 
 
 static bool gpu3_load_font(const char *fname, bool reload)
@@ -1196,6 +1314,7 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
                                 const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF_NOUSE)
 {
 	note( CB_draw_color_img );
+	if(  prim_off() & PRIM_OFF_SPRITE  ) { return; }
 	if(  n >= anz_images  ) { return; }
 	sprites_requested++;
 
@@ -1266,11 +1385,135 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 /* rectangles - the minimum a scene needs to have a background             */
 /* ======================================================================= */
 
+/* ======================================================================= */
+/* Q18: the discrete primitives                                            */
+/* ======================================================================= */
+
+/*
+ * The finding that shapes this whole phase: trunk has no vector primitives.
+ * Every drawing call in simgraph16 ends in one of two things -
+ *
+ *   display_pixel          one pixel, tested against the clip rectangle
+ *   display_fb_internal    one horizontal run of one colour, clipped first
+ *
+ * - and everything else is composition on top. draw_bezier calls draw_line 32
+ * times, draw_line writes pixels one at a time through a 16.16 fixed-point walk,
+ * draw_filled_circle emits runs from an integer Bresenham loop, and
+ * draw_rounded_rect_clipped is five plain rectangles with a hard-coded radius
+ * of two.
+ *
+ * So the GPU needs exactly one exact primitive: a solid axis-aligned rectangle.
+ * A pixel is a 1x1 rectangle. The historical algorithms are copied unchanged and
+ * emit rectangles, which makes them exact by construction rather than by
+ * argument - there is no geometry to reproduce, only arithmetic to not change.
+ */
+
+/// trunk's clip_intv. Copied because the semantics - a negative w stays
+/// negative, and the return is how far x moved - are relied on by draw_array.
+static int gpu3_clip_intv(scr_coord_val &x, scr_coord_val &w, const scr_coord_val left, const scr_coord_val right)
+{
+	scr_coord_val xx = min( x + w, right );
+	scr_coord_val xoff = left - x;
+	if(  xoff > 0  ) { x = left; }
+	else             { xoff = 0; }
+	w = xx - x;
+	return xoff;
+}
+
+static bool gpu3_clip_lr(scr_coord_val *x, scr_coord_val *w, const scr_coord_val left, const scr_coord_val right)
+{
+	gpu3_clip_intv( *x, *w, left, right );
+	return *w > 0;
+}
+
+
+/// trunk's display_fb_internal, with the store replaced by a batched rectangle.
+static void gpu3_fb_internal(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h,
+                             PIXVAL colval, scr_coord_val cL, scr_coord_val cR, scr_coord_val cT, scr_coord_val cB)
+{
+	const gpu3_control_t ctl = gpu3_control();
+	// Control 1 and 2: read w and h as inclusive end coordinates. It is the
+	// single most plausible mistake in the whole phase and it is off by exactly
+	// one column or row, everywhere.
+	if(  ctl == GPU3_CTL_P_RIGHT_INCL  )  { w += 1; }
+	if(  ctl == GPU3_CTL_P_BOTTOM_INCL  ) { h += 1; }
+	// Control 4: ignore the clip rectangle entirely.
+	if(  ctl == GPU3_CTL_P_NO_CLIP  ) { cL = 0; cR = disp_width; cT = 0; cB = disp_height; }
+
+	// Control 3: a zero-width rectangle drawn as one pixel wide. It has to be
+	// applied HERE, before the clip: trunk's clip_lr returns false for w <= 0
+	// and the rectangle never reaches the drawing layer, so a version of this
+	// control that lived further down was testing an unreachable line.
+	if(  ctl == GPU3_CTL_P_ZERO_AS_ONE  ) {
+		if(  w == 0  ) { w = 1; }
+		if(  h == 0  ) { h = 1; }
+	}
+
+	if(  prim_off() & PRIM_OFF_RECT  ) { return; }
+	prim_rect_requests++;
+
+	// Control 16: clip the origin but keep the ORIGINAL width and height - the
+	// classic mismatch between a coordinate that moved and a length that did
+	// not. The first version of this control removed a clamp further down, which
+	// a rectangle model cannot notice: there is no pointer arithmetic here to
+	// run past the end of a row, so the bug it imitated does not exist.
+	if(  ctl == GPU3_CTL_P_SPAN_OOB  ) {
+		const scr_coord_val w0 = w, h0 = h;
+		gpu3_clip_lr( &xp, &w, cL, cR );
+		gpu3_clip_lr( &yp, &h, cT, cB );
+		if(  w > 0  &&  h > 0  ) { prim_rect_drawn++; gpu3_solid_rect( xp, yp, w0, h0, colval ); }
+		else                     { prim_rect_rejected++; }
+		return;
+	}
+
+	if(  gpu3_clip_lr( &xp, &w, cL, cR )  &&  gpu3_clip_lr( &yp, &h, cT, cB )  ) {
+		prim_rect_drawn++;
+		gpu3_solid_rect( xp, yp, w, h, colval );
+	}
+	else {
+		prim_rect_rejected++;
+	}
+}
+
+
+/// trunk's display_vl_internal. Note that xp is tested, never clamped: a
+/// vertical line whose x is outside the clip disappears completely.
+static void gpu3_vl_internal(const scr_coord_val xp, scr_coord_val yp, scr_coord_val h, const PIXVAL colval,
+                             scr_coord_val cL, scr_coord_val cR, scr_coord_val cT, scr_coord_val cB)
+{
+	const gpu3_control_t ctl = gpu3_control();
+	if(  ctl == GPU3_CTL_P_BOTTOM_INCL  ) { h += 1; }
+	if(  ctl == GPU3_CTL_P_NO_CLIP  ) { cL = 0; cR = disp_width; cT = 0; cB = disp_height; }
+
+	if(  prim_off() & PRIM_OFF_RECT  ) { return; }
+	prim_vline_requests++;
+	if(  xp >= cL  &&  xp < cR  &&  gpu3_clip_lr( &yp, &h, cT, cB )  ) {
+		prim_vline_drawn++;
+		gpu3_solid_rect( xp, yp, 1, h, colval );
+	}
+}
+
+
+/// trunk's display_pixel: a 1x1 rectangle, tested against the clip and nothing
+/// more. Every line, dotted line and bezier goes through here.
+static void gpu3_pixel(scr_coord_val x, scr_coord_val y, PIXVAL color)
+{
+	const gpu3_control_t ctl = gpu3_control();
+	scr_coord_val cL = clip_rect.x, cR = clip_rect.xx, cT = clip_rect.y, cB = clip_rect.yy;
+	if(  ctl == GPU3_CTL_P_NO_CLIP  ) { cL = 0; cR = disp_width; cT = 0; cB = disp_height; }
+	if(  x >= cL  &&  x < cR  &&  y >= cT  &&  y < cB  ) {
+		gpu3_solid_rect( x, y, 1, 1, color );
+	}
+}
+
+
 static void gpu3_draw_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL color, bool)
 {
 	note( CB_draw_rect );
 	ensure_frame();
-	if(  frame_open  ) { gpu3_fill_rect( xp, yp, w, h, color ); }
+	if(  !frame_open  ) { return; }
+	// trunk: draw_rect ignores the active clip rectangle and clips to the screen.
+	gpu3_fb_internal( xp, yp, w, h, color, 0, disp_width, 0, disp_height );
 }
 
 
@@ -1279,11 +1522,356 @@ static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord
 	note( CB_draw_rect_clipped );
 	ensure_frame();
 	if(  !frame_open  ) { return; }
-	const scr_coord_val x0 = max( xp, clip_rect.x );
-	const scr_coord_val y0 = max( yp, clip_rect.y );
-	const scr_coord_val x1 = min( (scr_coord_val)(xp + w), clip_rect.xx );
-	const scr_coord_val y1 = min( (scr_coord_val)(yp + h), clip_rect.yy );
-	if(  x1 > x0  &&  y1 > y0  ) { gpu3_fill_rect( x0, y0, x1 - x0, y1 - y0, color ); }
+	gpu3_fb_internal( xp, yp, w, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+}
+
+
+static void gpu3_draw_vline_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val h, PIXVAL color, bool  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_vline_clipped );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	gpu3_vl_internal( xp, yp, h, color, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+}
+
+
+static void gpu3_draw_rect_colors_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h,
+                                          PIXVAL *colors, scr_coord_val num_colors, bool horizontal, bool  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_rect_colors_clipped );
+	ensure_frame();
+	if(  !frame_open  ||  num_colors <= 0  ) { return; }
+	// trunk divides with integer arithmetic on the RUNNING total, not by a
+	// per-band width. The two disagree whenever w is not a multiple of n.
+	if(  horizontal  ) {
+		scr_coord_val last_w = 0;
+		for(  scr_coord_val i = 0;  i < num_colors;  i++  ) {
+			const scr_coord_val next_w = (w * (1 + i)) / num_colors;
+			gpu3_fb_internal( xp + last_w, yp, next_w - last_w, h, colors[i],
+			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+			last_w = next_w;
+		}
+	}
+	else {
+		scr_coord_val last_h = 0;
+		for(  scr_coord_val i = 0;  i < num_colors;  i++  ) {
+			const scr_coord_val next_h = (h * (1 + i)) / num_colors;
+			gpu3_fb_internal( xp, yp + last_h, w, next_h - last_h, colors[i],
+			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+			last_h = next_h;
+		}
+	}
+}
+
+
+static void gpu3_draw_rounded_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL color, bool dirty)
+{
+	note( CB_draw_rounded_rect_clipped );
+	if(  prim_off() & PRIM_OFF_ROUND  ) { return; }
+	// trunk: five rectangles and a radius hard-coded to two. There is no radius
+	// parameter, no corner table and nothing to approximate. Control 19 invents
+	// a radius from the size, which is what a "generalised" version would do.
+	if(  gpu3_control() == GPU3_CTL_P_ROUND_RADIUS  ) {
+		const scr_coord_val r = min( w, h ) / 3;
+		gpu3_draw_rect_clipped( xp + r, yp, w - 2 * r, h, color, dirty  CLIP_NUM_DEFAULT );
+		gpu3_draw_rect_clipped( xp, yp + r, r, h - 2 * r, color, dirty  CLIP_NUM_DEFAULT );
+		gpu3_draw_rect_clipped( xp + w - r, yp + r, r, h - 2 * r, color, dirty  CLIP_NUM_DEFAULT );
+		return;
+	}
+	gpu3_draw_rect_clipped( xp + 2,     yp,     w - 4, h,     color, dirty  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xp,         yp + 2, 1,     h - 4, color, dirty  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xp + 1,     yp + 1, 1,     h - 2, color, dirty  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xp + w - 1, yp + 2, 1,     h - 4, color, dirty  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xp + w - 2, yp + 1, 1,     h - 2, color, dirty  CLIP_NUM_DEFAULT );
+}
+
+
+static void gpu3_draw_line(scr_coord_val x, scr_coord_val y, scr_coord_val xx, scr_coord_val yy, PIXVAL colval)
+{
+	note( CB_draw_line );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_LINE  ) { return; }
+	prim_line_requests++;
+
+	const gpu3_control_t ctl = gpu3_control();
+	const int dx = xx - x;
+	const int dy = yy - y;
+
+	int steps = (abs( dx ) > abs( dy ) ? abs( dx ) : abs( dy ));
+	if(  steps == 0  ) { steps = 1; }
+
+	// Control 8: make the walk depend on which end is first, by starting from
+	// the other one. A correct line is symmetric under swapping its endpoints
+	// only because trunk's steps count and fixed-point increment are.
+	if(  ctl == GPU3_CTL_P_LINE_ASYM  &&  (xx < x  ||  yy < y)  ) {
+		const scr_coord_val tx = x, ty = y;
+		x = xx; y = yy; xx = tx; yy = ty;
+	}
+
+	const sint64 xs = ((sint64)(xx - x) << 16) / steps;
+	const sint64 ys = ((sint64)(yy - y) << 16) / steps;
+
+	sint64 xp = (sint64)x << 16;
+	sint64 yp = (sint64)y << 16;
+
+	// Controls 6 and 7: drop an endpoint. trunk's loop is i = 0 .. steps
+	// INCLUSIVE, so both ends are drawn - a fencepost the GPU has no opinion on.
+	const int i0 = (ctl == GPU3_CTL_P_NO_FIRST) ? 1 : 0;
+	const int i1 = (ctl == GPU3_CTL_P_NO_LAST) ? steps - 1 : steps;
+
+	for(  int i = 0;  i <= steps;  i++  ) {
+		if(  i >= i0  &&  i <= i1  ) {
+			if(  ctl == GPU3_CTL_P_FLOAT_ROUND  ) {
+				// Control 9: float arithmetic with rounding. It agrees with the
+				// fixed point most of the time, which is what makes it worth a
+				// control rather than an assumption.
+				const double fx = (double)x + (double)(xx - x) * i / steps;
+				const double fy = (double)y + (double)(yy - y) * i / steps;
+				gpu3_pixel( (scr_coord_val)(fx + 0.5), (scr_coord_val)(fy + 0.5), colval );
+			}
+			else {
+				gpu3_pixel( (scr_coord_val)(xp >> 16), (scr_coord_val)(yp >> 16), colval );
+			}
+		}
+		xp += xs;
+		yp += ys;
+	}
+	prim_line_drawn++;
+}
+
+
+static void gpu3_draw_line_dotted(scr_coord_val x, scr_coord_val y, scr_coord_val xx, scr_coord_val yy,
+                                  scr_coord_val draw, scr_coord_val dontDraw, PIXVAL colval)
+{
+	note( CB_draw_line_dotted );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_LINE  ) { return; }
+	prim_dotted_requests++;
+
+	const gpu3_control_t ctl = gpu3_control();
+	int counter = 0;
+	bool mustDraw = true;
+
+	const int dx = xx - x;
+	const int dy = yy - y;
+	int steps = (abs( dx ) > abs( dy ) ? abs( dx ) : abs( dy ));
+	if(  steps == 0  ) { steps = 1; }
+
+	const sint64 xs = ((sint64)dx << 16) / steps;
+	const sint64 ys = ((sint64)dy << 16) / steps;
+	sint64 xp = (sint64)x << 16;
+	sint64 yp = (sint64)y << 16;
+
+	for(  int i = 0;  i <= steps;  i++  ) {
+		counter++;
+		if(  mustDraw  ) {
+			if(  counter == draw  ) { mustDraw = !mustDraw; counter = 0; }
+		}
+		if(  !mustDraw  ) {
+			if(  counter == dontDraw  ) { mustDraw = !mustDraw; counter = 0; }
+		}
+
+		if(  mustDraw  ) {
+			const scr_coord_val px = (scr_coord_val)(xp >> 16);
+			const scr_coord_val py = (scr_coord_val)(yp >> 16);
+			// Control 5: restart the pattern where the clip cuts. The phase is a
+			// property of the LINE, not of what is visible of it - trunk advances
+			// the counter for every step whether the pixel lands or not.
+			if(  ctl == GPU3_CTL_P_DOT_RESTART
+			     &&  (px < clip_rect.x  ||  px >= clip_rect.xx  ||  py < clip_rect.y  ||  py >= clip_rect.yy)  ) {
+				counter = 0;
+				mustDraw = true;
+			}
+			gpu3_pixel( px, py, colval );
+		}
+		xp += xs;
+		yp += ys;
+	}
+	prim_dotted_drawn++;
+}
+
+
+static void gpu3_draw_filled_circle(scr_coord_val x0, scr_coord_val y0, int radius, const PIXVAL colval)
+{
+	note( CB_draw_filled_circle );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_CIRCLE  ) { return; }
+	prim_circle_requests++;
+
+	// Control 17: a smoothed circle - a distance test per pixel instead of the
+	// integer Bresenham loop. It looks better and it is not what trunk draws.
+	if(  gpu3_control() == GPU3_CTL_P_CIRCLE_SMOOTH  ) {
+		for(  int dy = -radius;  dy <= radius;  dy++  ) {
+			const int wdt = (int)(sqrt( (double)(radius * radius - dy * dy) ) + 0.5);
+			gpu3_fb_internal( x0 - wdt, y0 + dy, 2 * wdt + 1, 1, colval,
+			                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+		}
+		prim_circle_drawn++;
+		return;
+	}
+
+	int f = 1 - radius;
+	int ddF_x = 1;
+	int ddF_y = -2 * radius;
+	int x = 0;
+	int y = radius;
+
+	gpu3_fb_internal( x0 - radius, y0, radius + radius + 1, 1, colval,
+	                  clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+	gpu3_pixel( x0, y0 + radius, colval );
+	gpu3_pixel( x0, y0 - radius, colval );
+	gpu3_pixel( x0 + radius, y0, colval );
+	gpu3_pixel( x0 - radius, y0, colval );
+
+	while(  x < y  ) {
+		if(  f >= 0  ) { y--; ddF_y += 2; f += ddF_y; }
+		x++;
+		ddF_x += 2;
+		f += ddF_x;
+		gpu3_fb_internal( x0 - x, y0 + y, x + x, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+		gpu3_fb_internal( x0 - x, y0 - y, x + x, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+		gpu3_fb_internal( x0 - y, y0 + x, y + y, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+		gpu3_fb_internal( x0 - y, y0 - x, y + y, 1, colval, clip_rect.x, clip_rect.xx, clip_rect.y, clip_rect.yy );
+	}
+	prim_circle_drawn++;
+}
+
+
+static void gpu3_draw_empty_circle(scr_coord_val x0, scr_coord_val y0, int radius, const PIXVAL colval)
+{
+	note( CB_draw_empty_circle );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_CIRCLE  ) { return; }
+	prim_circle_requests++;
+
+	int f = 1 - radius;
+	int ddF_x = 1;
+	int ddF_y = -2 * radius;
+	int x = 0;
+	int y = radius;
+
+	gpu3_pixel( x0, y0 + radius, colval );
+	gpu3_pixel( x0, y0 - radius, colval );
+	gpu3_pixel( x0 + radius, y0, colval );
+	gpu3_pixel( x0 - radius, y0, colval );
+
+	while(  x < y  ) {
+		if(  f >= 0  ) { y--; ddF_y += 2; f += ddF_y; }
+		x++;
+		ddF_x += 2;
+		f += ddF_x;
+		gpu3_pixel( x0 + x, y0 + y, colval );
+		gpu3_pixel( x0 - x, y0 + y, colval );
+		gpu3_pixel( x0 + x, y0 - y, colval );
+		gpu3_pixel( x0 - x, y0 - y, colval );
+		gpu3_pixel( x0 + y, y0 + x, colval );
+		gpu3_pixel( x0 - y, y0 + x, colval );
+		gpu3_pixel( x0 + y, y0 - x, colval );
+		gpu3_pixel( x0 - y, y0 - x, colval );
+	}
+	prim_circle_drawn++;
+}
+
+
+static void gpu3_draw_bezier(scr_coord_val Ax, scr_coord_val Ay, scr_coord_val Bx, scr_coord_val By,
+                             scr_coord_val ADx, scr_coord_val ADy, scr_coord_val BDx, scr_coord_val BDy,
+                             const PIXVAL colore, scr_coord_val draw, scr_coord_val dontDraw)
+{
+	note( CB_draw_bezier );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_BEZIER  ) { return; }
+	prim_bezier_requests++;
+
+	const scr_coord_val Cx = Ax + ADx, Cy = Ay + ADy;
+	const scr_coord_val Dx = Bx + BDx, Dy = By + BDy;
+
+	// trunk cycles a from 1 to 32 with b = 32 - a and divides by 32^3 with a
+	// >>15. It is not a float tessellation and the step count is not a quality
+	// setting: control 18 changes it to 16 and the curve moves.
+	const sint32 STEPS = (gpu3_control() == GPU3_CTL_P_BEZIER_STEPS) ? 16 : 32;
+	const sint32 SHIFT = (STEPS == 32) ? 15 : 12;
+
+	sint32 rx = Ax * STEPS * STEPS * STEPS;
+	sint32 ry = Ay * STEPS * STEPS * STEPS;
+
+	for(  sint32 a = 1;  a <= STEPS;  a++  ) {
+		const sint32 b = STEPS - a;
+		const sint32 oldx = rx;
+		const sint32 oldy = ry;
+		rx = Ax*b*b*b + 3*Cx*b*b*a + 3*Dx*b*a*a + Bx*a*a*a;
+		ry = Ay*b*b*b + 3*Cy*b*b*a + 3*Dy*b*a*a + By*a*a*a;
+
+		if(  !draw  &&  !dontDraw  ) {
+			gpu3_draw_line( rx >> SHIFT, ry >> SHIFT, oldx >> SHIFT, oldy >> SHIFT, colore );
+		}
+		else {
+			gpu3_draw_line_dotted( rx >> SHIFT, ry >> SHIFT, oldx >> SHIFT, oldy >> SHIFT, draw, dontDraw, colore );
+		}
+	}
+	prim_bezier_drawn++;
+}
+
+
+static void gpu3_draw_right_triangle(scr_coord_val x, scr_coord_val y, scr_coord_val height, const PIXVAL colval, const bool)
+{
+	note( CB_draw_right_triangle );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_LINE  ) { return; }
+	prim_triangle_requests++;
+	// trunk uses the UNCLIPPED vertical line here, so this triangle is clipped
+	// to the screen and not to the active clip rectangle.
+	y += (height / 2);
+	while(  height > 0  ) {
+		gpu3_vl_internal( x, y - (height / 2), height, colval, 0, disp_width, 0, disp_height );
+		x++;
+		height -= 2;
+	}
+	prim_triangle_drawn++;
+}
+
+
+static void gpu3_draw_array_cb(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, const PIXVAL *arr)
+{
+	note( CB_draw_array );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_ARRAY  ) { return; }
+	prim_array_requests++;
+
+	// trunk's own walk, quirk included: the source pointer is advanced only when
+	// the clipped coordinate landed exactly on the clip edge. That is not what a
+	// general "offset the source by how far we moved" would do, and reproducing
+	// the general version instead would be wrong for a block that starts inside
+	// the clip and runs past its far edge.
+	const int arr_w = w;
+	const scr_coord_val xoff = gpu3_clip_intv( xp, w, clip_rect.x, clip_rect.xx );
+	const scr_coord_val yoff = gpu3_clip_intv( yp, h, clip_rect.y, clip_rect.yy );
+	if(  w > 0  &&  h > 0  ) {
+		const PIXVAL *src = arr;
+		if(  xp == clip_rect.x  ) { src += xoff; }
+		if(  yp == clip_rect.y  ) { src += yoff * arr_w; }
+
+		// The block the GPU gets must be contiguous, so the rows are compacted
+		// here. Nothing about the values changes.
+		if(  (size_t)w * (size_t)h > array_cap  ) {
+			array_cap = (size_t)w * (size_t)h;
+			array_buf = REALLOC( array_buf, PIXVAL, array_cap );
+		}
+		for(  scr_coord_val row = 0;  row < h;  row++  ) {
+			memcpy( array_buf + (size_t)row * w, src + (size_t)row * arr_w, (size_t)w * sizeof(PIXVAL) );
+		}
+		gpu3_draw_array( xp, yp, w, h, array_buf );
+		prim_array_drawn++;
+	}
+	else if(  gpu3_control() == GPU3_CTL_P_EMPTY_ARRAY  ) {
+		gpu3_draw_array( xp, yp, w, h, arr );
+	}
 }
 
 
@@ -1294,6 +1882,12 @@ static void gpu3_draw_rect_clipped(scr_coord_val xp, scr_coord_val yp, scr_coord
 static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w, scr_coord_val h  CLIP_NUM_DEF_NOUSE, bool fit)
 {
 	note( CB_set_clip_rect );
+	// Q18: the batch goes out before the clip moves. Every rectangle in it was
+	// already clipped on the CPU, so this is not needed for correctness - but a
+	// batch that spans a clip change is a batch nobody can reason about, and
+	// draw_stretch_map changes the clip in the middle of drawing a window.
+	prim_clip_changes++;
+	gpu3_flush_batch( GPU3_FLUSH_CLIP );
 	if(  !fit  ) {
 		clip_rect.x = max( 0, x );
 		clip_rect.y = max( 0, y );
@@ -1329,6 +1923,8 @@ static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val 
 static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
 {
 	note( CB_swap_clip_rect );
+	prim_clip_changes++;
+	gpu3_flush_batch( GPU3_FLUSH_CLIP );
 	if(  clip_sp > 0  ) {
 		const clip_dimension t = clip_rect;
 		clip_rect = clip_stack[clip_sp - 1];
@@ -1339,6 +1935,8 @@ static void gpu3_swap_clip_rect(CLIP_NUM_DEF_NOUSE0)
 static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
 {
 	note( CB_pop_clip_rect );
+	prim_clip_changes++;
+	gpu3_flush_batch( GPU3_FLUSH_CLIP );
 	if(  clip_sp > 0  ) { clip_rect = clip_stack[--clip_sp]; }
 }
 
@@ -1356,15 +1954,150 @@ static void gpu3_pop_clip_rect(CLIP_NUM_DEF_NOUSE0)
  */
 
 static void gpu3_move_scroll_band(scr_coord_val, scr_coord_val, scr_coord_val) { note( CB_move_scroll_band ); }
-static void gpu3_draw_img_aligned(const image_id, scr_rect, int, const bool) { note( CB_draw_img_aligned ); }
+/*
+ * Q18. The three image callbacks a real window reaches are not new rendering:
+ * every one of them is arithmetic plus draw_color_img, which Q16b already
+ * validated to the bit. Copied from trunk literally, because the arithmetic is
+ * the whole content and "tidying" it is how an off-by-one gets in.
+ */
+static void gpu3_draw_img_aligned(const image_id n, scr_rect area, int align, const bool dirty)
+{
+	note( CB_draw_img_aligned );
+	if(  n >= anz_images  ) { return; }
+	scr_coord_val x = area.x;
+	if(  (align & ALIGN_RIGHT) == ALIGN_CENTER_H  ) {
+		x -= images[n].x;
+		x += (area.w - images[n].w) / 2;
+	}
+	else if(  (align & ALIGN_RIGHT) == ALIGN_RIGHT  ) {
+		x = area.get_right() - images[n].x - images[n].w;
+	}
+
+	scr_coord_val y = area.y;
+	if(  (align & ALIGN_BOTTOM) == ALIGN_CENTER_V  ) {
+		y -= images[n].y;
+		y += (area.h - images[n].h) / 2;
+	}
+	else if(  (align & ALIGN_BOTTOM) == ALIGN_BOTTOM  ) {
+		y = area.get_bottom() - images[n].y - images[n].h;
+	}
+	gfx->draw_color_img( n, x, y, 0, false, dirty  CLIP_NUM_DEFAULT );
+}
+
+
+static scr_coord_val gpu3_img_height(image_id i) { return (i == IMG_EMPTY  ||  i >= anz_images) ? 0 : images[i].h; }
+static scr_coord_val gpu3_img_width(image_id i)  { return (i == IMG_EMPTY  ||  i >= anz_images) ? 0 : images[i].w; }
+
+
+/// trunk's display_three_image_row. It changes the clip rectangle in the middle
+/// of drawing, which is why the batch has to be emitted whenever the clip moves.
+static void gpu3_three_image_row(image_id i1, image_id i2, image_id i3, scr_rect row)
+{
+	if(  i1 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i1 );
+		gfx->draw_color_img( i1, row.x, row.y, 0, false, true  CLIP_NUM_DEFAULT );
+		row.x += w;
+		row.w -= w;
+	}
+	if(  i3 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i3 );
+		gfx->draw_color_img( i3, row.get_right() - w, row.y, 0, false, true  CLIP_NUM_DEFAULT );
+		row.w -= w;
+	}
+	if(  i2 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i2 );
+		if(  w <= 0  ) { return; }
+		while(  w <= row.w  ) {
+			gfx->draw_color_img( i2, row.x, row.y, 0, false, true  CLIP_NUM_DEFAULT );
+			row.x += w;
+			row.w -= w;
+		}
+		if(  row.w > 0  ) {
+			const clip_dimension cl = clip_rect;
+			gpu3_set_clip_rect( cl.x, cl.y, max( 0, min( row.get_right(), cl.xx ) - cl.x ), cl.h  CLIP_NUM_DEFAULT, false );
+			gfx->draw_color_img( i2, row.x, row.y, 0, false, true  CLIP_NUM_DEFAULT );
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
+		}
+	}
+}
+
+
+static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
+{
+	const scr_coord_val h_top    = max( max( gpu3_img_height( imag[0][0] ), gpu3_img_height( imag[1][0] ) ), gpu3_img_height( imag[2][0] ) );
+	const scr_coord_val h_middle = max( max( gpu3_img_height( imag[0][1] ), gpu3_img_height( imag[1][1] ) ), gpu3_img_height( imag[2][1] ) );
+	const scr_coord_val h_bottom = max( max( gpu3_img_height( imag[0][2] ), gpu3_img_height( imag[1][2] ) ), gpu3_img_height( imag[2][2] ) );
+
+	if(  imag[0][1] == IMG_EMPTY  &&  imag[1][1] == IMG_EMPTY  &&  imag[2][1] == IMG_EMPTY  ) {
+		const scr_coord_val h = max( h_top, gpu3_img_height( imag[1][1] ) );
+		area.y += (area.h - h) / 2;
+	}
+	if(  imag[1][0] == IMG_EMPTY  &&  imag[1][1] == IMG_EMPTY  &&  imag[1][2] == IMG_EMPTY  ) {
+		const scr_coord_val w_left = max( max( gpu3_img_width( imag[0][0] ), gpu3_img_width( imag[0][1] ) ), gpu3_img_width( imag[0][2] ) );
+		area.x += (area.w - w_left) / 2;
+	}
+
+	gpu3_three_image_row( imag[0][0], imag[1][0], imag[2][0], area );
+
+	if(  h_bottom > 0  ) {
+		const scr_rect row( area.x, area.y + area.h - h_bottom, area.w, h_bottom );
+		gpu3_three_image_row( imag[0][2], imag[1][2], imag[2][2], row );
+	}
+
+	if(  h_middle > 0  ) {
+		scr_rect row( area.x, area.y + h_top, area.w, area.h - h_top - h_bottom );
+		while(  h_middle <= row.h  ) {
+			gpu3_three_image_row( imag[0][1], imag[1][1], imag[2][1], row );
+			row.y += h_middle;
+			row.h -= h_middle;
+		}
+		if(  row.h > 0  ) {
+			const clip_dimension cl = clip_rect;
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, max( 0, min( row.get_bottom(), cl.yy ) - cl.y )  CLIP_NUM_DEFAULT, false );
+			gpu3_three_image_row( imag[0][1], imag[1][1], imag[2][1], row );
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
+		}
+	}
+}
 static void gpu3_draw_img_aux(const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_img_aux ); }
 static void gpu3_draw_rezoomed_img_blend(const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rezoomed_img_blend ); }
 static void gpu3_draw_rezoomed_img_alpha(const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rezoomed_img_alpha ); }
-static void gpu3_draw_base_img(const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img ); }
+static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_base_img );
+	// trunk: when the tile raster width equals the base tile raster width - which
+	// is what zoom 1/1 means, and Q18 refuses any other zoom exactly as Q16b did
+	// - this IS draw_color_img. The other branch draws the unzoomed image at a
+	// zoomed target, and this route never reaches it.
+	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
+		gfx->draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_DEFAULT );
+		return;
+	}
+	dbg->error( "gpu3_draw_base_img", "tile raster %d != base %d: the unzoomed path is not"
+	                                  " implemented and is refused rather than approximated",
+	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+}
 static void gpu3_draw_base_img_blend(const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img_blend ); }
 static void gpu3_draw_base_img_alpha(const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img_alpha ); }
-static void gpu3_draw_stretch_map(const stretch_map_t &, scr_rect) { note( CB_draw_stretch_map ); }
-static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect, FLAGGED_PIXVAL) { note( CB_draw_stretch_map_blend ); }
+static void gpu3_draw_stretch_map(const stretch_map_t &imag, scr_rect area)
+{
+	note( CB_draw_stretch_map );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_STRETCH  ) { return; }
+	prim_stretch_requests++;
+	gpu3_img_stretch_intern( imag, area );
+	prim_stretch_drawn++;
+}
+
+static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect, FLAGGED_PIXVAL)
+{
+	note( CB_draw_stretch_map_blend );
+	// The blended variant needs display_three_blend_row, which needs
+	// draw_base_img_blend, which is the blend path Q16b never exercised. It is
+	// UNSUPPORTED and says so rather than falling through to the unblended
+	// version, which would look almost right.
+}
 /*
  * Q17, §19: MINIMAL SUPPORT. The loading screen darkens the whole screen before
  * it draws anything, so without this there is no background for the text to be
@@ -1380,6 +2113,7 @@ static void gpu3_tint_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, 
                            PIXVAL colval, int percent_blend)
 {
 	note( CB_tint_rect );
+	if(  prim_off() & PRIM_OFF_TINT  ) { return; }
 	ensure_frame();
 	if(  !frame_open  ) { return; }
 
@@ -1394,10 +2128,6 @@ static void gpu3_tint_rect(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, 
 	gpu3_draw_tint( xp, yp, w, h, colval, 2,
 	                clip_rect.x, clip_rect.y, clip_rect.xx, clip_rect.yy );
 }
-static void gpu3_draw_rect_colors_clipped(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL*, scr_coord_val, bool, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_rect_colors_clipped ); }
-static void gpu3_draw_rounded_rect_clipped(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool) { note( CB_draw_rounded_rect_clipped ); }
-static void gpu3_draw_vline_clipped(scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_vline_clipped ); }
-static void gpu3_draw_array(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, const PIXVAL *) { note( CB_draw_array ); }
 
 static void gpu3_set_cursor_visible(bool) { note( CB_set_cursor_visible ); }
 static void gpu3_set_default_cursor(int) { note( CB_set_default_cursor ); }
@@ -1771,6 +2501,7 @@ static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, 
 {
 	note( CB_draw_text_clipped_n );
 	tx_strings_requested++;
+	if(  prim_off() & PRIM_OFF_TEXT  ) { return 0; }
 	if(  !txt  ||  !gpu3_font.is_loaded()  ) { return 0; }
 	ensure_frame();
 	if(  !frame_open  ) { return 0; }
@@ -1878,10 +2609,86 @@ static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, 
 	tx_strings_drawn++;
 	return run.advance;
 }
-static scr_coord_val gpu3_draw_multiline_text(scr_coord_val, scr_coord_val, const char *, PIXVAL) { note( CB_draw_multiline_text ); return 0; }
-static void gpu3_draw_text_ellipsis_shadowed(scr_rect, const char *, int, PIXVAL, bool, bool, PIXVAL) { note( CB_draw_text_ellipsis_shadowed ); }
-static void gpu3_draw_text_outlined(scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, const char *, int) { note( CB_draw_text_outlined ); }
-static void gpu3_draw_text_shadowed(scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, const char *, int) { note( CB_draw_text_shadowed ); }
+/*
+ * Q18. The four compound text callbacks. Q17 left them unsupported on purpose -
+ * §8 said not to implement callbacks in advance - and the sound_frame_t census
+ * reaches two of them. In trunk each is three or four draw_text_clipped_n calls
+ * and nothing else, so they are copied literally and inherit Q17's exactness
+ * without adding a single new pixel rule.
+ */
+static scr_coord_val gpu3_draw_multiline_text(scr_coord_val x, scr_coord_val y, const char *buf, PIXVAL color)
+{
+	note( CB_draw_multiline_text );
+	scr_coord_val max_px_len = 0;
+	if(  buf != NULL  &&  *buf != '\0'  ) {
+		const char *next;
+		do {
+			next = strchr( buf, '\n' );
+			const scr_coord_val px_len = gpu3_draw_text_clipped_n(
+				x, y, buf, ALIGN_LEFT | DT_CLIP, color, true,
+				next != NULL ? (int)(size_t)(next - buf) : -1  CLIP_NUM_DEFAULT );
+			if(  px_len > max_px_len  ) { max_px_len = px_len; }
+			y += LINESPACE;
+		} while(  (void)(buf = (next ? next + 1 : NULL)), buf != NULL  );
+	}
+	return max_px_len;
+}
+
+static void gpu3_draw_text_ellipsis_shadowed(scr_rect r, const char *text, int align, const PIXVAL color,
+                                             const bool dirty, bool shadowed, PIXVAL shadow_color)
+{
+	note( CB_draw_text_ellipsis_shadowed );
+	const scr_coord_val ellipsis_width = translator::get_lang()->ellipsis_width;
+	const scr_coord_val max_screen_width = r.w;
+	size_t max_idx = 0;
+
+	unsigned char byte_length = 0;
+	unsigned char pixel_width = 0;
+	scr_coord_val current_offset = 0;
+
+	if(  align & ALIGN_CENTER_H  ) { r.x += (r.w - gpu3_calc_text_width_n( text, 0x7FFF )) / 2; }
+	else if(  align & ALIGN_RIGHT  ) { r.x += r.w - gpu3_calc_text_width_n( text, 0x7FFF ); }
+
+	const char *tmp_text = text;
+	while(  gpu3_get_next_char_with_metrics( tmp_text, byte_length, pixel_width )
+	        &&  max_screen_width > (current_offset + ellipsis_width + pixel_width)  ) {
+		current_offset += pixel_width;
+		max_idx += byte_length;
+	}
+	scr_coord_val w = 0;
+	if(  gpu3_calc_text_width_n( text, 0x7FFF ) > max_screen_width  ) {
+		if(  shadowed  ) {
+			gpu3_draw_text_clipped_n( r.x + 1, r.y + 1, text, ALIGN_LEFT | DT_CLIP, shadow_color, dirty, (sint32)max_idx  CLIP_NUM_DEFAULT );
+		}
+		w += gpu3_draw_text_clipped_n( r.x, r.y, text, ALIGN_LEFT | DT_CLIP, color, dirty, (sint32)max_idx  CLIP_NUM_DEFAULT );
+		if(  shadowed  ) {
+			gpu3_draw_text_clipped_n( r.x + w + 1, r.y + 1, translator::translate( "..." ), ALIGN_LEFT | DT_CLIP, shadow_color, dirty, -1  CLIP_NUM_DEFAULT );
+		}
+		gpu3_draw_text_clipped_n( r.x + w, r.y, translator::translate( "..." ), ALIGN_LEFT | DT_CLIP, color, dirty, -1  CLIP_NUM_DEFAULT );
+		return;
+	}
+	if(  shadowed  ) {
+		gpu3_draw_text_clipped_n( r.x + 1, r.y + 1, text, ALIGN_LEFT | DT_CLIP, shadow_color, dirty, -1  CLIP_NUM_DEFAULT );
+	}
+	gpu3_draw_text_clipped_n( r.x, r.y, text, ALIGN_LEFT | DT_CLIP, color, dirty, -1  CLIP_NUM_DEFAULT );
+}
+
+static void gpu3_draw_text_outlined(scr_coord_val xpos, scr_coord_val ypos, PIXVAL text_color, PIXVAL shadow_color, const char *text, int dirty)
+{
+	note( CB_draw_text_outlined );
+	const int flags = ALIGN_LEFT | DT_CLIP;
+	gpu3_draw_text_clipped_n( xpos - 1, ypos,     text, (control_alignment_t)flags, shadow_color, dirty != 0, -1  CLIP_NUM_DEFAULT );
+	gpu3_draw_text_clipped_n( xpos + 1, ypos + 2, text, (control_alignment_t)flags, shadow_color, dirty != 0, -1  CLIP_NUM_DEFAULT );
+	gpu3_draw_text_clipped_n( xpos,     ypos + 1, text, (control_alignment_t)flags, text_color,   dirty != 0, -1  CLIP_NUM_DEFAULT );
+}
+
+static void gpu3_draw_text_shadowed(scr_coord_val xpos, scr_coord_val ypos, PIXVAL text_color, PIXVAL shadow_color, const char *text, int dirty)
+{
+	note( CB_draw_text_shadowed );
+	const int flags = ALIGN_LEFT | DT_CLIP;
+	gpu3_draw_text_clipped_n( xpos + 1, ypos + 1 + (12 - LINESPACE) / 2, text, (control_alignment_t)flags, shadow_color, dirty != 0, -1  CLIP_NUM_DEFAULT );
+	gpu3_draw_text_clipped_n( xpos,     ypos     + (12 - LINESPACE) / 2, text, (control_alignment_t)flags, text_color,   dirty != 0, -1  CLIP_NUM_DEFAULT );
+}
 /*
  * Q17, §19: MINIMAL SUPPORT. The loading screen draws two of these around the
  * progress bar, so without them the text sits on nothing. trunk's version is
@@ -1895,6 +2702,7 @@ static void gpu3_draw_box3d(scr_coord_val x1, scr_coord_val y1, scr_coord_val w,
                             PIXVAL tl_color, PIXVAL rd_color, bool dirty)
 {
 	note( CB_draw_box3d );
+	if(  prim_off() & PRIM_OFF_BOX  ) { return; }
 	gpu3_draw_rect( x1, y1,         w, 1, tl_color, dirty );
 	gpu3_draw_rect( x1, y1 + h - 1, w, 1, rd_color, dirty );
 
@@ -1907,6 +2715,7 @@ static void gpu3_draw_box3d_clipped(scr_coord_val x1, scr_coord_val y1, scr_coor
                                     PIXVAL tl_color, PIXVAL rd_color)
 {
 	note( CB_draw_box3d_clipped );
+	if(  prim_off() & PRIM_OFF_BOX  ) { return; }
 	gpu3_draw_rect_clipped( x1, y1,         w, 1, tl_color, true  CLIP_NUM_DEFAULT );
 	gpu3_draw_rect_clipped( x1, y1 + h - 1, w, 1, rd_color, true  CLIP_NUM_DEFAULT );
 
@@ -1914,13 +2723,26 @@ static void gpu3_draw_box3d_clipped(scr_coord_val x1, scr_coord_val y1, scr_coor
 	gpu3_draw_rect_clipped( x1,         y1 + 1, 1, h, tl_color, true  CLIP_NUM_DEFAULT );
 	gpu3_draw_rect_clipped( x1 + w - 1, y1 + 1, 1, h, rd_color, true  CLIP_NUM_DEFAULT );
 }
-static void gpu3_draw_textbox3d_clipped(scr_coord_val, scr_coord_val, FLAGGED_PIXVAL, FLAGGED_PIXVAL, const char *, int  CLIP_NUM_DEF_NOUSE) { note( CB_draw_textbox3d_clipped ); }
-static void gpu3_draw_line(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL) { note( CB_draw_line ); }
-static void gpu3_draw_line_dotted(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL) { note( CB_draw_line_dotted ); }
-static void gpu3_draw_empty_circle(scr_coord_val, scr_coord_val, int, const PIXVAL) { note( CB_draw_empty_circle ); }
-static void gpu3_draw_filled_circle(scr_coord_val, scr_coord_val, int, const PIXVAL) { note( CB_draw_filled_circle ); }
-static void gpu3_draw_bezier(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, const PIXVAL, scr_coord_val, scr_coord_val) { note( CB_draw_bezier ); }
-static void gpu3_draw_right_triangle(scr_coord_val, scr_coord_val, scr_coord_val, const PIXVAL, const bool) { note( CB_draw_right_triangle ); }
+static void gpu3_draw_textbox3d_clipped(scr_coord_val xpos, scr_coord_val ypos, FLAGGED_PIXVAL ddd_color,
+                                        FLAGGED_PIXVAL text_color, const char *text, int dirty  CLIP_NUM_DEF_NOUSE)
+{
+	note( CB_draw_textbox3d_clipped );
+	// The tooltip. Four rectangles, two vertical lines and one string - and the
+	// two shades come from blend_colors at 25 %, which Q16b already implemented.
+	const int vpadding = LINESPACE / 7;
+	const int hpadding = LINESPACE / 4;
+	const scr_coord_val width = gpu3_calc_text_width_n( text, 0x7FFFu );
+
+	const PIXVAL lighter = gpu3_blend_colors( ddd_color, gpu3_palette_lookup( COL_WHITE ), 25 );
+	const PIXVAL darker  = gpu3_blend_colors( ddd_color, gpu3_palette_lookup( COL_BLACK ), 25 );
+
+	gpu3_draw_rect_clipped( xpos + 1, ypos - vpadding + 1, width + 2*hpadding - 2, LINESPACE + 2*vpadding - 1, ddd_color, dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xpos, ypos - vpadding,             width + 2*hpadding - 2, 1, lighter, dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xpos, ypos + LINESPACE + vpadding, width + 2*hpadding - 2, 1, darker,  dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_vline_clipped( xpos,                            ypos - vpadding, LINESPACE + vpadding * 2, lighter, dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_vline_clipped( xpos + width + 2*hpadding - 2,   ypos - vpadding, LINESPACE + vpadding * 2, darker,  dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_text_clipped_n( xpos + hpadding, ypos + 1, text, ALIGN_LEFT | DT_CLIP, text_color, dirty != 0, -1  CLIP_NUM_DEFAULT );
+}
 static void gpu3_draw_signal_direction(scr_coord_val, scr_coord_val, uint8, uint8, PIXVAL, PIXVAL, bool, uint8) { note( CB_draw_signal_direction ); }
 
 static bool gpu3_take_screenshot(const scr_rect &, const char *)
@@ -1998,6 +2820,32 @@ static void gpu3_report()
 	              s->tx_reuploads_colour, s->tx_reuploads_position, s->tx_reuploads_clip,
 	              s->tx_reuse_colour, s->tx_reuse_position, s->tx_reuse_clip,
 	              s->tx_draws, s->tint_draws, s->tx_pipeline_binds );
+
+	// §32 and §46: per family, requested against drawn, so a family that stopped
+	// being reached and a family that stopped drawing look different.
+	dbg->message( "gpu3_report", "primitives rect=%ld/%ld rejected=%ld vline=%ld/%ld line=%ld/%ld"
+	              " dotted=%ld/%ld circle=%ld/%ld bezier=%ld/%ld triangle=%ld/%ld array=%ld/%ld"
+	              " stretch=%ld/%ld clip_changes=%ld",
+	              prim_rect_drawn, prim_rect_requests, prim_rect_rejected,
+	              prim_vline_drawn, prim_vline_requests, prim_line_drawn, prim_line_requests,
+	              prim_dotted_drawn, prim_dotted_requests, prim_circle_drawn, prim_circle_requests,
+	              prim_bezier_drawn, prim_bezier_requests, prim_triangle_drawn, prim_triangle_requests,
+	              prim_array_drawn, prim_array_requests, prim_stretch_drawn, prim_stretch_requests,
+	              prim_clip_changes );
+
+	dbg->message( "gpu3_report", "batch logical=%ld batched=%ld draws=%ld ratio=%.1f flushes=%ld"
+	              " vertices=%ld bytes=%llu reallocs=%ld high_water=%ld capacity=%llu rejected=%ld"
+	              " array_draws=%ld",
+	              s->pr_logical, s->pr_batched, s->pr_draws,
+	              s->pr_draws ? (double)s->pr_batched / s->pr_draws : 0.0,
+	              s->pr_flushes, s->pr_vertices, (unsigned long long)s->pr_buffer_bytes,
+	              s->pr_buffer_reallocs, s->pr_buffer_high_water,
+	              (unsigned long long)s->pr_buffer_capacity, s->pr_rejected, s->pr_array_draws );
+
+	dbg->message( "gpu3_report", "batch flush reasons: clip=%ld sprite=%ld text=%ld tint=%ld"
+	              " full=%ld frame=%ld submit=%ld target=%ld",
+	              s->pr_flush_clip, s->pr_flush_sprite, s->pr_flush_text, s->pr_flush_tint,
+	              s->pr_flush_full, s->pr_flush_frame, s->pr_flush_submit, s->pr_flush_target );
 
 	dbg->message( "gpu3_report", "resources created/destroyed: devices %ld/%ld pipelines %ld/%ld"
 	              " samplers %ld/%ld textures %ld/%ld transfer %ld/%ld swapchain claims %ld/%ld"
@@ -2222,9 +3070,218 @@ static image_id gpu3_pick_transparent()
 }
 
 
+/* ======================================================================= */
+/* Q18: the controlled primitive scene                                     */
+/* ======================================================================= */
+
+/*
+ * §27. Only the primitives that are actually implemented, each in the cases
+ * §14 and §15 name, laid out so a differing pixel points at one case rather
+ * than at "somewhere in the picture".
+ */
+static void gpu3_q18_prim_block(int sw, int sh)
+{
+	const PIXVAL c[8] = {
+		gfx->palette_lookup( COL_WHITE ), gfx->palette_lookup( COL_RED ),
+		gfx->palette_lookup( COL_YELLOW ), gfx->palette_lookup( COL_GREY4 ),
+		(PIXVAL)0x07E0, (PIXVAL)0x001F, (PIXVAL)0xF800, (PIXVAL)0xFFFF
+	};
+
+	// --- §14, rectangles. The degenerate cases first, because they are the
+	//     ones where "w is a count" and "w is an inclusive edge" disagree.
+	gfx->draw_rect_clipped(  10,  10, 1, 1, c[0], false  CLIP_NUM_DEFAULT );   // 1x1
+	gfx->draw_rect_clipped(  14,  10, 1, 20, c[1], false  CLIP_NUM_DEFAULT );  // 1xN
+	gfx->draw_rect_clipped(  18,  10, 20, 1, c[2], false  CLIP_NUM_DEFAULT );  // Nx1
+	gfx->draw_rect_clipped(  10,  36, 40, 24, c[3], false  CLIP_NUM_DEFAULT ); // normal
+	gfx->draw_rect_clipped(  60,  36, 0, 24, c[4], false  CLIP_NUM_DEFAULT );  // width 0
+	gfx->draw_rect_clipped(  64,  36, 24, 0, c[4], false  CLIP_NUM_DEFAULT );  // height 0
+	gfx->draw_rect_clipped( -10,  70, 40, 12, c[5], false  CLIP_NUM_DEFAULT ); // negative x
+	gfx->draw_rect_clipped(  10, -10, 12, 40, c[5], false  CLIP_NUM_DEFAULT ); // negative y
+	gfx->draw_rect_clipped( sw - 8, 70, 40, 12, c[6], false  CLIP_NUM_DEFAULT ); // over the right edge
+	gfx->draw_rect_clipped(  96, sh - 6, 40, 40, c[6], false  CLIP_NUM_DEFAULT ); // over the bottom edge
+
+	// partially and completely clipped, against a clip that really cuts
+	gfx->set_clip_rect( 150, 10, 60, 60  CLIP_NUM_DEFAULT, false );
+	gfx->draw_rect_clipped( 130, 20, 60, 20, c[0], false  CLIP_NUM_DEFAULT );  // straddles the left edge
+	gfx->draw_rect_clipped( 300, 20, 20, 20, c[0], false  CLIP_NUM_DEFAULT );  // entirely outside
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// draw_rect, which ignores the clip rectangle: the same call inside a tight
+	// clip must still paint.
+	gfx->set_clip_rect( 0, 0, 1, 1  CLIP_NUM_DEFAULT, false );
+	gfx->draw_rect( 220, 10, 30, 12, c[2], false );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// --- vertical lines, including one whose x is outside the clip (trunk
+	//     tests x and never clamps it, so the whole line disappears)
+	for(  int i = 0;  i < 6;  i++  ) {
+		gfx->draw_vline_clipped( 260 + i * 4, 10, 40 + i * 3, c[i], false  CLIP_NUM_DEFAULT );
+	}
+	gfx->set_clip_rect( 300, 10, 40, 40  CLIP_NUM_DEFAULT, false );
+	gfx->draw_vline_clipped( 290, 10, 40, c[1], false  CLIP_NUM_DEFAULT );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// --- banded rectangle and rounded rectangle
+	{
+		PIXVAL bands[5] = { c[0], c[1], c[2], c[4], c[5] };
+		gfx->draw_rect_colors_clipped( 350, 10, 53, 20, bands, 5, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_colors_clipped( 350, 34, 53, 23, bands, 5, false, false  CLIP_NUM_DEFAULT );
+	}
+	gfx->draw_rounded_rect_clipped( 420, 10, 60, 24, c[3], false );
+	gfx->draw_rounded_rect_clipped( 420, 38, 8, 8, c[6], false );   // smaller than the radius
+
+	// --- boxes
+	gfx->draw_box3d( 500, 10, 60, 24, c[0], c[3], false );
+	gfx->draw_box3d_clipped( 500, 38, 60, 24, c[3], c[0] );
+
+	// --- §15, lines. Every case, and each one drawn in both directions so the
+	//     symmetry is in the picture and not only in an argument.
+	struct ln_t { int x0, y0, x1, y1; };
+	static const ln_t lines[] = {
+		{  20, 120, 100, 120 },   // horizontal
+		{  20, 130,  20, 190 },   // vertical
+		{  30, 130,  90, 190 },   // 45 degrees
+		{ 110, 130, 230, 160 },   // shallow
+		{ 250, 130, 265, 195 },   // steep
+		{ 280, 130, 280, 130 },   // length 1
+		{ 290, 130, 291, 131 },   // length 2
+		{ 310, 130, 370, 190 },
+		{ 400, 190, 460, 130 },   // the same, ends swapped
+		{ -30, 150,  40, 160 },   // starts off the left edge
+		{ 500, 130, 620, 200 }
+	};
+	for(  size_t i = 0;  i < lengthof( lines );  i++  ) {
+		gfx->draw_line( lines[i].x0, lines[i].y0, lines[i].x1, lines[i].y1, c[i % 8] );
+		gfx->draw_line( lines[i].x1, lines[i].y1 + 70, lines[i].x0, lines[i].y0 + 70, c[i % 8] );
+	}
+
+	// a line cut by a clip, and one entirely outside it: the phase and the
+	// endpoints must not notice.
+	gfx->set_clip_rect( 40, 270, 120, 40  CLIP_NUM_DEFAULT, false );
+	gfx->draw_line( 0, 275, 300, 305, c[2] );
+	gfx->draw_line( 400, 275, 500, 305, c[2] );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// --- dotted lines, including one that crosses a clip edge so the pattern
+	//     has to keep counting through the invisible part
+	gfx->draw_line_dotted( 20, 320, 300, 320, 4, 3, c[1] );
+	gfx->draw_line_dotted( 20, 326, 300, 356, 2, 5, c[4] );
+	gfx->set_clip_rect( 100, 360, 120, 20  CLIP_NUM_DEFAULT, false );
+	gfx->draw_line_dotted( 20, 366, 300, 370, 3, 3, c[0] );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	// --- circles: radius 0, 1, 2, small, medium, one clipped, one centred off
+	//     the target
+	const int radii[6] = { 0, 1, 2, 5, 14, 25 };
+	int cx = 360;
+	for(  int i = 0;  i < 6;  i++  ) {
+		gfx->draw_filled_circle( cx, 400, radii[i], c[i] );
+		gfx->draw_empty_circle( cx, 450, radii[i], c[(i + 3) % 8] );
+		cx += 2 * radii[i] + 14;
+	}
+	gfx->set_clip_rect( 560, 380, 40, 40  CLIP_NUM_DEFAULT, false );
+	gfx->draw_filled_circle( 580, 400, 30, c[2] );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	gfx->draw_filled_circle( -10, 470, 20, c[5] );
+
+	// --- bezier: a degenerate one, a straight one, a short and a long curve
+	gfx->draw_bezier(  30, 400,  30, 400,  0,  0,  0,  0, c[0], 0, 0 );
+	gfx->draw_bezier(  30, 410, 130, 410,  0,  0,  0,  0, c[1], 0, 0 );
+	gfx->draw_bezier(  30, 420,  90, 460, 20, -20, -20, 20, c[2], 0, 0 );
+	gfx->draw_bezier( 150, 400, 330, 470, 60, -60, -60, 60, c[4], 3, 3 );
+
+	// --- right triangle
+	gfx->draw_right_triangle( 200, 480, 16, c[6], false );
+
+	// --- draw_array: empty, one pixel, a block, one partly clipped
+	{
+		static PIXVAL blk[16 * 12];
+		for(  int y = 0;  y < 12;  y++  ) {
+			for(  int x = 0;  x < 16;  x++  ) { blk[y * 16 + x] = (PIXVAL)((x * 37 + y * 811) | 0x0821); }
+		}
+		gfx->draw_array( 620, 400, 0, 0, blk );
+		gfx->draw_array( 620, 400, 1, 1, blk );
+		gfx->draw_array( 620, 410, 16, 12, blk );
+		gfx->set_clip_rect( 630, 430, 20, 20  CLIP_NUM_DEFAULT, false );
+		gfx->draw_array( 620, 430, 16, 12, blk );
+		gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	}
+
+	// --- §23, the composition order. Background, box, border, text: the same
+	//     four things a widget draws, in the same order, overlapping on purpose.
+	gfx->draw_rect_clipped( 40, 500, 200, 60, c[3], false  CLIP_NUM_DEFAULT );
+	gfx->draw_box3d_clipped( 40, 500, 200, 60, c[0], c[5] );
+	gfx->draw_rect_clipped( 60, 515, 60, 20, c[1], false  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped_n( 66, 518, "order", ALIGN_LEFT | DT_CLIP, c[7], false, -1  CLIP_NUM_DEFAULT );
+	gfx->draw_line( 40, 500, 240, 560, c[2] );
+	gfx->draw_text_clipped_n( 46, 540, "over the line", ALIGN_LEFT | DT_CLIP, c[0], false, -1  CLIP_NUM_DEFAULT );
+}
+
+
+/* ======================================================================= */
+/* Q18: the real window                                                    */
+/* ======================================================================= */
+
+/*
+ * §28. sound_frame_t, opened through create_win and drawn through
+ * display_all_win - the engine's own path, not a reconstruction of it.
+ *
+ * display_all_win is used rather than win_display_flush because the latter also
+ * draws the toolbar and the status bar, and both need a world. The windows
+ * themselves need nothing, which is the whole reason this window was chosen.
+ *
+ * The interaction is a real event through check_pos_win: a move to put the
+ * pointer over a control, then a press and a release on it. That goes through
+ * simwin's dispatch, the component's infowin_event and the action listener,
+ * exactly as a human click does.
+ */
+static void gpu3_q18_window_open()
+{
+	sound_frame_t *sf = new sound_frame_t();
+	create_win( scr_coord( 40, 40 ), sf, w_info, magic_sound_kontroll_t );
+	// The layout is computed from font metrics and theme sizes, so it is the
+	// first thing to compare when two renderers draw the same window
+	// differently: a window that is not the same size was never going to match.
+	const scr_size ws = sf->get_windowsize();
+	dbg->message( "gpu3_q18", "sound_frame_t opened at 40,40 size=%dx%d titlebar=%d linespace=%d"
+	              " ascent=%d button_h=%d",
+	              (int)ws.w, (int)ws.h, (int)D_TITLEBAR_HEIGHT, (int)LINESPACE, (int)LINEASCENT,
+	              (int)D_BUTTON_HEIGHT );
+	dbg->message( "gpu3_q18", "theme sizes button=%dx%d checkbox=%dx%d arrowl=%dx%d arrowu=%dx%d"
+	              " scrollbar=%dx%d minscroll=%dx%d divider=%dx%d edit=%dx%d label=%dx%d"
+	              " frame=%d/%d/%d/%d vspace=%d hspace=%d",
+	              (int)gui_theme_t::gui_button_size.w, (int)gui_theme_t::gui_button_size.h,
+	              (int)gui_theme_t::gui_checkbox_size.w, (int)gui_theme_t::gui_checkbox_size.h,
+	              (int)gui_theme_t::gui_arrow_left_size.w, (int)gui_theme_t::gui_arrow_left_size.h,
+	              (int)gui_theme_t::gui_arrow_up_size.w, (int)gui_theme_t::gui_arrow_up_size.h,
+	              (int)gui_theme_t::gui_scrollbar_size.w, (int)gui_theme_t::gui_scrollbar_size.h,
+	              (int)gui_theme_t::gui_min_scrollbar_size.w, (int)gui_theme_t::gui_min_scrollbar_size.h,
+	              (int)gui_theme_t::gui_divider_size.w, (int)gui_theme_t::gui_divider_size.h,
+	              (int)gui_theme_t::gui_edit_size.w, (int)gui_theme_t::gui_edit_size.h,
+	              (int)gui_theme_t::gui_label_size.w, (int)gui_theme_t::gui_label_size.h,
+	              (int)gui_theme_t::gui_frame_left, (int)gui_theme_t::gui_frame_top,
+	              (int)gui_theme_t::gui_frame_right, (int)gui_theme_t::gui_frame_bottom,
+	              (int)gui_theme_t::gui_vspace, (int)gui_theme_t::gui_hspace );
+}
+
+
+static void gpu3_q18_window_event(int kind, scr_coord at)
+{
+	event_t ev;
+	ev.ev_class = (kind == 0) ? EVENT_MOVE : (kind == 1) ? EVENT_CLICK : EVENT_RELEASE;
+	ev.ev_code  = (kind == 0) ? 0 : MOUSE_LEFTBUTTON;
+	ev.mouse_pos = at;
+	ev.click_pos = at;
+	ev.ev_key_mod = 0;
+	check_pos_win( &ev, false );
+}
+
+
 bool gpu3_scene_requested()
 {
-	const char *e = getenv( "SIMUTRANS_Q16B_SCENE" );
+	const char *e = getenv( "SIMUTRANS_Q18_SCENE" );
+	if(  e != NULL && *e != 0 && *e != '0'  ) { return true; }
+	e = getenv( "SIMUTRANS_Q16B_SCENE" );
 	if(  e != NULL && *e != 0 && *e != '0'  ) { return true; }
 	e = getenv( "SIMUTRANS_Q17_SCENE" );
 	return e != NULL && *e != 0 && *e != '0';
@@ -2462,6 +3519,18 @@ int gpu3_scene_main()
 	// Q17. "text" adds the controlled text block to the Q16b scene; "loading"
 	// replaces the scene with loadingscreen_t at a fixed progress, which is the
 	// real route rather than a reconstruction of it.
+	// Q18. "window" opens sound_frame_t and draws it; "prims" is the controlled
+	// scene of §27. The two are separate captures because one answers "does the
+	// engine's own window render" and the other answers "is each primitive
+	// exact", and a single picture that mixed them could pass for the wrong
+	// reason.
+	const char *q18 = getenv( "SIMUTRANS_Q18_SCENE" );
+	const bool q18_window = q18 != NULL  &&  strcmp( q18, "window" ) == 0;
+	const bool q18_prims  = q18 != NULL  &&  strcmp( q18, "prims" ) == 0;
+	const long q18_click  = (e = getenv( "SIMUTRANS_Q18_CLICK" )) ? atol( e ) : -1;
+	const long q18_cycle  = (e = getenv( "SIMUTRANS_Q18_CYCLE" )) ? atol( e ) : 0;
+	long q18_cycles_done = 0;
+
 	const char *q17 = getenv( "SIMUTRANS_Q17_SCENE" );
 	const bool q17_text    = q17 != NULL  &&  strcmp( q17, "loading" ) != 0  &&  *q17 != 0  &&  *q17 != '0';
 	const bool q17_loading = q17 != NULL  &&  strcmp( q17, "loading" ) == 0;
@@ -2661,6 +3730,34 @@ int gpu3_scene_main()
 				gpu3_q17_text_block( screen.w, screen.h, img_vehicle );
 			}
 		}
+		// 7. Q18. The real window and the controlled primitive scene.
+		if(  q18_window  ) {
+			if(  f == 1  ) { gpu3_q18_window_open(); }
+			// §31: open and close repeatedly. Every cycle destroys the window
+			// and builds a new one, so anything the window allocates and does
+			// not release shows up as growth rather than as a one-off.
+			else if(  q18_cycle > 0  &&  (f % q18_cycle) == 0  ) {
+				destroy_win( magic_sound_kontroll_t );
+				gpu3_q18_window_open();
+				q18_cycles_done++;
+			}
+			// The interaction happens on a named frame so the "before" and
+			// "after" captures are two states of one run rather than two runs.
+			if(  f == q18_click  ) {
+				int cx = 55, cy = 75;
+				if(  const char *cp = getenv( "SIMUTRANS_Q18_CLICK_AT" )  ) { sscanf( cp, "%d,%d", &cx, &cy ); }
+				gpu3_q18_window_event( 0, scr_coord( cx, cy ) );   // hover
+				gpu3_q18_window_event( 1, scr_coord( cx, cy ) );   // press
+				gpu3_q18_window_event( 2, scr_coord( cx, cy ) );   // release
+				dbg->message( "gpu3_q18", "interaction: move, press, release at %d,%d on frame %ld", cx, cy, f );
+			}
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			display_all_win();
+		}
+		if(  q18_prims  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q18_prim_block( screen.w, screen.h );
+		}
 		if(  q17_loading  ) {
 			// The real route. loadingscreen_t draws AND flushes on its own, so
 			// it is driven here and the loop's own flush below finds nothing
@@ -2721,6 +3818,9 @@ int gpu3_scene_main()
 		              total, ms_flush, ms_poll, rest, n_events,
 		              total ? 100.0 * ms_poll / total : 0.0,
 		              total ? 100.0 * ms_flush / total : 0.0 );
+	}
+	if(  q18_cycles_done > 0  ) {
+		dbg->message( "gpu3_q18", "window open/close cycles completed: %ld", q18_cycles_done );
 	}
 	dbg->message( "gpu3_scene", "done" );
 	return 0;
