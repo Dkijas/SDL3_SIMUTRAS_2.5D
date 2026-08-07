@@ -4342,6 +4342,384 @@ static void gpu3_write_capture(const PIXVAL *fb, int w, int h, const char *dir, 
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* Q23: the presentation reference and the presented-image comparison         */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * §42. The controls that mutate the REFERENCE live here, at 620 and up, and not
+ * in the renderer's enum. A control that breaks the expected image and one that
+ * breaks the readback are answering different questions - "would a wrong
+ * reference be noticed" against "is the renderer right" - and one enum holding
+ * both would make it impossible to say which side a run was testing.
+ */
+enum q23_control_t {
+	Q23_CTL_NONE          = 0,
+	Q23_CTL_SWAP_RB       = 620,  ///< the reference builds B,G,R instead of R,G,B
+	Q23_CTL_ALPHA         = 621,  ///< the reference expects alpha 0
+	Q23_CTL_DOUBLE_565    = 622,  ///< the expansion applied twice
+	Q23_CTL_VIEWPORT_X    = 623,  ///< the reference reads one pixel to the right
+	Q23_CTL_VIEWPORT_Y    = 624,  ///< one pixel down
+	Q23_CTL_WIDTH_M1      = 625,  ///< the reference is one column narrow
+	Q23_CTL_HEIGHT_M1     = 626,  ///< one row short
+	Q23_CTL_CROP_ROW      = 627,  ///< the comparison skips the last row
+	Q23_CTL_CROP_COL      = 628,  ///< the comparison skips the last column
+	Q23_CTL_WRONG_CLAMP   = 629,  ///< wrap instead of clamp at the edge
+	Q23_CTL_PITCH_IGNORE  = 630,  ///< the comparator assumes width*4 and ignores pitch
+	Q23_CTL_CHANNEL_NORM  = 631,  ///< the presented bytes read as RGBA, not BGRA
+	Q23_CTL_INTERIOR_ONLY = 632,  ///< borders excluded from the comparison
+	Q23_CTL_STALE_EXPECT  = 633,  ///< the expected file is not rewritten
+	Q23_CTL_OLD_FRAME     = 634,  ///< the capture is stamped with an older frame
+	Q23_CTL_BACKEND_LIE   = 635,  ///< the capture claims the other backend
+	Q23_CTL_GEN_LIE       = 636,  ///< the capture claims an older swapchain generation
+	Q23_CTL_FLAG_ONLY     = 637   ///< the anti-pattern: a control that only sets a flag
+};
+
+static int q23_ctl()
+{
+	const char *e = getenv( "SIMUTRANS_GPU3_CONTROL" );
+	return e ? atoi( e ) : 0;
+}
+
+
+/*
+ * §10. present.frag.hlsl, transcribed rather than reimagined:
+ *
+ *   r = ((v >> 11) & 0x1F) * 0xFF / 0x1F
+ *   g = ((v >>  5) & 0x3F) * 0xFF / 0x3F
+ *   b = ( v        & 0x1F) * 0xFF / 0x1F
+ *   a = 1.0
+ *
+ * The shader does this in unsigned integers and then divides by 255.0 to hand
+ * the ROP a float; writing k/255.0 into a UNORM8 target gives back k exactly, so
+ * the integer result IS the byte and no rounding rule has to be guessed. It is
+ * also, line for line, the RGB565 branch of trunk's pixval_to_rgb888().
+ */
+static void q23_reference_present_pixel(PIXVAL v, uint8 *out)
+{
+	const unsigned uv = (unsigned)v;
+	unsigned r = ((uv >> 11) & 0x1Fu) * 0xFFu / 0x1Fu;
+	unsigned g = ((uv >>  5) & 0x3Fu) * 0xFFu / 0x3Fu;
+	unsigned b = ( uv        & 0x1Fu) * 0xFFu / 0x1Fu;
+
+	/*
+	 * Control 622: expand what has already been expanded, using the OTHER
+	 * expansion - the bit shift.
+	 *
+	 * The first version of this control re-applied multiply-and-divide, and moved
+	 * zero bytes: on a value that is already an exact 5-bit expansion, taking the
+	 * top five bits and expanding them again is the identity. The mutation was
+	 * real, reached the code, and was mathematically invisible. The shift is the
+	 * historical alternative - the one that leaves white at 0xF8 instead of 0xFF -
+	 * and it is the mistake this control was meant to be about.
+	 */
+	if(  q23_ctl() == Q23_CTL_DOUBLE_565  ) {
+		r = (r >> 3) << 3;
+		g = (g >> 2) << 2;
+		b = (b >> 3) << 3;
+	}
+	if(  q23_ctl() == Q23_CTL_SWAP_RB  ) { const unsigned t = r; r = b; b = t; }
+
+	out[0] = (uint8)r;
+	out[1] = (uint8)g;
+	out[2] = (uint8)b;
+	out[3] = (q23_ctl() == Q23_CTL_ALPHA) ? 0x00 : 0xFF;
+}
+
+
+static uint64 q23_fnv1a(const uint8 *p, size_t n)
+{
+	uint64 h = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < n;  i++  ) { h ^= p[i]; h *= 1099511628211ULL; }
+	return h;
+}
+
+
+/*
+ * §11. Before a whole image is compared, the six documented values plus whatever
+ * the frame actually contains are checked one at a time, so that a disagreement
+ * arrives as "this PIXVAL converts wrongly" rather than as a pixel count.
+ */
+static void q23_probe_reference(const PIXVAL *fb, int w, int h,
+                                const uint8 *pres, int pitch)
+{
+	static const PIXVAL known[6] = { 0x0000, 0xFFFF, 0xF800, 0x07E0, 0x001F, 0x7BEF };
+	long checked = 0, bad = 0;
+
+	for(  int i = 0;  i < 6;  i++  ) {
+		// find the value in the frame; a value that is not on screen cannot be
+		// checked against the GPU and saying so is better than inventing a pixel
+		int fx = -1, fy = -1;
+		for(  int y = 0;  y < h  &&  fx < 0;  y++  ) {
+			for(  int x = 0;  x < w;  x++  ) {
+				if(  fb[(size_t)y * w + x] == known[i]  ) { fx = x; fy = y; break; }
+			}
+		}
+		if(  fx < 0  ) {
+			dbg->message( "q23_ref", "PIXVAL %04X not present in this frame", known[i] );
+			continue;
+		}
+		uint8 e[4];
+		q23_reference_present_pixel( known[i], e );
+		const uint8 *p = pres + (size_t)fy * pitch + (size_t)fx * 4;
+		const bool eq = (p[2] == e[0]  &&  p[1] == e[1]  &&  p[0] == e[2]  &&  p[3] == e[3]);
+		checked++;
+		if(  !eq  ) { bad++; }
+		dbg->message( "q23_ref", "PIXVAL %04X at (%d,%d) expected RGBA=%02X%02X%02X%02X"
+		              " presented RGBA=%02X%02X%02X%02X %s",
+		              known[i], fx, fy, e[0], e[1], e[2], e[3],
+		              p[2], p[1], p[0], p[3], eq ? "equal" : "DIFFERENT" );
+	}
+	dbg->message( "q23_ref", "reference table: checked=%ld different=%ld", checked, bad );
+}
+
+
+/*
+ * §13. A deterministic grid of PIXVALs, presented 1:1. The real scenes exercise
+ * the values the engine happens to produce; this one exercises the values the
+ * conversion could get wrong - both endpoints, each primary alone, the greys
+ * whose low bits differ, and a spread wide enough that a rounding rule that is
+ * off by one anywhere shows up somewhere.
+ */
+static void gpu3_q23_synthetic_block(int sw, int sh)
+{
+	const int cols = 16, rows = 16;          // 256 deterministic values
+	const int cw = sw / cols, chh = sh / rows;
+
+	for(  int i = 0;  i < cols * rows;  i++  ) {
+		PIXVAL v;
+		switch(  i  ) {
+			case 0:  v = 0x0000; break;      // black
+			case 1:  v = 0xFFFF; break;      // white, and §12: still just a PIXVAL
+			case 2:  v = 0xF800; break;      // red
+			case 3:  v = 0x07E0; break;      // green
+			case 4:  v = 0x001F; break;      // blue
+			case 5:  v = 0x7BEF; break;      // mid grey
+			case 6:  v = 0x0001; break;      // one blue bit
+			case 7:  v = 0x0020; break;      // one green bit
+			case 8:  v = 0x0800; break;      // one red bit
+			case 9:  v = 0xF81F; break;      // magenta
+			case 10: v = 0x07FF; break;      // cyan
+			case 11: v = 0xFFE0; break;      // yellow
+			default:
+				// a spread that is arbitrary but fixed: every fifth value of the
+				// 16-bit space, which touches all five red bits, all six green and
+				// all five blue across the grid
+				v = (PIXVAL)((i * 2053) & 0xFFFF);
+				break;
+		}
+		const int x = (i % cols) * cw;
+		const int y = (i / cols) * chh;
+		gfx->draw_rect_clipped( x, y, cw, chh, v, false  CLIP_NUM_DEFAULT );
+	}
+
+	/*
+	 * §15 refuses to exclude borders, so the borders have to be written by
+	 * something - and by something that VARIES. A uniform strip was the first
+	 * version, and it made four controls inert at once: cropping the last column,
+	 * narrowing the reference by one, and both of their row equivalents all
+	 * produce the neighbouring pixel, and the neighbouring pixel of a uniform
+	 * strip is the same pixel. A per-line gradient makes "one off" visible, which
+	 * is the whole job of an edge in this test.
+	 *
+	 * The first version drew the strips from cols*cw to sw - and 16 cells of 44
+	 * pixels are exactly 704, so the strips were zero pixels wide and the two
+	 * controls stayed inert for a second reason on top of the first. They are
+	 * drawn ON the last column and the last row now, over the grid, so they exist
+	 * whatever the cell arithmetic works out to.
+	 */
+	for(  int y = 0;  y < sh;  y++  ) {
+		gfx->draw_rect_clipped( sw - 1, y, 1, 1,
+		                        (PIXVAL)(0x2104 + (y * 131 & 0x7FF)), false  CLIP_NUM_DEFAULT );
+	}
+	for(  int x = 0;  x < sw;  x++  ) {
+		gfx->draw_rect_clipped( x, sh - 1, 1, 1,
+		                        (PIXVAL)(0x4208 + (x * 197 & 0x7FF)), false  CLIP_NUM_DEFAULT );
+	}
+}
+
+
+/*
+ * The comparison itself. Three images leave this function: the logical R16 that
+ * every phase since Q16b has written, the expected presentation derived from it
+ * on the CPU, and the presented image read back out of the swapchain.
+ */
+static void q23_write_presentation(const PIXVAL *fb, int lw, int lh,
+                                   const char *dir, const char *tag, long frame)
+{
+	/*
+	 * Control 637, the anti-pattern, written out so it can be run rather than
+	 * described: a control that announces itself and touches nothing. It moves no
+	 * bytes, so it is INERT, and the point of building it is that a table full of
+	 * controls like this one would report a clean sweep while testing nothing.
+	 */
+	if(  q23_ctl() == Q23_CTL_FLAG_ONLY  ) {
+		dbg->message( "q23_control", "control 637: flag set, nothing mutated" );
+	}
+
+	const uint8 *pres = (const uint8 *)gpu3_presented_pixels();
+	if(  !pres  ) {
+		dbg->error( "q23", "no presented capture for frame %ld", frame );
+		return;
+	}
+	const int pw = gpu3_presented_width();
+	const int ph = gpu3_presented_height();
+	const int pitch = gpu3_presented_row_pitch();
+	// Control 630: assume the rows are packed. They are here, so this control is
+	// expected to be inert on this device - and that is a fact about the layout,
+	// recorded rather than hidden.
+	const int used_pitch = (q23_ctl() == Q23_CTL_PITCH_IGNORE) ? pw * 4 : pitch;
+
+	const int ctl = q23_ctl();
+	uint8 *exp = MALLOCN( uint8, (size_t)pw * ph * 4 );
+	uint8 *act = MALLOCN( uint8, (size_t)pw * ph * 4 );
+
+	/*
+	 * §22. The shader clamps: X = min(dstX, srcW-1), Y = min(dstY, srcH-1). There
+	 * is no letterbox and no scaling anywhere in the presentation, so a swapchain
+	 * larger than the logical target repeats its last row and column, and the
+	 * reference has to do the same or the two would disagree at exactly the place
+	 * nobody looks.
+	 */
+	for(  int y = 0;  y < ph;  y++  ) {
+		for(  int x = 0;  x < pw;  x++  ) {
+			int sx = x, sy = y;
+			if(  ctl == Q23_CTL_VIEWPORT_X  ) { sx = x + 1; }
+			if(  ctl == Q23_CTL_VIEWPORT_Y  ) { sy = y + 1; }
+			if(  ctl == Q23_CTL_WRONG_CLAMP  ) { sx = sx % lw; sy = sy % lh; }
+			else {
+				if(  sx > lw - 1  ) { sx = lw - 1; }
+				if(  sy > lh - 1  ) { sy = lh - 1; }
+			}
+			if(  ctl == Q23_CTL_WIDTH_M1   &&  sx > lw - 2  &&  lw > 1  ) { sx = lw - 2; }
+			if(  ctl == Q23_CTL_HEIGHT_M1  &&  sy > lh - 2  &&  lh > 1  ) { sy = lh - 2; }
+
+			q23_reference_present_pixel( fb[(size_t)sy * lw + sx], exp + ((size_t)y * pw + x) * 4 );
+
+			// physical B8G8R8A8 -> canonical R,G,B,A. Control 631 reads the bytes
+			// in the order they happen to sit in, which is the mistake a memcmp of
+			// raw uint32 would make silently.
+			const uint8 *p = pres + (size_t)y * used_pitch + (size_t)x * 4;
+			uint8 *a = act + ((size_t)y * pw + x) * 4;
+			if(  ctl == Q23_CTL_CHANNEL_NORM  ) { a[0] = p[0]; a[1] = p[1]; a[2] = p[2]; }
+			else                                { a[0] = p[2]; a[1] = p[1]; a[2] = p[0]; }
+			a[3] = p[3];
+		}
+	}
+
+	// --- compare ------------------------------------------------------------
+	int x0 = 0, y0 = 0, x1 = pw, y1 = ph;
+	if(  ctl == Q23_CTL_CROP_ROW  )      { y1 = ph - 1; }
+	if(  ctl == Q23_CTL_CROP_COL  )      { x1 = pw - 1; }
+	if(  ctl == Q23_CTL_INTERIOR_ONLY  ) { x0 = 1; y0 = 1; x1 = pw - 1; y1 = ph - 1; }
+
+	long compared = 0, diff = 0;
+	int fx = -1, fy = -1;
+	for(  int y = y0;  y < y1;  y++  ) {
+		for(  int x = x0;  x < x1;  x++  ) {
+			const uint8 *e = exp + ((size_t)y * pw + x) * 4;
+			const uint8 *a = act + ((size_t)y * pw + x) * 4;
+			compared++;
+			if(  e[0] != a[0]  ||  e[1] != a[1]  ||  e[2] != a[2]  ||  e[3] != a[3]  ) {
+				if(  diff == 0  ) { fx = x; fy = y; }
+				diff++;
+			}
+		}
+	}
+
+	// §15: the four edges are named separately, because "0 differences" over a
+	// region that quietly excluded them has been the shape of a false pass before.
+	long last_row = 0, last_col = 0;
+	for(  int x = 0;  x < pw;  x++  ) {
+		const uint8 *e = exp + ((size_t)(ph - 1) * pw + x) * 4;
+		const uint8 *a = act + ((size_t)(ph - 1) * pw + x) * 4;
+		if(  memcmp( e, a, 4 ) != 0  ) { last_row++; }
+	}
+	for(  int y = 0;  y < ph;  y++  ) {
+		const uint8 *e = exp + ((size_t)y * pw + (pw - 1)) * 4;
+		const uint8 *a = act + ((size_t)y * pw + (pw - 1)) * 4;
+		if(  memcmp( e, a, 4 ) != 0  ) { last_col++; }
+	}
+
+	// --- §20: one hash per format, never one hash over two -------------------
+	const uint64 h_exp = q23_fnv1a( exp, (size_t)pw * ph * 4 );
+	const uint64 h_act = q23_fnv1a( act, (size_t)pw * ph * 4 );
+
+	char path[512];
+	if(  ctl != Q23_CTL_STALE_EXPECT  ) {
+		sprintf( path, "%s/%s.expected.rgba", dir, tag );
+		FILE *f = fopen( path, "wb" );
+		if(  f  ) { fwrite( exp, 1, (size_t)pw * ph * 4, f ); fclose( f ); }
+	}
+	sprintf( path, "%s/%s.presented.rgba", dir, tag );
+	{
+		FILE *f = fopen( path, "wb" );
+		if(  f  ) { fwrite( act, 1, (size_t)pw * ph * 4, f ); fclose( f ); }
+	}
+
+	const long stamp = (ctl == Q23_CTL_OLD_FRAME) ? frame - 1 : frame;
+	sprintf( path, "%s/%s.present.txt", dir, tag );
+	FILE *f = fopen( path, "w" );
+	if(  f  ) {
+		fprintf( f,
+		         "tag %s\nframe %ld\nrenderer_frame %ld\nrenderer_frames_total %ld\n"
+		         "logical_w %d\nlogical_h %d\n"
+		         "presented_w %d\npresented_h %d\nrow_pitch %d\nrow_padding %d\n"
+		         "physical_format %s\ncanonical_format RGBA8\nbackend %s\n"
+		         "readback_mode %s\ntarget_generation %ld\nswapchain_generation %ld\n"
+		         "daynight %d\nplayer_off0 %d,%d\n"
+		         "fnv1a_expected %016llx\nfnv1a_presented %016llx\n"
+		         "pixels_compared %ld\npixels_different %ld\n"
+		         "first_diff_x %d\nfirst_diff_y %d\n"
+		         "last_row_different %ld\nlast_col_different %ld\n",
+		         // §28. The harness's frame number and the renderer's are two
+		         // different counts of two different things - the loading screen
+		         // renders frames the scene loop never sees - so the identity that
+		         // actually detects a stale capture is the renderer's own: the
+		         // frame this capture came from must be the frame just finished.
+		         tag, stamp, gpu3_presented_frame(), gpu3_stats()->frames,
+		         lw, lh, pw, ph, pitch,
+		         pitch - pw * 4, gpu3_swapchain_format(),
+		         (ctl == Q23_CTL_BACKEND_LIE) ? "software" : gpu3_driver(),
+		         gpu3_present_readback_mode(),
+		         gpu3_logical_target_generation(),
+		         (ctl == Q23_CTL_GEN_LIE) ? gpu3_swapchain_generation() - 1 : gpu3_swapchain_generation(),
+		         night_shift, player_offsets[0][0], player_offsets[0][1],
+		         (unsigned long long)h_exp, (unsigned long long)h_act,
+		         compared, diff, fx, fy, last_row, last_col );
+		fclose( f );
+	}
+
+	// §34: the first difference, in every form that could explain it.
+	if(  diff > 0  &&  fx >= 0  ) {
+		int sx = fx < lw ? fx : lw - 1;
+		int sy = fy < lh ? fy : lh - 1;
+		const PIXVAL v = fb[(size_t)sy * lw + sx];
+		const uint8 *e = exp + ((size_t)fy * pw + fx) * 4;
+		const uint8 *p = pres + (size_t)fy * pitch + (size_t)fx * 4;
+		dbg->message( "q23_diff", "scene=%s backend=%s frame=%ld x=%d y=%d PIXVAL=%04X"
+		              " expected R=%02X G=%02X B=%02X A=%02X"
+		              " actual R=%02X G=%02X B=%02X A=%02X"
+		              " raw BGRA=%02X %02X %02X %02X row_offset=%zu",
+		              tag, gpu3_driver(), frame, fx, fy, v,
+		              e[0], e[1], e[2], e[3], p[2], p[1], p[0], p[3],
+		              p[0], p[1], p[2], p[3], (size_t)fy * pitch );
+	}
+
+	dbg->message( "q23", "%s frame=%ld presented=%dx%d pitch=%d expected=%016llx"
+	              " presented_hash=%016llx compared=%ld different=%ld"
+	              " last_row=%ld last_col=%ld",
+	              tag, frame, pw, ph, pitch,
+	              (unsigned long long)h_exp, (unsigned long long)h_act,
+	              compared, diff, last_row, last_col );
+
+	if(  getenv( "SIMUTRANS_Q23_REFTABLE" )  ) { q23_probe_reference( fb, lw, lh, pres, pitch ); }
+
+	free( exp );
+	free( act );
+}
+
+
 int gpu3_scene_main()
 {
 	const bool is_gpu = (gfx->type == SIMGRAPH_TYPE_GPU3);
@@ -4377,6 +4755,11 @@ int gpu3_scene_main()
 	// rectangles are and the count says how many, and neither changes what is
 	// drawn - see gpu3_q21_block.
 	const bool q21_inter = q18 != NULL  &&  strcmp( q18, "interleaved" ) == 0;
+	// Q23 §13. "synthetic" is the presentation grid: 256 deterministic PIXVALs
+	// plus the borders, presented 1:1, which is the only scene whose content was
+	// chosen for what the CONVERSION could get wrong rather than for what the
+	// engine happens to draw.
+	const bool q23_synth = q18 != NULL  &&  strcmp( q18, "synthetic" ) == 0;
 	const long q21_count = (e = getenv( "SIMUTRANS_Q21_COMMANDS" )) && *e ? atol( e ) : 100;
 	int q21_mode = 4;
 	if(  (e = getenv( "SIMUTRANS_Q21_MODE" )) != NULL  &&  *e  ) {
@@ -4522,6 +4905,18 @@ int gpu3_scene_main()
 		if(  !ok  ) { return EXIT_FAILURE; }
 	}
 
+	/*
+	 * Q23 §3. The same shape of gate, for the same reason. If the swapchain
+	 * texture cannot be read back on this device, every presentation comparison
+	 * below it would be a comparison of something else, and the phase has to say
+	 * so at the top rather than produce numbers about a proxy.
+	 */
+	if(  is_gpu  &&  getenv( "SIMUTRANS_Q23_PROBE" )  ) {
+		const bool ok = gpu3_probe_present_readback();
+		dbg->message( "gpu3_scene", "Q23 readback probe: %s", ok ? "PASS" : "FAIL" );
+		if(  !ok  ) { return EXIT_FAILURE; }
+	}
+
 	const bool do_sweep = getenv( "SIMUTRANS_Q16B_SWEEP" ) != NULL;
 	if(  do_sweep  ) {
 		dbg->message( "gpu3_scene", "state sweep over %d states, one per frame", (int)lengthof( sweep ) );
@@ -4651,6 +5046,10 @@ int gpu3_scene_main()
 			gpu3_q20_text_block( screen.w, screen.h, (int)q20_count );
 			if(  f == 1  &&  getenv( "SIMUTRANS_Q20_PROBE" )  ) { gpu3_q20_probe_callbacks(); }
 		}
+		if(  q23_synth  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q23_synthetic_block( screen.w, screen.h );
+		}
 		if(  q21_inter  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q21_block( screen.w, screen.h, (int)q21_count, q21_mode );
@@ -4683,6 +5082,12 @@ int gpu3_scene_main()
 			int rw = 0, rh = 0;
 			if(  gpu3_readback( fb, &rw, &rh )  ) {
 				gpu3_write_capture( fb, rw, rh, dir, tag, f );
+				// Q23 §17. LEVEL 2, and only ever after LEVEL 1: the logical image
+				// is written first and compared against software exactly as before,
+				// and the presentation comparison is a second, separate answer.
+				if(  strcmp( gpu3_present_readback_mode(), "off" ) != 0  ) {
+					q23_write_presentation( fb, rw, rh, dir, tag, f );
+				}
 			}
 			else {
 				dbg->error( "gpu3_scene", "readback failed: %s", gpu3_last_error() );
