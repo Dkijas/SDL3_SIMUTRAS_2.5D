@@ -33,6 +33,11 @@ cbuffer Params : register(b0, space3)
 
 #define MODE_COVERAGE 0
 #define MODE_TINT     1
+// Q18. draw_array is a raw block of PIXVALs: no palette, no coverage, no blend.
+// It shares this pass because it shares everything that matters - the same
+// R16 target, the same background patch for the part of the block that the clip
+// removed, the same scissor. Only the fetch differs.
+#define MODE_ARRAY    2
 
 // Negative-control bits. Only the two that can ONLY live in a shader are here;
 // the other eighteen are host-side, because that is where the mistake they
@@ -107,6 +112,12 @@ float4 main(PSInput input) : SV_Target0
 	const int cy = Y - tcfg2.y;
 	if (cx < 0 || cy < 0 || cx >= tcfg2.z || cy >= tcfg2.w) {
 		return float4((float)bg / 65535.0f, 0.0f, 0.0f, 0.0f);
+	}
+
+	if (mode == MODE_ARRAY) {
+		// trunk copies the words across. No resolution, no blending, no test.
+		const uint v = load16(CovTex, cx, cy);
+		return float4((float)(v & 0xFFFFu) / 65535.0f, 0.0f, 0.0f, 0.0f);
 	}
 
 #ifdef Q17_TEXT_STALE
