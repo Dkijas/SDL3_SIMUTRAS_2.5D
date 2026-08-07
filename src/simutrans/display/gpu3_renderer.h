@@ -213,6 +213,17 @@ struct gpu3_stats_t {
 	long w_cb_reuse_attempts;     ///< §27: a submitted buffer touched again
 	long w_frames_no_present;     ///< late acquire found nothing; g_target kept
 
+	/*
+	 * Q23. The presented image. Kept apart from the readbacks of g_target that
+	 * every phase since Q16b has been doing, because the whole point of this one
+	 * is that it reads a different texture.
+	 */
+	long x_readbacks;             ///< presented captures actually fetched
+	long x_readback_passes;       ///< copy passes recorded for them
+	uint64 x_readback_bytes;
+	long x_present_passes;        ///< presentation render passes
+	long x_present_draws;
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -402,7 +413,25 @@ enum gpu3_control_t {
 	GPU3_CTL_W_FS_DROP       = 513,  ///< 13: pending commands lost on fullscreen
 	GPU3_CTL_W_ATLAS_REBUILD = 514,  ///< 18: the atlas rebuilt for no reason
 	GPU3_CTL_W_STALE_PRESENT = 515,  ///< 18b: the final copy uses the previous frame
-	GPU3_CTL_W_UNREACHED     = 516   ///< 29: a mutation its own scene cannot reach
+	GPU3_CTL_W_UNREACHED     = 516,  ///< 29: a mutation its own scene cannot reach
+
+	/*
+	 * Q23. Ids from 601. The ones that mutate the REFERENCE - channel order,
+	 * alpha, crop, clamp - live in the harness and start at 620, because a
+	 * mutation of the expected image is not a mutation of the renderer and mixing
+	 * them in one enum would hide which side of the comparison was being broken.
+	 */
+	GPU3_CTL_X_READ_TARGET   = 601,  ///< read g_target and call it the presented image
+	GPU3_CTL_X_READ_AUX      = 602,  ///< read the auxiliary texture, never copied into
+	GPU3_CTL_X_COPY_BEFORE   = 603,  ///< record the readback before the presentation pass
+	GPU3_CTL_X_OTHER_CB      = 604,  ///< touch the swapchain from a different buffer
+	GPU3_CTL_X_TB_FAIL       = 605,  ///< transfer buffer allocation fails
+	GPU3_CTL_X_TEX_FAIL      = 606,  ///< capture texture allocation fails
+	GPU3_CTL_X_MAP_FAIL      = 607,  ///< mapping fails
+	GPU3_CTL_X_PITCH         = 608,  ///< one pixel short per row
+	GPU3_CTL_X_STALE         = 609,  ///< keep the previous frame's capture
+	GPU3_CTL_X_COUNT_ONLY    = 610,  ///< the counter moves, the bytes never arrive
+	GPU3_CTL_X_LINEAR        = 611   ///< the presentation sampler becomes linear
 };
 
 
@@ -453,6 +482,23 @@ void gpu3_report_commands();
 /// Q22 §5: runs the offscreen-submit + late-acquire sequence on the live device
 /// and checks the pixels. The header says it is legal; this says the driver agrees.
 bool gpu3_probe_contract();
+
+/*
+ * Q23 §3. The gate for this phase: present eight known bands and read the
+ * swapchain texture back on the command buffer that acquired it. Answers
+ * DIRECT_READBACK_OK / _FAILED for THIS device, which is a different question
+ * from "does the header allow it".
+ */
+bool gpu3_probe_present_readback();
+
+/// The presented image of the last captured frame, in the swapchain's own
+/// physical byte order. NULL until a frame has been read back.
+const void *gpu3_presented_pixels();
+int  gpu3_presented_width();
+int  gpu3_presented_height();
+int  gpu3_presented_row_pitch();
+long gpu3_presented_frame();
+const char *gpu3_present_readback_mode();
 
 
 /// §22: which text path is in force. There is no third value and no silent

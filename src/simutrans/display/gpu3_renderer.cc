@@ -248,6 +248,38 @@ static long   g_swap_gen = 1;
 static PIXVAL g_pal_shadow[GPU3_PAL_W * GPU3_PAL_ROWS];
 static bool   g_pal_shadow_valid = false;
 
+/*
+ * Q23. Reading back the image that is actually presented.
+ *
+ * Everything this project has compared since Q16b is g_target, which is the
+ * right object to compare - the software renderer has an exact counterpart for
+ * it - but it stops one step short of the screen. A defect confined to
+ * present.frag, to the channel order, to the viewport or to the swapchain
+ * format would have been invisible to every phase so far, and Q22's control 18
+ * is inert for exactly that reason.
+ *
+ * So the destination itself is read. DIRECT is the only mode that observes the
+ * swapchain texture; COPY observes the same bytes with one hop in between; PROXY
+ * observes a second render of the same pass and is NOT evidence about the
+ * swapchain, which is why it has to be labelled rather than counted (§7).
+ *
+ * The whole of it is off unless asked for, and a request that cannot be honoured
+ * is an error rather than a downgrade (§36).
+ */
+enum gpu3_rb_mode_t { GPU3_RB_OFF = 0, GPU3_RB_DIRECT, GPU3_RB_COPY, GPU3_RB_PROXY };
+static gpu3_rb_mode_t g_rb_mode = GPU3_RB_OFF;
+static SDL_GPUTransferBuffer *g_rb_tb = NULL;      ///< DOWNLOAD, presented pixels
+static size_t g_rb_tb_bytes = 0;
+static SDL_GPUTexture *g_rb_tex = NULL;            ///< COPY/PROXY only
+static Uint32 g_rb_tex_w = 0, g_rb_tex_h = 0;
+static Uint8 *g_rb_px = NULL;                      ///< the physical bytes, as read
+static size_t g_rb_px_bytes = 0;
+static Uint32 g_rb_w = 0, g_rb_h = 0;
+static Uint32 g_rb_row_pitch = 0;                  ///< bytes between rows, as asked for
+static SDL_GPUSampler *g_rb_linear = NULL;         ///< control 611 only
+static long   g_rb_frame = -1;
+static bool   g_rb_valid = false;
+
 /// The tint payload. The only kind whose item struct did not already exist,
 /// because Q17 put a tint straight on the GPU instead of into a list.
 struct gpu3_tint_t { Sint32 x0, y0, x1, y1; Uint16 colour; };
@@ -377,6 +409,11 @@ static gpu3_timing_t t_pal     = { "palette_copy", {}, 0, 0 };
 static gpu3_timing_t t_fr_up   = { "frame_upload", {}, 0, 0 };
 static gpu3_timing_t t_fr_noup = { "frame_noupload", {}, 0, 0 };
 static gpu3_timing_t t_rz      = { "resize",       {}, 0, 0 };
+// Q23 §38. The instrumentation's own cost, in the four pieces it is actually
+// made of, because "readback is slow" is not a number anyone can act on.
+static gpu3_timing_t t_rb_rec  = { "rb_record",    {}, 0, 0 };
+static gpu3_timing_t t_rb_wait = { "rb_fence",     {}, 0, 0 };
+static gpu3_timing_t t_rb_map  = { "rb_map",       {}, 0, 0 };
 // Q17. §21 asks for the text phases apart from the sprite ones, because a text
 // frame that uploads and a text frame that hits the cache differ by exactly the
 // upload and there is no way to see that from a frame total.
@@ -1264,6 +1301,24 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			return false;
 		}
 
+		/*
+		 * Q23 §36. Same contract as every other path switch here: the values are
+		 * named, anything else is refused, and there is no silent fallback. "1"
+		 * means the direct read of the swapchain and nothing else - if this device
+		 * cannot do it, the run fails and says so rather than quietly handing back
+		 * a proxy that would be reported as though it were the real destination.
+		 */
+		const char *rb = SDL_getenv( "GPU3_PRESENT_READBACK" );
+		if(  !rb  ) { rb = SDL_getenv( "SIMUTRANS_GPU3_PRESENT_READBACK" ); }
+		if(  !rb  ||  SDL_strcmp( rb, "0" ) == 0  )   { g_rb_mode = GPU3_RB_OFF; }
+		else if(  SDL_strcmp( rb, "1" ) == 0  )       { g_rb_mode = GPU3_RB_DIRECT; }
+		else if(  SDL_strcmp( rb, "copy" ) == 0  )    { g_rb_mode = GPU3_RB_COPY; }
+		else if(  SDL_strcmp( rb, "proxy" ) == 0  )   { g_rb_mode = GPU3_RB_PROXY; }
+		else {
+			fail( "GPU3_PRESENT_READBACK=\"%s\" is not 0, 1, copy or proxy", rb );
+			return false;
+		}
+
 		gpu3_cl_set_emit( q21_emit );
 		gpu3_cl_reset();
 		// §8. Off by default: it is one entry per command and a ring scan per
@@ -1646,6 +1701,20 @@ void gpu3_destroy()
 		g_stats.transfer_buffers_destroyed++;
 	}
 	free( g_verts );  g_verts = NULL;  g_verts_cap = 0;
+
+	// Q23 §48. The instrumentation owns three things and gives all three back;
+	// the counters are what say so, rather than the absence of a crash.
+	if(  g_rb_tb  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_rb_tb );
+		g_rb_tb = NULL;
+		g_rb_tb_bytes = 0;
+		g_stats.transfer_buffers_destroyed++;
+	}
+	if(  g_rb_tex  ) { release_texture( g_rb_tex ); g_rb_tex = NULL; g_rb_tex_w = g_rb_tex_h = 0; }
+	if(  g_rb_linear  ) { SDL_ReleaseGPUSampler( g_dev, g_rb_linear ); g_rb_linear = NULL; g_stats.samplers_destroyed++; }
+	free( g_rb_px );  g_rb_px = NULL;  g_rb_px_bytes = 0;
+	g_rb_valid = false;
+	g_rb_frame = -1;
 
 	if(  g_nearest  ) { SDL_ReleaseGPUSampler( g_dev, g_nearest ); g_nearest = NULL; g_stats.samplers_destroyed++; }
 	if(  g_present_pipe  ) { SDL_ReleaseGPUGraphicsPipeline( g_dev, g_present_pipe ); g_present_pipe = NULL; g_stats.pipelines_destroyed++; }
@@ -4640,6 +4709,17 @@ void gpu3_report_commands()
 	              g_stats.swapchain_recreations, g_target_gen - 1,
 	              g_stats.w_scratch_recreations,
 	              g_stats.at_page_recreations, g_stats.tb_page_recreations );
+	// §35: the presentation and its readback counted apart from the logical
+	// renderer's passes, which is the only way to see that the instrumentation
+	// added exactly one copy pass and nothing else.
+	dbg->message( "q23", "readback=%s present_passes=%ld present_draws=%ld"
+	              " readback_passes=%ld readbacks=%ld readback_bytes=%llu"
+	              " capture=%ux%u pitch=%u frame=%ld",
+	              gpu3_present_readback_mode(),
+	              g_stats.x_present_passes, g_stats.x_present_draws,
+	              g_stats.x_readback_passes, g_stats.x_readbacks,
+	              (unsigned long long)g_stats.x_readback_bytes,
+	              g_rb_w, g_rb_h, g_rb_row_pitch, g_rb_frame );
 
 	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) {
 		dbg->message( "q21", "command path: legacy (three batches, at most one non-empty)" );
@@ -4660,6 +4740,331 @@ void gpu3_report_commands()
 	              (unsigned long long)g_stats.u_snap_texels );
 	dbg->message( "q21", "  executions %ld, schedule high-water %ld runs, barriers %ld",
 	              g_stats.u_executions, g_stats.u_sched_high_water, g_stats.u_barriers );
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* Q23: reading the presented image                                           */
+/* ------------------------------------------------------------------------ */
+
+/// Q22's fill, reused rather than rewritten: the probe needs a known target and
+/// this is the one whose output Q22 already checked pixel by pixel.
+static void probe_fill(SDL_GPUCommandBuffer *cb, int x0, int y0, int x1, int y1,
+                       PIXVAL colour, bool load);
+
+/// Bytes per pixel of the swapchain, refused rather than guessed. Q23 compares
+/// bytes, so a format this code does not understand has to stop the run instead
+/// of being read as though it were BGRA8.
+static Uint32 q23_swap_bpp()
+{
+	const SDL_GPUTextureFormat f = SDL_GetGPUSwapchainTextureFormat( g_dev, g_window );
+	switch(  f  ) {
+		case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
+		case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+			return 4;
+		default:
+			return 0;
+	}
+}
+
+
+static bool q23_ensure_capture(Uint32 w, Uint32 h)
+{
+	const Uint32 bpp = q23_swap_bpp();
+	if(  bpp == 0  ) {
+		fail( "Q23: swapchain format %s is not an 8888 format this comparison understands", g_swapfmt );
+		return false;
+	}
+
+	/*
+	 * §31. The pitch is asked for explicitly and recorded, because "width times
+	 * four" is an assumption about a layout the API chooses, not a fact about it,
+	 * and a comparison that silently reads padded rows would fail in a way that
+	 * looks like a renderer bug.
+	 */
+	g_rb_row_pitch = w * bpp;
+	const size_t need = (size_t)g_rb_row_pitch * (size_t)h;
+
+	if(  g_rb_tb  &&  g_rb_tb_bytes < need  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_rb_tb );
+		g_stats.transfer_buffers_destroyed++;
+		g_rb_tb = NULL;
+	}
+	if(  !g_rb_tb  ) {
+		// Control 605: the allocation fails. §40 wants this loud, and the only way
+		// to know it is loud is to make it fail on purpose.
+		if(  g_control == GPU3_CTL_X_TB_FAIL  ) {
+			fail( "control 605: transfer buffer allocation refused" );
+			return false;
+		}
+		SDL_GPUTransferBufferCreateInfo tci;
+		SDL_zero( tci );
+		tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		tci.size = (Uint32)need;
+		g_rb_tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+		if(  !g_rb_tb  ) { fail( "Q23 download buffer: %s", SDL_GetError() ); return false; }
+		g_rb_tb_bytes = need;
+		g_stats.transfer_buffers_created++;
+	}
+
+	/*
+	 * Controls 602 and 606 mutate the capture TEXTURE, which the direct mode does
+	 * not otherwise create - so both were inert, firing into a pointer that was
+	 * always NULL. The texture is built for them too: a control that cannot reach
+	 * the thing it mutates measures nothing, and this is the fourth phase in a row
+	 * where that was the failure worth naming.
+	 */
+	if(  g_rb_mode == GPU3_RB_COPY  ||  g_rb_mode == GPU3_RB_PROXY
+	     ||  g_control == GPU3_CTL_X_READ_AUX  ||  g_control == GPU3_CTL_X_TEX_FAIL  ) {
+		if(  g_rb_tex  &&  (g_rb_tex_w != w  ||  g_rb_tex_h != h)  ) {
+			release_texture( g_rb_tex );
+			g_rb_tex = NULL;
+		}
+		if(  !g_rb_tex  ) {
+			if(  g_control == GPU3_CTL_X_TEX_FAIL  ) {
+				fail( "control 606: capture texture allocation refused" );
+				return false;
+			}
+			SDL_GPUTextureCreateInfo ci;
+			SDL_zero( ci );
+			ci.type = SDL_GPU_TEXTURETYPE_2D;
+			ci.format = SDL_GetGPUSwapchainTextureFormat( g_dev, g_window );
+			ci.width = w; ci.height = h;
+			ci.layer_count_or_depth = 1;
+			ci.num_levels = 1;
+			ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+			g_rb_tex = SDL_CreateGPUTexture( g_dev, &ci );
+			if(  !g_rb_tex  ) { fail( "Q23 capture texture: %s", SDL_GetError() ); return false; }
+			g_rb_tex_w = w; g_rb_tex_h = h;
+			g_stats.textures_created++;
+		}
+	}
+
+	if(  g_rb_px_bytes < need  ) {
+		free( g_rb_px );
+		g_rb_px = (Uint8 *)malloc( need );
+		if(  !g_rb_px  ) { g_rb_px_bytes = 0; fail( "Q23 capture buffer: out of memory" ); return false; }
+		g_rb_px_bytes = need;
+	}
+	g_rb_w = w; g_rb_h = h;
+	return true;
+}
+
+
+/*
+ * §3/§10. The copy is recorded on the command buffer that acquired the
+ * swapchain, after the presentation render pass and before the submit. Nothing
+ * writes the texture between the draw and the submit, so what this reads is what
+ * is presented - the presentation is implicit in the same submit.
+ */
+static bool q23_record_readback(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *swap, Uint32 w, Uint32 h)
+{
+	if(  !q23_ensure_capture( w, h )  ) { return false; }
+	const Uint64 t0 = SDL_GetTicksNS();
+
+	SDL_GPUTexture *src = swap;
+	// Control 601: read g_target and call it the presented image. It is the
+	// mutation that makes the whole phase pointless, so it is the first one built.
+	if(  g_control == GPU3_CTL_X_READ_TARGET  ) { src = g_target; }
+	// Control 602: read the auxiliary texture without ever copying the swapchain
+	// into it - a capture that is a picture of nothing.
+	if(  g_control == GPU3_CTL_X_READ_AUX  &&  g_rb_tex  ) { src = g_rb_tex; }
+
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cb );
+	if(  !cp  ) { fail( "Q23 copy pass: %s", SDL_GetError() ); return false; }
+
+	if(  g_rb_mode == GPU3_RB_COPY  &&  g_control != GPU3_CTL_X_READ_AUX  ) {
+		SDL_GPUTextureLocation s, d;
+		SDL_zero( s ); SDL_zero( d );
+		s.texture = src;
+		d.texture = g_rb_tex;
+		SDL_CopyGPUTextureToTexture( cp, &s, &d, w, h, 1, false );
+		src = g_rb_tex;
+	}
+
+	SDL_GPUTextureRegion reg;
+	SDL_zero( reg );
+	reg.texture = src;
+	reg.w = w; reg.h = h; reg.d = 1;
+
+	SDL_GPUTextureTransferInfo di;
+	SDL_zero( di );
+	di.transfer_buffer = g_rb_tb;
+	// Control 608: one pixel short per row. Every row after the first lands
+	// shifted, which is what a wrong pitch actually looks like.
+	di.pixels_per_row = (g_control == GPU3_CTL_X_PITCH  &&  w > 1) ? w - 1 : w;
+	di.rows_per_layer = h;
+	SDL_DownloadFromGPUTexture( cp, &reg, &di );
+	SDL_EndGPUCopyPass( cp );
+
+	g_stats.copy_passes++;
+	g_stats.x_readback_passes++;
+	g_stats.x_readback_bytes += (uint64)g_rb_row_pitch * h;
+	t_add( &t_rb_rec, SDL_GetTicksNS() - t0 );
+	return true;
+}
+
+
+static bool q23_fetch_readback(long frame)
+{
+	// Control 610: the counter has already been incremented by the recording
+	// above, so a detector that only watches counters is now satisfied - and the
+	// bytes are never fetched. The anti-pattern, made runnable.
+	if(  g_control == GPU3_CTL_X_COUNT_ONLY  ) { return true; }
+	// Control 609: keep whatever the previous frame left here.
+	if(  g_control == GPU3_CTL_X_STALE  &&  g_rb_valid  ) { return true; }
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	if(  g_control == GPU3_CTL_X_MAP_FAIL  ) {
+		fail( "control 607: mapping the download buffer refused" );
+		g_rb_valid = false;
+		return false;
+	}
+	const void *px = SDL_MapGPUTransferBuffer( g_dev, g_rb_tb, false );
+	if(  !px  ) {
+		// §40: no falling back to g_target. A readback that cannot be read is a
+		// failed run, not a run with a different source.
+		fail( "Q23 map download: %s", SDL_GetError() );
+		g_rb_valid = false;
+		return false;
+	}
+	memcpy( g_rb_px, px, (size_t)g_rb_row_pitch * g_rb_h );
+	SDL_UnmapGPUTransferBuffer( g_dev, g_rb_tb );
+	t_add( &t_rb_map, SDL_GetTicksNS() - t0 );
+
+	g_rb_frame = frame;
+	g_rb_valid = true;
+	g_stats.x_readbacks++;
+	return true;
+}
+
+
+/*
+ * §3/§4. The gate. Fill the target with eight horizontal bands of known RGB565,
+ * present it, read the swapchain back on the acquiring command buffer, and check
+ * every row against the band it must contain.
+ *
+ * The bands are what make this a measurement rather than a smoke test: a wrong
+ * row pitch shifts them, a wrong channel order swaps red and blue inside them, a
+ * flipped image reverses their order, and a readback that quietly returned an
+ * empty buffer has none of them.
+ */
+bool gpu3_probe_present_readback()
+{
+	if(  !g_dev  ||  !g_target  ||  !g_sprite_pipe  ||  !g_present_pipe  ) {
+		dbg->error( "q23_probe", "device not ready" );
+		return false;
+	}
+	if(  g_in_frame  ) { dbg->error( "q23_probe", "inside a frame" ); return false; }
+
+	static const PIXVAL band[8] = {
+		0x0000,   // black
+		0xFFFF,   // white
+		0xF800,   // red
+		0x07E0,   // green
+		0x001F,   // blue
+		0x7BEF,   // mid grey
+		0x8410,   // another grey, different low bits
+		0x1234    // arbitrary
+	};
+
+	SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer( g_dev );
+	if(  !cb  ) { dbg->error( "q23_probe", "command buffer: %s", SDL_GetError() ); return false; }
+
+	for(  int i = 0;  i < 8;  i++  ) {
+		const int y0 = (int)((long)g_th * i / 8);
+		const int y1 = (int)((long)g_th * (i + 1) / 8);
+		probe_fill( cb, 0, y0, g_tw, y1, band[i], i > 0 );
+	}
+
+	SDL_GPUTexture *sw = NULL;
+	Uint32 sw_w = 0, sw_h = 0;
+	const bool acq = SDL_WaitAndAcquireGPUSwapchainTexture( cb, g_window, &sw, &sw_w, &sw_h );
+	if(  !acq  ||  !sw  ) {
+		dbg->error( "q23_probe", "no swapchain texture: %s", SDL_GetError() );
+		SDL_SubmitGPUCommandBuffer( cb );
+		return false;
+	}
+
+	{
+		Sint32 params[4];
+		memset( params, 0, sizeof(params) );
+		params[0] = g_tw; params[1] = g_th;
+		SDL_GPUColorTargetInfo cti;
+		SDL_zero( cti );
+		cti.texture = sw;
+		cti.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		cti.store_op = SDL_GPU_STOREOP_STORE;
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( cb, &cti, 1, NULL );
+		SDL_GPUViewport vp = { 0.0f, 0.0f, (float)sw_w, (float)sw_h, 0.0f, 1.0f };
+		SDL_SetGPUViewport( rp, &vp );
+		SDL_Rect full = { 0, 0, (int)sw_w, (int)sw_h };
+		SDL_SetGPUScissor( rp, &full );
+		SDL_BindGPUGraphicsPipeline( rp, g_present_pipe );
+		SDL_GPUTextureSamplerBinding b;
+		b.texture = g_target; b.sampler = g_nearest;
+		SDL_BindGPUFragmentSamplers( rp, 0, &b, 1 );
+		SDL_PushGPUFragmentUniformData( cb, 0, params, sizeof(params) );
+		SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+		SDL_EndGPURenderPass( rp );
+	}
+
+	const gpu3_rb_mode_t saved = g_rb_mode;
+	if(  g_rb_mode == GPU3_RB_OFF  ) { g_rb_mode = GPU3_RB_DIRECT; }
+	const bool rec = q23_record_readback( cb, sw, sw_w, sw_h );
+	dbg->message( "q23_probe", "download command accepted: %s", rec ? "yes" : "no" );
+	if(  !rec  ) { SDL_SubmitGPUCommandBuffer( cb ); g_rb_mode = saved; return false; }
+
+	const Uint64 tw0 = SDL_GetTicksNS();
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cb );
+	dbg->message( "q23_probe", "submit accepted: %s", f ? "yes" : SDL_GetError() );
+	if(  !f  ) { g_rb_mode = saved; return false; }
+	const bool waited = SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+	SDL_ReleaseGPUFence( g_dev, f );
+	const double us_wait = (double)(SDL_GetTicksNS() - tw0) / 1000.0;
+	dbg->message( "q23_probe", "fence completed: %s, %.1f us", waited ? "yes" : "no", us_wait );
+
+	const bool got = q23_fetch_readback( 0 );
+	g_rb_mode = saved;
+	dbg->message( "q23_probe", "transfer buffer mapped: %s", got ? "yes" : "no" );
+	if(  !got  ) { return false; }
+
+	// --- what came back ----------------------------------------------------
+	const Uint32 bpp = 4;
+	long wrong = 0, first_x = -1, first_y = -1;
+	Uint8 fe[4] = { 0, 0, 0, 0 }, fa[4] = { 0, 0, 0, 0 };
+	for(  Uint32 y = 0;  y < g_rb_h;  y++  ) {
+		const int i = (int)((long)y * 8 / (g_th ? g_th : 1));
+		const PIXVAL v = band[i < 8 ? i : 7];
+		const Uint8 er = (Uint8)(((v >> 11) & 0x1Fu) * 0xFFu / 0x1Fu);
+		const Uint8 eg = (Uint8)(((v >>  5) & 0x3Fu) * 0xFFu / 0x3Fu);
+		const Uint8 eb = (Uint8)(( v        & 0x1Fu) * 0xFFu / 0x1Fu);
+		for(  Uint32 x = 0;  x < g_rb_w;  x++  ) {
+			const Uint8 *p = g_rb_px + (size_t)y * g_rb_row_pitch + (size_t)x * bpp;
+			// physical B8G8R8A8: byte 0 blue, byte 1 green, byte 2 red, byte 3 alpha
+			if(  p[2] != er  ||  p[1] != eg  ||  p[0] != eb  ||  p[3] != 0xFF  ) {
+				if(  wrong == 0  ) {
+					first_x = (int)x; first_y = (int)y;
+					fe[0] = er; fe[1] = eg; fe[2] = eb; fe[3] = 0xFF;
+					fa[0] = p[2]; fa[1] = p[1]; fa[2] = p[0]; fa[3] = p[3];
+				}
+				wrong++;
+			}
+		}
+	}
+
+	const Uint8 *p0 = g_rb_px;
+	const Uint8 *pl = g_rb_px + (size_t)(g_rb_h - 1) * g_rb_row_pitch + (size_t)(g_rb_w - 1) * bpp;
+	dbg->message( "q23_probe", "driver=%s format=%s size=%ux%u row_pitch=%u padding=%u bytes=%zu",
+	              g_driver, g_swapfmt, g_rb_w, g_rb_h, g_rb_row_pitch,
+	              g_rb_row_pitch - g_rb_w * bpp, (size_t)g_rb_row_pitch * g_rb_h );
+	dbg->message( "q23_probe", "first pixel BGRA=%02X%02X%02X%02X  last pixel BGRA=%02X%02X%02X%02X",
+	              p0[0], p0[1], p0[2], p0[3], pl[0], pl[1], pl[2], pl[3] );
+	dbg->message( "q23_probe", "band check: wrong=%ld first=(%d,%d) expected RGBA=%02X%02X%02X%02X"
+	              " actual RGBA=%02X%02X%02X%02X  VERDICT=%s",
+	              wrong, first_x, first_y, fe[0], fe[1], fe[2], fe[3], fa[0], fa[1], fa[2], fa[3],
+	              wrong == 0 ? "DIRECT_READBACK_OK" : "DIRECT_READBACK_FAILED" );
+	return wrong == 0;
 }
 
 
@@ -4874,6 +5279,13 @@ bool gpu3_end_frame()
 		}
 	}
 
+	// Control 603: record the readback BEFORE the presentation pass, so what is
+	// captured is whatever the swapchain texture held on acquisition instead of
+	// what this frame composed into it.
+	if(  g_rb_mode != GPU3_RB_OFF  &&  g_swap_tx  &&  g_control == GPU3_CTL_X_COPY_BEFORE  ) {
+		q23_record_readback( g_cmd, g_swap_tx, g_swap_w, g_swap_h );
+	}
+
 	if(  g_swap_tx  ) {
 		Sint32 params[4];
 		memset( params, 0, sizeof(params) );
@@ -4897,13 +5309,69 @@ bool gpu3_end_frame()
 		SDL_BindGPUGraphicsPipeline( rp, g_present_pipe );
 		SDL_GPUTextureSamplerBinding b;
 		b.texture = (g_control == GPU3_CTL_W_STALE_PRESENT && g_scratch) ? g_scratch : g_target;
+		/*
+		 * Control 611 / §23. Bind a LINEAR sampler for the presentation. It is
+		 * expected to change nothing, and that expectation is the evidence: the
+		 * shader reads with Load(), a texel fetch, and a texel fetch does not go
+		 * through the sampler at all. The control is built so the claim can be
+		 * measured instead of asserted, and it is reported INERT BY DESIGN rather
+		 * than counted as a pass.
+		 */
 		b.sampler = g_nearest;
+		if(  g_control == GPU3_CTL_X_LINEAR  ) {
+			// File scope, not function scope: a static inside the function would
+			// survive a device recreation as a dangling handle, and §48 asks for the
+			// count of what is alive at shutdown to be true under a control too.
+			if(  !g_rb_linear  ) {
+				SDL_GPUSamplerCreateInfo sci;
+				SDL_zero( sci );
+				sci.min_filter = SDL_GPU_FILTER_LINEAR;
+				sci.mag_filter = SDL_GPU_FILTER_LINEAR;
+				sci.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+				sci.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+				g_rb_linear = SDL_CreateGPUSampler( g_dev, &sci );
+				g_stats.samplers_created++;
+			}
+			if(  g_rb_linear  ) { b.sampler = g_rb_linear; }
+		}
 		SDL_BindGPUFragmentSamplers( rp, 0, &b, 1 );
 		SDL_PushGPUFragmentUniformData( g_cmd, 0, params, sizeof(params) );
 		SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
 		SDL_EndGPURenderPass( rp );
 		g_stats.render_passes++; g_stats.f_render_passes++;
 		g_stats.draws++;         g_stats.f_draws++;
+		g_stats.x_present_passes++;
+		g_stats.x_present_draws++;
+	}
+
+	/*
+	 * Q23 §3. The presented image is read here: after the pass that wrote it,
+	 * before the submit that presents it, on the buffer that acquired it. Nothing
+	 * touches the texture in between, so these bytes are the presented ones.
+	 *
+	 * Control 604 asks what happens if the swapchain is referenced from a
+	 * DIFFERENT command buffer. It is recorded rather than run: see the note by
+	 * the control table.
+	 */
+	bool want_fence = false;
+	if(  g_rb_mode != GPU3_RB_OFF  &&  g_swap_tx  &&  g_control != GPU3_CTL_X_COPY_BEFORE  ) {
+		if(  g_control == GPU3_CTL_X_OTHER_CB  ) {
+			/*
+			 * §45. Referencing the swapchain texture from a buffer that did not
+			 * acquire it is undefined behaviour, not an error the API reports. It is
+			 * refused here rather than performed: a control that has to invoke UB to
+			 * fire proves nothing about the code, and a crash it produced would be a
+			 * fact about this driver on this afternoon.
+			 */
+			dbg->message( "q23_control", "control 604: referencing the swapchain from another"
+			              " command buffer is undefined behaviour, not run" );
+		}
+		else {
+			want_fence = q23_record_readback( g_cmd, g_swap_tx, g_swap_w, g_swap_h );
+		}
+	}
+	else if(  g_rb_mode != GPU3_RB_OFF  &&  g_swap_tx  ) {
+		want_fence = true;
 	}
 
 	// Everything from begin_frame to here is CPU-side recording: the copy
@@ -4911,7 +5379,29 @@ bool gpu3_end_frame()
 	t_add( &t_record, t0 - g_frame_t0 );
 
 	const Uint64 ts0 = SDL_GetTicksNS();
-	const bool ok = SDL_SubmitGPUCommandBuffer( g_cmd );
+	bool ok;
+	if(  want_fence  ) {
+		/*
+		 * §38/§39. The fence turns a pipelined frame into a synchronous one, which
+		 * is exactly why the readback is off by default and why a run with it on is
+		 * not a benchmark. The wait is measured on its own so the cost of the
+		 * validation is a number rather than a shrug.
+		 */
+		SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( g_cmd );
+		ok = (f != NULL);
+		if(  f  ) {
+			const Uint64 tw0 = SDL_GetTicksNS();
+			SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+			t_add( &t_rb_wait, SDL_GetTicksNS() - tw0 );
+			SDL_ReleaseGPUFence( g_dev, f );
+			// §28: stamped with the frame this capture belongs to, counted the way
+			// the caller will count it after this call returns.
+			q23_fetch_readback( g_stats.frames + 1 );
+		}
+	}
+	else {
+		ok = SDL_SubmitGPUCommandBuffer( g_cmd );
+	}
 	const Uint64 ts1 = SDL_GetTicksNS();
 	t_add( &t_submit, ts1 - ts0 );
 	if(  !ok  ) { fail( "SDL_SubmitGPUCommandBuffer: %s", SDL_GetError() ); }
@@ -5009,6 +5499,9 @@ void gpu3_report_timing()
 	t_report( &t_acquire );
 	t_report( &t_up );
 	t_report( &t_rz );
+	t_report( &t_rb_rec );
+	t_report( &t_rb_wait );
+	t_report( &t_rb_map );
 	t_report( &t_tx_look );
 	t_report( &t_tx_up );
 	t_report( &t_tx_rec );
@@ -5060,6 +5553,22 @@ const char *gpu3_device_name()        { return g_devname; }
 const char *gpu3_shader_format()      { return g_shader_suffix ? g_shader_suffix : "(none)"; }
 const char *gpu3_swapchain_format()   { return g_swapfmt; }
 const char *gpu3_present_mode()       { return g_presentmode; }
+
+const void *gpu3_presented_pixels()   { return g_rb_valid ? g_rb_px : NULL; }
+int  gpu3_presented_width()           { return (int)g_rb_w; }
+int  gpu3_presented_height()          { return (int)g_rb_h; }
+int  gpu3_presented_row_pitch()       { return (int)g_rb_row_pitch; }
+long gpu3_presented_frame()           { return g_rb_frame; }
+
+const char *gpu3_present_readback_mode()
+{
+	switch(  g_rb_mode  ) {
+		case GPU3_RB_DIRECT: return "direct";
+		case GPU3_RB_COPY:   return "copy";
+		case GPU3_RB_PROXY:  return "proxy";
+		default:             return "off";
+	}
+}
 int  gpu3_frames_in_flight()          { return g_frames_in_flight; }
 int  gpu3_target_width()              { return g_tw; }
 int  gpu3_target_height()             { return g_th; }
