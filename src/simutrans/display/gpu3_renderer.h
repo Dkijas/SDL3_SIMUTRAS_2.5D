@@ -112,6 +112,39 @@ struct gpu3_stats_t {
 	long pr_pipeline_binds;
 	long pr_array_draws;          ///< draw_array blits
 
+	/*
+	 * Q19: the atlas and the sprite batch.
+	 *
+	 * at_* is what the atlas HOLDS - pages, occupancy, the uploads that filled
+	 * it. sb_* is what the batch DID with it. They are separate because the two
+	 * claims are separate: an atlas that packs perfectly and a batch that groups
+	 * nothing is a real outcome (§42 result D) and one merged counter would hide
+	 * it.
+	 */
+	long at_pages, at_page_allocs, at_entries;
+	long at_uploads;                 ///< subregion uploads, one per new sprite
+	uint64 at_upload_bytes;
+	uint64 at_page_bytes;            ///< bytes the pages occupy, allocated
+	long at_used_texels;             ///< texels actually handed out
+	long at_rebuilds;                ///< whole-atlas rebuilds. Must stay 0.
+	long at_page_recreations;
+	long at_place_failures;
+	long at_metadata_bytes;
+
+	long sb_logical;                 ///< sprite draws handed to the batch
+	long sb_draws;                   ///< physical GPU draws it produced
+	long sb_render_passes, sb_flushes;
+	long sb_flush_page, sb_flush_clip, sb_flush_text, sb_flush_prim;
+	long sb_flush_tint, sb_flush_overlap, sb_flush_full, sb_flush_frame;
+	long sb_flush_submit, sb_flush_target, sb_flush_blend, sb_flush_unsupported;
+	long sb_vertices, sb_indices;
+	uint64 sb_buffer_bytes;          ///< bytes uploaded into the vertex buffer
+	uint64 sb_buffer_capacity;
+	long sb_buffer_reallocs, sb_buffer_high_water;
+	long sb_bg_copies;               ///< copy passes the batch actually needed
+	long sb_bg_items;                ///< items that read the target at all
+	long sb_pipeline_binds, sb_page_switches;
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -202,8 +235,46 @@ enum gpu3_control_t {
 	GPU3_CTL_P_ROUND_RADIUS  = 79,   ///< 19: an unclamped rounded-rect radius
 	GPU3_CTL_P_RESIZE_PIPE   = 80,   ///< 20: resize recreates the pipelines
 	GPU3_CTL_P_LEAK_BUFFER   = 81,   ///< 21: the vertex buffer leaks at shutdown
-	GPU3_CTL_P_CLIP_NO_FLUSH = 82    ///< extra: the clip change does not flush
+	GPU3_CTL_P_CLIP_NO_FLUSH = 82,   ///< extra: the clip change does not flush
+
+	/*
+	 * Q19. Ids from 101. Numbers 21-26 of the §36 list are not here, for the
+	 * reason that has now held for three phases: a swapped shader file, a
+	 * silent fallback the binary cannot perform, a benchmark comparing different
+	 * frames, a stale capture and a control that only checks its own switch are
+	 * not mistakes this binary can make. They are made, and caught, outside it.
+	 */
+	GPU3_CTL_A_KEY_PLAYER    = 101,  ///< 1: the atlas key carries the player
+	GPU3_CTL_A_KEY_NIGHT     = 102,  ///< 2: the atlas key carries the night level
+	GPU3_CTL_A_REUPLOAD_ALL  = 103,  ///< 3: a new sprite re-uploads every entry
+	GPU3_CTL_A_UPLOAD_COLOUR = 104,  ///< 4: a player change re-uploads
+	GPU3_CTL_A_UPLOAD_POS    = 105,  ///< 5: a position change re-uploads
+	GPU3_CTL_A_UV_OFFSET     = 106,  ///< 6: the atlas origin is off by one
+	GPU3_CTL_A_UV_WIDTH      = 107,  ///< 7: the sprite width is one too many
+	GPU3_CTL_A_UV_HEIGHT     = 108,  ///< 8: the sprite height is one too many
+	GPU3_CTL_A_NEIGHBOUR     = 109,  ///< 9: neighbours packed touching, read across
+	GPU3_CTL_A_SORT_BY_PAGE  = 110,  ///< 10: the batch reorders by atlas page
+	GPU3_CTL_A_CROSS_TEXT    = 111,  ///< 11: the batch survives a text draw
+	GPU3_CTL_A_CROSS_PRIM    = 112,  ///< 12: the batch survives a primitive
+	GPU3_CTL_A_CROSS_CLIP    = 113,  ///< 13: the quad is not clipped, the scissor is stale
+	GPU3_CTL_A_CROSS_BLEND   = 114,  ///< 14: an overlapping reader joins the batch
+	GPU3_CTL_A_FAKE_HIT      = 115,  ///< 15: a cache hit for a key never uploaded
+	GPU3_CTL_A_DUP_ENTRY     = 116,  ///< 16: every sprite gets a fresh atlas entry
+	GPU3_CTL_A_OVERFLOW      = 117,  ///< 17: a full page hands out rectangles anyway
+	GPU3_CTL_A_STUCK_PAGE0   = 118,  ///< 18: the second page is never selected
+	GPU3_CTL_A_RESIZE_ATLAS  = 119,  ///< 19: resize throws the atlas away
+	GPU3_CTL_A_LEAK_PAGE     = 120   ///< 20: one atlas page is alive at exit
 };
+
+
+/// §21: which sprite path is in force. There is no third value and no silent
+/// fallback - if the atlas cannot be built, the renderer fails to start.
+enum gpu3_sprite_path_t {
+	GPU3_SPRITE_SINGLE = 0,   ///< Q16b: one texture per sprite, one pass per draw
+	GPU3_SPRITE_ATLAS  = 1    ///< Q19: shared pages, quads, batched draws
+};
+
+gpu3_sprite_path_t gpu3_sprite_path();
 
 
 /// @p sdl_window is what dr_get_gpu_window() returned. @p driver_request is
@@ -308,11 +379,38 @@ enum gpu3_flush_reason_t {
 
 void gpu3_flush_batch(gpu3_flush_reason_t why);
 
+/// Q19. Why a SPRITE batch was emitted. §33 asks for this census by name: it is
+/// the only thing that says what stands between the ratio measured and a
+/// better one.
+enum gpu3_sprite_flush_t {
+	GPU3_SB_PAGE = 0,        ///< the next sprite lives on another atlas page
+	GPU3_SB_CLIP,            ///< kept for the census; the quad carries the clip
+	GPU3_SB_TEXT,
+	GPU3_SB_PRIM,
+	GPU3_SB_TINT,
+	GPU3_SB_OVERLAP,         ///< a reader would have read what this batch wrote
+	GPU3_SB_FULL,
+	GPU3_SB_FRAME,
+	GPU3_SB_SUBMIT,
+	GPU3_SB_TARGET,
+	GPU3_SB_BLEND,
+	GPU3_SB_UNSUPPORTED
+};
+
+void gpu3_flush_sprites(gpu3_sprite_flush_t why);
+
 /// A raw PIXVAL block, uploaded and blitted. draw_array is not a span list and
 /// not a sprite: it carries no palette indices and resolves nothing.
 bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px);
 
 long gpu3_text_entries();
+
+/// Q19 census: every resident sprite entry, its size and what it contains. The
+/// content classes are what decide whether a sprite has to read the target.
+void gpu3_report_sprites();
+
+/// Q19: the atlas occupancy table, per page. §34 and §35.
+void gpu3_report_atlas();
 
 /// A nanosecond clock and a sample sink, so the CPU side of the text path can
 /// be timed on the same scale as the GPU side. dr_time() is milliseconds, which
