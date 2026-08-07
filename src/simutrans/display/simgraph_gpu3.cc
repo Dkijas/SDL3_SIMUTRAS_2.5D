@@ -2315,7 +2315,13 @@ static bool gpu3_text_walk(const char *txt, sint32 len, gpu3_text_run_t *out, ui
 	const int oy = writing ? out->by0 : 0;
 	const int ow = writing ? out->bw : 0;
 
-	while(  iTextPos < (size_t)len  &&  decoder.has_next()  ) {
+	// Q20 control 27: trunk's n is a BYTE count. Counting codepoints is what a
+	// walk written for a fixed-width encoding does, and it shows only on a
+	// string that has a multi-byte character before the limit - which is why the
+	// stress scene passes a length limit to the accented one and nothing else.
+	long n_cp = 0;
+	while(  (ctl == GPU3_CTL_X_UTF8_CODEPOINT ? n_cp : (long)iTextPos) < (long)len  &&  decoder.has_next()  ) {
+		n_cp++;
 		utf32 c;
 		// Control 6: read one BYTE per character, which is what a text walk
 		// written against ASCII does. It has to mis-decode, not merely miscount:
@@ -2355,6 +2361,19 @@ static bool gpu3_text_walk(const char *txt, sint32 len, gpu3_text_run_t *out, ui
 					for(  int gx = 0;  gx < glyph.width;  gx++  ) {
 						if(  src[gx] == 0  ) { continue; }
 						if(  row[gx] != 0  ) { tx_overlaps++; }
+						/*
+						 * Q20 control 28: where two glyphs meet, ADD the alphas and
+						 * blend once. It is the arithmetic everyone reaches for -
+						 * "two 30 % coverages are one 60 % coverage" - and it is
+						 * wrong for the reason Q17's whole finding is about:
+						 * blend(blend(bg,c,a1),c,a2) is not blend(bg,c,a1+a2),
+						 * because >>5 truncates twice.
+						 */
+						if(  ctl == GPU3_CTL_X_ALPHA_ONCE  &&  row[gx] != 0  ) {
+							const int sum = (int)row[gx] + (int)src[gx];
+							row[gx] = (uint8)(sum > 32 ? 32 : sum);
+							continue;
+						}
 						row[gx] = src[gx];
 					}
 				}
@@ -2442,7 +2461,56 @@ static void gpu3_draw_text_per_glyph(scr_coord_val x, scr_coord_val y, const cha
 	int pen = 0;
 	tx_split_draws++;
 
-	while(  iTextPos < (size_t)len  &&  decoder.has_next()  ) {
+	/*
+	 * Q20 control 13: draw the glyphs of this string in reverse. Every glyph is
+	 * still drawn, at the same place, with the same alpha - only the ORDER
+	 * changes, and only where two of them share a texel does that matter. Which
+	 * is the whole reason this string is on this path: it was put here because
+	 * its glyphs overlap.
+	 *
+	 * A first pass collects them so the second can run backwards. That is
+	 * deliberately not how the correct path works - it walks once, forwards.
+	 */
+	if(  ctl == GPU3_CTL_X_GLYPH_REORDER  ) {
+		struct { utf32 c; int pen; } gl[256];
+		int n = 0;
+		while(  iTextPos < (size_t)len  &&  decoder.has_next()  &&  n < 256  ) {
+			const utf32 c = decoder.next();
+			iTextPos = decoder.get_position() - (utf8 const *)txt;
+			if(  c == '\n'  ) { break; }
+			gl[n].c = gpu3_font.is_valid_glyph( c ) ? c : 0;
+			gl[n].pen = pen;
+			pen += gpu3_font.get_glyph_advance( gl[n].c );
+			n++;
+		}
+		for(  int i = n - 1;  i >= 0;  i--  ) {
+			const font_t::glyph_t &glyph = gpu3_font.get_glyph( gl[i].c );
+			if(  glyph.width <= 0  ||  glyph.height <= 0  ||  !glyph.bitmap  ) { continue; }
+			uint64 gkey = 1469598103934665603ULL;
+			gkey ^= (uint64)gpu3_font_gen; gkey *= 1099511628211ULL;
+			gkey ^= 0x47u;                 gkey *= 1099511628211ULL;
+			gkey ^= (uint64)gl[i].c;       gkey *= 1099511628211ULL;
+			const int gx = x + gl[i].pen + glyph.left;
+			const int gy = y + glyph.top;
+			const bool have = gpu3_text_resident( gkey );
+			if(  !gpu3_bind_text( gkey, glyph.width, glyph.height, have ? NULL : glyph.bitmap,
+			                      color, gx, gy, cL, cT, cR, cB )  ) { return; }
+			gpu3_text_params_t p;
+			memset( &p, 0, sizeof(p) );
+			p.colour = color;
+			p.cov_x = gx;          p.cov_y = gy;
+			p.cov_w = glyph.width; p.cov_h = glyph.height;
+			p.clip_x0 = cL;        p.clip_y0 = cT;
+			p.clip_x1 = cR;        p.clip_y1 = cB;
+			gpu3_draw_text_run( &p );
+			tx_split_glyphs++;
+		}
+		return;
+	}
+
+	long n_cp = 0;
+	while(  (ctl == GPU3_CTL_X_UTF8_CODEPOINT ? n_cp : (long)iTextPos) < (long)len  &&  decoder.has_next()  ) {
+		n_cp++;
 		utf32 c;
 		if(  ctl == GPU3_CTL_T_UTF8_TRUNC  ) {
 			c = (utf32)(unsigned char)txt[iTextPos];
@@ -2569,7 +2637,16 @@ static scr_coord_val gpu3_draw_text_clipped_n(scr_coord_val x, scr_coord_val y, 
 		memset( tx_cov, 0, (size_t)run.bw * (size_t)run.bh );
 		const long before = tx_overlaps;
 		gpu3_text_walk( txt, len, &run, tx_cov );
-		if(  tx_overlaps > before  ) {
+		// Q20 control 12: draw it from the combined coverage anyway. Q17's whole
+		// finding is that this is not the same picture, and the temptation to do
+		// it is exactly why the finding needs a control: one texture and one draw
+		// for a colliding string is faster, simpler, and wrong.
+		// Control 28 has to take this branch too. It changes the COMPOSED
+		// coverage, and the composed coverage of a colliding string is thrown
+		// away by the split - so a version that only changed the arithmetic
+		// mutated a buffer nobody read. Q17's control 7 failed the same way.
+		if(  tx_overlaps > before  &&  gpu3_control() != GPU3_CTL_X_GLYPH_MERGE
+		                          &&  gpu3_control() != GPU3_CTL_X_ALPHA_ONCE  ) {
 			// Not a tolerance and not a shrug: this string cannot be drawn from
 			// one coverage texture without changing what trunk computes, so it
 			// is remembered and drawn glyph by glyph from here on.
@@ -2829,6 +2906,35 @@ static void gpu3_report()
 	              s->at_place_failures, s->at_metadata_bytes );
 
 	gpu3_report_atlas();
+
+	// Q20 §25/§26. The same two lines the sprite batch prints, for text, and on
+	// BOTH paths so a single run and a batch run can be diffed instead of read.
+	dbg->message( "gpu3_report", "text path=%s logical=%ld draws=%ld ratio=%.1f"
+	              " render_passes=%ld flushes=%ld bg_copies=%ld"
+	              " vertices=%ld bytes=%llu capacity=%llu reallocs=%ld high_water=%ld"
+	              " pipeline_binds=%ld",
+	              gpu3_text_path() == GPU3_TEXT_BATCH ? "batch" : "single",
+	              s->tb_logical, s->tb_draws,
+	              s->tb_draws > 0 ? (double)s->tb_logical / (double)s->tb_draws : 0.0,
+	              s->tb_render_passes, s->tb_flushes, s->tb_bg_copies,
+	              s->tb_vertices, (unsigned long long)s->tb_buffer_bytes,
+	              (unsigned long long)s->tb_buffer_capacity, s->tb_buffer_reallocs,
+	              s->tb_buffer_high_water, s->tb_pipeline_binds );
+
+	dbg->message( "gpu3_report", "text flush reasons: overlap=%ld clip=%ld page=%ld sprite=%ld"
+	              " prim=%ld tint=%ld full=%ld frame=%ld submit=%ld target=%ld unsupported=%ld",
+	              s->tb_flush_overlap, s->tb_flush_clip, s->tb_flush_page, s->tb_flush_sprite,
+	              s->tb_flush_prim, s->tb_flush_tint, s->tb_flush_full, s->tb_flush_frame,
+	              s->tb_flush_submit, s->tb_flush_target, s->tb_flush_unsupported );
+
+	dbg->message( "gpu3_report", "coverage atlas pages=%ld page_allocs=%ld entries=%ld uploads=%ld"
+	              " upload_bytes=%llu page_bytes=%llu used_texels=%ld page_recreations=%ld"
+	              " place_failures=%ld",
+	              s->tb_pages, s->tb_page_allocs, s->tb_entries, s->tb_uploads,
+	              (unsigned long long)s->tb_upload_bytes, (unsigned long long)s->tb_page_bytes,
+	              s->tb_used_texels, s->tb_page_recreations, s->tb_place_failures );
+
+	gpu3_report_text_batch();
 
 	// §26. The text counters, separate from the sprite ones. The three
 	// "reuploads by" are the point of the whole cache design and are printed
@@ -3107,6 +3213,168 @@ static image_id gpu3_pick_transparent()
 
 
 /* ======================================================================= */
+/* Q20: the controlled text scene                                          */
+/* ======================================================================= */
+
+/*
+ * §19. Real strings through the real font, laid out so that each thing the text
+ * batch has to survive is somewhere identifiable.
+ *
+ * The three strings §19 names by hand are here because Q17 measured that they
+ * are the interesting ones: two of them put glyphs on top of each other and go
+ * down the collision path, which is the case a single coverage texture cannot
+ * express and the case that produces most of the physical draws.
+ */
+// Q19 chose these four real images. The text scene borrows them to put a string
+// on top of a sprite, which is one of the two interleavings §31 names.
+static image_id q19_img[4];
+static int      q19_n_img = 0;
+
+static const char *const q20_text[] = {
+	"Loading paks ...",
+	"0123456789 +-.,:;!?%()[]{}",
+	"\xC3\xA1\xC3\xA9\xC3\xAD\xC3\xB3\xC3\xBA \xC3\xB1 \xC3\xBC",   // áéíóú ñ ü
+	"Simutrans",
+	"gpu3",
+	"WWWWWWWW",
+	"iiiiiiii",
+	"AV Ta To Yo",                    // the pairs a kerning engine would touch
+	"1234567890",
+	"the quick brown fox"
+};
+#define Q20_N_TEXT (int)lengthof(q20_text)
+
+
+/*
+ * Q20 §35. Four of Q19's ten high-risk callbacks are text callbacks, and this
+ * phase is the one that can reach them. They cannot be validated by a capture:
+ * what they return never becomes a pixel by itself, which is the gap that let
+ * blend_colors be wrong for two phases and gpu3_init draw a window 73 pixels
+ * too short.
+ *
+ * So they are called here on both renderers and the RETURN VALUES are printed.
+ * The comparison is a diff of two logs, not of two pictures. Reaching them is
+ * not the same as validating them, and this is what validating them looks like.
+ */
+static void gpu3_q20_probe_callbacks()
+{
+	for(  int k = 0;  k < Q20_N_TEXT;  k++  ) {
+		const char *s = q20_text[k];
+		const scr_size ms = gfx->calc_multiline_text_size( s );
+		dbg->message( "gpu3_probe", "calc_multiline_text_size(\"%s\") = %d,%d", s, ms.w, ms.h );
+		for(  int w = 0;  w <= 80;  w += 20  ) {
+			dbg->message( "gpu3_probe", "calc_text_index_for_width(\"%s\", %d) = %d",
+			              s, w, (int)gfx->calc_text_index_for_width( s, (scr_coord_val)w ) );
+		}
+		// Walk backwards from the end, which is what a backspace does.
+		const char *p = s + strlen( s );
+		int steps = 0;
+		while(  p > s  &&  steps < 6  ) {
+			unsigned char bl = 0, pw = 0;
+			const utf32 c = gfx->get_prev_char_with_metrics( p, s, bl, pw );
+			dbg->message( "gpu3_probe", "get_prev_char_with_metrics(\"%s\", -%d) = U+%04X bytes=%u width=%u",
+			              s, steps, (unsigned)c, (unsigned)bl, (unsigned)pw );
+			steps++;
+		}
+	}
+	static const utf16 probe_chars[] = { 'A', 'z', '0', ' ', 0x00E1, 0x00F1, 0x00FC, 0x20AC, 0x4E00, 0xFFFD };
+	for(  size_t i = 0;  i < lengthof( probe_chars );  i++  ) {
+		dbg->message( "gpu3_probe", "font_has_character(U+%04X) = %d",
+		              (unsigned)probe_chars[i], gfx->font_has_character( probe_chars[i] ) ? 1 : 0 );
+	}
+}
+
+
+static void gpu3_q20_text_block(int sw, int sh, int count)
+{
+	const PIXVAL cols[6] = {
+		gfx->palette_lookup( COL_WHITE ), gfx->palette_lookup( COL_RED ),
+		gfx->palette_lookup( COL_YELLOW ), gfx->palette_lookup( COL_GREY4 ),
+		gfx->palette_lookup( COL_BLUE ), gfx->palette_lookup( COL_GREEN )
+	};
+
+	// --- the bulk. Repeated strings in different colours at different places:
+	//     the same coverage entry over and over, which is what the cache is for,
+	//     and non-overlapping rows, which is what the batch is for.
+	const int rows = max( 1, (sh - 220) / (LINESPACE + 1) );
+	for(  int i = 0;  i < count;  i++  ) {
+		const char *s = q20_text[i % Q20_N_TEXT];
+		const int col = (i / rows) % 3;
+		const int y = 8 + (i % rows) * (LINESPACE + 1);
+		const int x = 8 + col * 260;
+		if(  x > sw - 40  ) { break; }
+		gfx->draw_text_clipped( x, y, s, ALIGN_LEFT, cols[i % 6], true );
+	}
+
+	const int base = sh - 200;
+
+	// --- every string once, so the collision path is reached whatever count is
+	for(  int k = 0;  k < Q20_N_TEXT;  k++  ) {
+		gfx->draw_text_clipped( 8, base + k * (LINESPACE + 1), q20_text[k],
+		                        ALIGN_LEFT, cols[k % 6], true );
+	}
+
+	// --- overlapping strings. Two rows one pixel apart: the boxes cross, so the
+	//     batch must break between them, and the picture says whether it did.
+	gfx->draw_text_clipped( 420, base,     "overlap AAA", ALIGN_LEFT, cols[0], true );
+	gfx->draw_text_clipped( 424, base + 1, "overlap BBB", ALIGN_LEFT, cols[1], true );
+	gfx->draw_text_clipped( 428, base + 2, "overlap CCC", ALIGN_LEFT, cols[2], true );
+
+	// --- the same string twice in the same place, in two colours. One cache
+	//     entry, two draws, and the second must win.
+	gfx->draw_text_clipped( 420, base + 40, "twice", ALIGN_LEFT, cols[1], true );
+	gfx->draw_text_clipped( 420, base + 40, "twice", ALIGN_LEFT, cols[4], true );
+
+	// --- clipping, one edge at a time, then a clip that removes everything
+	const int cy = base + 60;
+	gfx->set_clip_rect( 440, cy, 520, cy + LINESPACE  CLIP_NUM_DEFAULT, false );
+	gfx->draw_text_clipped( 420, cy, "clipped left and right", ALIGN_LEFT, cols[0], true );
+	gfx->set_clip_rect( 440, cy + 20, 440, cy + 20  CLIP_NUM_DEFAULT, false );
+	gfx->draw_text_clipped( 440, cy + 20, "invisible", ALIGN_LEFT, cols[0], true );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	gfx->draw_text_clipped( -300, cy + 40, "fully outside", ALIGN_LEFT, cols[0], true );
+	gfx->draw_text_clipped( sw - 12, cy + 40, "off the right edge", ALIGN_LEFT, cols[0], true );
+
+	// --- a length limit, in BYTES. The UTF-8 string is where counting
+	//     codepoints instead would show, and control 27 is exactly that.
+	gfx->draw_text_clipped_n( 420, cy + 60, q20_text[2], ALIGN_LEFT, cols[3], true, 6  CLIP_NUM_DEFAULT );
+
+	// --- text over a sprite and over a primitive. §31: the batch must break
+	//     where composition would change, and neither may be reordered.
+	/*
+	 * The second sprite and the second rectangle are at the SAME place as the
+	 * text, not beside it. The first version put them below, the text was never
+	 * covered either way, and the two controls that break the batch around a
+	 * sprite and around a primitive both reported zero while working perfectly -
+	 * which is the fourth phase running that a control has failed for exactly
+	 * this reason.
+	 */
+	if(  q19_n_img > 0  ) {
+		const scr_rect gb = gfx->get_image_offset( q19_img[0] );
+		const int ix = 560, iy = cy + 80;
+		gfx->draw_color_img( q19_img[0], ix, iy, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_text_clipped( ix + gb.x + 2, iy + gb.y + gb.h / 2 - LINESPACE / 2,
+		                        "over", ALIGN_LEFT, cols[0], true );
+		gfx->draw_color_img( q19_img[0], ix, iy, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+	/*
+	 * text, primitive, text - in that order, and the rectangle covers the FIRST
+	 * string. Anything else cannot tell the two orders apart: with the sequence
+	 * rect-text-rect both the right answer and the wrong one end with the last
+	 * rectangle on top, which is why that version of this block reported zero
+	 * while the batch was being told not to break.
+	 *
+	 * Correct: string one, then the rectangle over it, then string two.
+	 * A batch that survives the rectangle draws the rectangle first and string
+	 * one ends up on top of it.
+	 */
+	gfx->draw_text_clipped( 562, cy + 22, "under a box", ALIGN_LEFT, cols[1], true );
+	gfx->draw_rect_clipped( 560, cy + 20, 120, LINESPACE + 4, cols[3], false  CLIP_NUM_DEFAULT );
+	gfx->draw_text_clipped( 562, cy + 42, "after it", ALIGN_LEFT, cols[5], true );
+}
+
+
+/* ======================================================================= */
 /* Q19: the controlled sprite scene                                        */
 /* ======================================================================= */
 
@@ -3127,9 +3395,6 @@ static image_id gpu3_pick_transparent()
  * 10, 100 and 1 000 sprites, and a scene whose SHAPE changes with the count
  * would make those three numbers incomparable.
  */
-static image_id q19_img[4];
-static int      q19_n_img = 0;
-
 static void gpu3_q19_sprite_block(int sw, int sh, int count)
 {
 	if(  q19_n_img <= 0  ) { return; }
@@ -3703,6 +3968,10 @@ int gpu3_scene_main()
 	// the environment so §30's 10 / 100 / 1 000 are the same scene three times.
 	const bool q19_sprites = q18 != NULL  &&  strcmp( q18, "sprites" ) == 0;
 	const long q19_count = (e = getenv( "SIMUTRANS_Q19_SPRITES" )) && *e ? atol( e ) : 100;
+	// Q20 §19. "strings" is the controlled text scene; the count is a parameter
+	// so 10 / 100 / 1 000 are the same scene three times.
+	const bool q20_strings = q18 != NULL  &&  strcmp( q18, "strings" ) == 0;
+	const long q20_count = (e = getenv( "SIMUTRANS_Q20_STRINGS" )) && *e ? atol( e ) : 100;
 	const long q18_click  = (e = getenv( "SIMUTRANS_Q18_CLICK" )) ? atol( e ) : -1;
 	const long q18_cycle  = (e = getenv( "SIMUTRANS_Q18_CYCLE" )) ? atol( e ) : 0;
 	long q18_cycles_done = 0;
@@ -3946,6 +4215,11 @@ int gpu3_scene_main()
 		if(  q19_sprites  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q19_sprite_block( screen.w, screen.h, (int)q19_count );
+		}
+		if(  q20_strings  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q20_text_block( screen.w, screen.h, (int)q20_count );
+			if(  f == 1  &&  getenv( "SIMUTRANS_Q20_PROBE" )  ) { gpu3_q20_probe_callbacks(); }
 		}
 		if(  q17_loading  ) {
 			// The real route. loadingscreen_t draws AND flushes on its own, so
