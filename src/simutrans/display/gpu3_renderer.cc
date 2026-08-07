@@ -231,6 +231,23 @@ static gpu3_text_path_t g_text_path = GPU3_TEXT_BATCH;
 /// schedulers it is feeding.
 static gpu3_command_path_t g_cmd_path = GPU3_COMMANDS_LEGACY;
 
+/*
+ * Q22. The frame model.
+ *
+ * Under LEGACY the swapchain is acquired in begin_frame and held for the whole
+ * frame, which is what makes a mid-frame submit - and therefore a mid-frame
+ * target replacement - impossible. Under LATE nothing about the logical frame
+ * touches the swapchain: g_target is the framebuffer from the first draw to the
+ * last, and the swapchain is asked for once, at the point presentation actually
+ * begins.
+ */
+static gpu3_frame_path_t g_frame_path = GPU3_FRAME_LEGACY;
+static bool   g_cmd_submitted = false;   ///< §27: this buffer is dead
+static long   g_target_gen = 1;
+static long   g_swap_gen = 1;
+static PIXVAL g_pal_shadow[GPU3_PAL_W * GPU3_PAL_ROWS];
+static bool   g_pal_shadow_valid = false;
+
 /// The tint payload. The only kind whose item struct did not already exist,
 /// because Q17 put a tint straight on the GPU instead of into a list.
 struct gpu3_tint_t { Sint32 x0, y0, x1, y1; Uint16 colour; };
@@ -315,6 +332,7 @@ static Uint32 g_swap_w = 0, g_swap_h = 0;
 static bool g_in_frame = false;
 static bool g_target_loaded = false;   ///< has anything been written this frame?
 static Uint64 g_frame_t0 = 0;
+static Uint64 g_frame_wait_ns = 0;   ///< Q22 §12: vsync inside the frame window
 static long   g_frame_uploads0 = 0;
 
 static gpu3_stats_t g_stats;
@@ -355,6 +373,7 @@ static gpu3_timing_t t_record  = { "record",       {}, 0, 0 };
 static gpu3_timing_t t_submit  = { "submit",       {}, 0, 0 };
 static gpu3_timing_t t_acquire = { "acquire",      {}, 0, 0 };
 static gpu3_timing_t t_up      = { "upload",       {}, 0, 0 };
+static gpu3_timing_t t_pal     = { "palette_copy", {}, 0, 0 };
 static gpu3_timing_t t_fr_up   = { "frame_upload", {}, 0, 0 };
 static gpu3_timing_t t_fr_noup = { "frame_noupload", {}, 0, 0 };
 static gpu3_timing_t t_rz      = { "resize",       {}, 0, 0 };
@@ -1134,7 +1153,10 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		 * because a run must still be wrong in exactly one way at a time, and two
 		 * switches would let it be wrong in two.
 		 */
-		if(  (int)g_control >= 401  ) {
+		// 401..499 only. Q22's ids start at 501 and belong to THIS file; an open
+		// upper bound quietly turned every one of them into a scheduler control
+		// that does not exist, and eight controls reported INERT while working.
+		if(  (int)g_control >= 401  &&  (int)g_control < 500  ) {
 			gpu3_cl_set_control( (gpu3_cl_control_t)((int)g_control - 400) );
 			g_control = GPU3_CTL_NONE;
 		}
@@ -1225,6 +1247,22 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		else if(  SDL_strcmp( sm, "run" ) == 0  )      { g_snap_mode = GPU3_SNAP_RUN; }
 		else if(  SDL_strcmp( sm, "full" ) == 0  )     { g_snap_mode = GPU3_SNAP_FULL; }
 		else { fail( "SIMUTRANS_GPU3_SNAPSHOT=\"%s\" is not run, span or full", sm ); return false; }
+
+		/*
+		 * Q22 §26. The fourth path switch in this renderer, with the same contract
+		 * as the three before it: two values, both selectable, neither a fallback
+		 * for the other. Control 28 is a silent fallback, and it cannot be built
+		 * here - it is caught in the harness, which compares the requested value
+		 * against the one this line reports.
+		 */
+		const char *fp = SDL_getenv( "GPU3_FRAME_PATH" );
+		if(  !fp  ) { fp = SDL_getenv( "SIMUTRANS_GPU3_FRAME_PATH" ); }
+		if(  !fp  ||  SDL_strcmp( fp, "legacy" ) == 0  ) { g_frame_path = GPU3_FRAME_LEGACY; }
+		else if(  SDL_strcmp( fp, "late" ) == 0  )       { g_frame_path = GPU3_FRAME_LATE; }
+		else {
+			fail( "GPU3_FRAME_PATH=\"%s\" is not \"legacy\" or \"late\"", fp );
+			return false;
+		}
 
 		gpu3_cl_set_emit( q21_emit );
 		gpu3_cl_reset();
@@ -1760,9 +1798,112 @@ bool gpu3_is_ready() { return g_dev != NULL && g_target != NULL; }
 
 void gpu3_set_player_offsets(const uint8 off[MAX_PLAYER_COUNT][2])
 {
+	/*
+	 * Q22 §15, and the reason §15 exists.
+	 *
+	 * The player offsets travel in the same fragment uniform block as everything
+	 * else about a run, and the executor pushes that block when the RUN is
+	 * emitted - not when its commands were recorded. So a mid-frame change made
+	 * every pending draw use the new offsets, exactly as the palette used to,
+	 * and fixing the palette did nothing for this: 265 differing pixels on both
+	 * paths after day/night was already exact.
+	 *
+	 * The drain has to happen BEFORE the values change. gpu3_rebuild_tables calls
+	 * this and then gpu3_upload_tables, so draining inside the upload was too
+	 * late by one line - the offsets were already overwritten.
+	 */
+	if(  g_frame_path == GPU3_FRAME_LATE  &&  g_in_frame  ) {
+		bool changed = false;
+		for(  int i = 0;  i < MAX_PLAYER_COUNT  &&  !changed;  i++  ) {
+			if(  g_player_off[i] != ((Uint32)off[i][0] | ((Uint32)off[i][1] << 8))  ) { changed = true; }
+		}
+		if(  changed  ) {
+			gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
+			q21_pass_yield();
+			g_stats.w_pal_transitions++;
+		}
+	}
 	for(  int i = 0;  i < MAX_PLAYER_COUNT;  i++  ) {
 		g_player_off[i] = (Uint32)off[i][0] | ((Uint32)off[i][1] << 8);
 	}
+}
+
+
+/*
+ * Q22 §4, strategy A'. The palette upload recorded into the LIVE command buffer
+ * at the position it was asked for, instead of on a command buffer of its own
+ * that is submitted and waited on immediately.
+ *
+ * The hypothesis is that ordering inside one command buffer is enough: the
+ * render passes recorded before this copy sample the old table, the ones after
+ * it sample the new one, and no submit is needed anywhere. §6 says prove it in
+ * both backends before building on it, and the mid-frame day/night scene is that
+ * proof, measured per region.
+ *
+ * What this does NOT do is drain the pending list - the caller has to, because
+ * a draw recorded before the change may still be sitting in a run and would
+ * otherwise be executed after the copy. That is exactly what a BARRIER command
+ * is for, and Q21 already has one.
+ */
+static bool upload_r16_into(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
+{
+	const size_t bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size = (Uint32)bytes;
+	SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !tb  ) { fail( "palette transfer buffer: %s", SDL_GetError() ); return false; }
+	g_stats.transfer_buffers_created++;
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+	if(  !map  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+		g_stats.transfer_buffers_destroyed++;
+		fail( "map palette transfer buffer: %s", SDL_GetError() );
+		return false;
+	}
+	memcpy( map, data, bytes );
+	SDL_UnmapGPUTransferBuffer( g_dev, tb );
+
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cb );
+	SDL_GPUTextureTransferInfo si;
+	SDL_zero( si );
+	si.transfer_buffer = tb;
+	si.pixels_per_row = (Uint32)w;
+	si.rows_per_layer = (Uint32)h;
+	SDL_GPUTextureRegion dr;
+	SDL_zero( dr );
+	dr.texture = tex;
+	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
+	/*
+	 * cycle = TRUE, and this is the load-bearing argument.
+	 *
+	 * The render passes already recorded in this command buffer sample g_pal.
+	 * Writing over it in place would make the driver either stall or - worse -
+	 * let those earlier passes see the new contents. Cycling hands the COPY a
+	 * fresh allocation and leaves the earlier passes holding the old one, which
+	 * is two palette generations alive at once without a second texture and
+	 * without a multi-palette system (§18).
+	 */
+	SDL_UploadToGPUTexture( cp, &si, &dr, true );
+	SDL_EndGPUCopyPass( cp );
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.copy_passes++; g_stats.f_copy_passes++;
+	g_stats.uploads++; g_stats.f_uploads++;
+	g_stats.upload_bytes += bytes;
+	g_stats.f_upload_bytes += bytes;
+	g_stats.w_pal_inline_uploads++;
+	t_add( &t_pal, t1 - t0 );
+
+	// Safe here even though the copy has not been submitted: SDL_GPU's release
+	// functions free "as soon as it is safe to do so", which is what lets this
+	// stay a fire-and-forget upload instead of growing a lifetime table.
+	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	g_stats.transfer_buffers_destroyed++;
+	return true;
 }
 
 
@@ -1790,11 +1931,58 @@ bool gpu3_upload_tables(const PIXVAL *img)
 	// frames; dropping every in-frame upload is the mutation that reaches the
 	// behaviour, and the night sprite then draws in day colours.
 	if(  g_control == GPU3_CTL_U_PALETTE_LATE  &&  g_in_frame  ) { return true; }
+	if(  !g_dev  ||  !g_pal  ) { return false; }
+
+	/*
+	 * Q22. Inside a frame, on the late path, the palette goes into the LIVE
+	 * command buffer at the point it was asked for.
+	 *
+	 * The drain first is not optional and it is the whole reason this needs Q21's
+	 * list rather than just a copy pass: a draw recorded before the change may
+	 * still be sitting in an open run, and a run is executed when it closes, not
+	 * when it was recorded. Materialising here is what makes "before" and "after"
+	 * mean the same thing on the CPU and on the GPU.
+	 *
+	 * Control 3 removes the drain and control 2 removes the copy, which are the
+	 * two halves of this and fail in opposite directions.
+	 */
+	if(  g_frame_path == GPU3_FRAME_LATE  &&  g_in_frame  &&  g_cmd  ) {
+		if(  g_control != GPU3_CTL_W_PAL_NO_DRAIN  ) {
+			gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
+			q21_pass_yield();
+		}
+		if(  g_control == GPU3_CTL_W_PAL_NO_COPY  ) { return true; }
+		/*
+		 * Controls 4 and 5, and they are §17's trap made concrete. With more than
+		 * one transition in a frame, a deferred upload that reads the global
+		 * tables when it EXECUTES puts the LAST state everywhere; one that only
+		 * honours the first puts the FIRST state everywhere. A single transition
+		 * cannot tell either of them from correct behaviour, which is why the
+		 * multi-transition scene had to exist before these controls could mean
+		 * anything.
+		 */
+		if(  g_control == GPU3_CTL_W_PAL_FIRST_WINS  ) {
+			if(  g_pal_shadow_valid  ) { return true; }
+			memcpy( g_pal_shadow, img, sizeof(g_pal_shadow) );
+			g_pal_shadow_valid = true;
+		}
+		if(  g_control == GPU3_CTL_W_PAL_LAST_WINS  ) {
+			// Remember it and upload nothing now; end_frame uploads the last one,
+			// which lands under every draw in the frame.
+			memcpy( g_pal_shadow, img, sizeof(g_pal_shadow) );
+			g_pal_shadow_valid = true;
+			return true;
+		}
+		if(  !upload_r16_into( g_cmd, g_pal, GPU3_PAL_W, GPU3_PAL_ROWS, img )  ) { return false; }
+		g_stats.table_uploads++;
+		g_stats.table_bytes += (uint64)GPU3_PAL_W * GPU3_PAL_ROWS * sizeof(PIXVAL);
+		return true;
+	}
+
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  &&  g_in_frame  ) {
 		gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
 		q21_pass_yield();
 	}
-	if(  !g_dev  ||  !g_pal  ) { return false; }
 	if(  !upload_r16( g_pal, GPU3_PAL_W, GPU3_PAL_ROWS, img )  ) { return false; }
 	g_stats.table_uploads++;
 	g_stats.table_bytes += (uint64)GPU3_PAL_W * GPU3_PAL_ROWS * sizeof(PIXVAL);
@@ -2138,19 +2326,33 @@ bool gpu3_begin_frame()
 	g_stats.command_buffers++;
 	g_stats.f_command_buffers++;
 
+	g_cmd_submitted = false;
 	g_swap_tx = NULL;
-	// Control 7: never acquire the swapchain texture, then present anyway.
-	const Uint64 ta0 = SDL_GetTicksNS();
-	if(  g_control != GPU3_CTL_NO_SWAPCHAIN  ) {
-		if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
-			g_swap_tx = NULL;
+	/*
+	 * Q22 §10. On the late path this is where the swapchain STOPS being acquired.
+	 * begin_frame keeps only logical responsibilities, and the vsync wait moves
+	 * to the end of the frame with the acquire it belongs to - which is a change
+	 * of pacing and is measured as one rather than assumed to be free.
+	 *
+	 * Control 1 puts the acquire back here while leaving everything else on the
+	 * late path, which is how "late acquisition is what made this work" stops
+	 * being an assertion.
+	 */
+	if(  g_frame_path == GPU3_FRAME_LEGACY  ||  g_control == GPU3_CTL_W_EARLY_ACQUIRE  ) {
+		// Control 7: never acquire the swapchain texture, then present anyway.
+		const Uint64 ta0 = SDL_GetTicksNS();
+		if(  g_control != GPU3_CTL_NO_SWAPCHAIN  &&  g_control != GPU3_CTL_W_NO_ACQUIRE  ) {
+			if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
+				g_swap_tx = NULL;
+			}
 		}
+		// This is where vsync blocks, so it is reported as its own phase rather
+		// than smeared into "the frame".
+		t_add( &t_acquire, SDL_GetTicksNS() - ta0 );
+		if(  !g_swap_tx  ) { g_stats.swapchain_misses++; }
 	}
-	// This is where vsync blocks, so it is reported as its own phase rather
-	// than smeared into "the frame".
-	t_add( &t_acquire, SDL_GetTicksNS() - ta0 );
-	if(  !g_swap_tx  ) { g_stats.swapchain_misses++; }
 
+	g_frame_wait_ns = 0;
 	g_frame_t0 = SDL_GetTicksNS();
 	g_frame_uploads0 = g_stats.uploads;
 	g_in_frame = true;
@@ -3797,6 +3999,127 @@ static gpu3_timing_t t_cl_exec  = { "cmd_execute",  {}, 0, 0 };
 static gpu3_timing_t t_cl_snap  = { "cmd_snapshot", {}, 0, 0 };
 
 gpu3_command_path_t gpu3_command_path() { return g_cmd_path; }
+gpu3_frame_path_t   gpu3_frame_path()   { return g_frame_path; }
+long gpu3_logical_target_generation() { return g_target_gen; }
+long gpu3_swapchain_generation()      { return g_swap_gen; }
+
+
+/*
+ * Q22 §21. A fullscreen transition recreates the SWAPCHAIN; a resize recreates
+ * the LOGICAL TARGET. They were the same counter, and a resize that quietly kept
+ * the old target looked exactly like one that rebuilt it.
+ *
+ * The swapchain is recreated by releasing and re-claiming the window, which SDL
+ * allows outside a frame. Under the late path there is no acquired texture to
+ * invalidate, which is the whole reason this is reachable at all - control 11
+ * acquires early and shows what happens then.
+ */
+void gpu3_note_fullscreen_transition()
+{
+	if(  !g_dev  ||  !g_window  ) { return; }
+	if(  g_control == GPU3_CTL_W_FS_NO_REAL  ) {
+		// Control 15/33: claim a fullscreen transition and recreate nothing.
+		dbg->message( "q22_lifecycle", "control: swapchain recreation SKIPPED" );
+		return;
+	}
+	if(  g_control == GPU3_CTL_W_FS_DROP  ) {
+		gpu3_cl_reset();
+		g_n_sched = 0; g_spay_n = 0;
+		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0;
+	}
+	else {
+		gpu3_execute_pending( GPU3_CUT_TARGET );
+		q21_pass_yield();
+	}
+	if(  g_in_frame  &&  g_cmd  ) {
+		SDL_SubmitGPUCommandBuffer( g_cmd );
+		g_stats.submits++; g_stats.f_submits++;
+		g_stats.w_offscreen_submits++;
+		g_stats.intermediate_submits++;
+		g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+		g_stats.command_buffers++; g_stats.f_command_buffers++;
+	}
+	SDL_ReleaseWindowFromGPUDevice( g_dev, g_window );
+	g_stats.swapchain_releases++;
+	if(  !SDL_ClaimWindowForGPUDevice( g_dev, g_window )  ) {
+		fail( "reclaim window for fullscreen: %s", SDL_GetError() );
+		return;
+	}
+	g_stats.swapchain_claims++;
+	g_stats.swapchain_recreations++;
+	g_swap_gen++;
+	g_stats.w_swapchain_gen = g_swap_gen;
+	dbg->message( "q22_lifecycle", "swapchain recreated: generation %ld", g_swap_gen );
+}
+
+
+/*
+ * Q22 §19. Replace the LOGICAL target, whether or not the size changed.
+ *
+ * Q21 left three lifecycle controls NOT RUN because there was no way to reach a
+ * target replacement: a real resize arrives as a window event the scene loop
+ * only receives interactively, and gpu3_resize with an unchanged size returns
+ * before touching anything. "Requested" is not "executed" (§39), so this is the
+ * effect on its own, callable, with a generation number as the evidence that it
+ * happened.
+ *
+ * The pending list is MATERIALISED, not dropped. The commands were recorded
+ * against a framebuffer that is about to stop existing, and the picture they
+ * were going to produce is the picture the user asked for - so they are drawn
+ * first and the new target starts empty. Control 12 drops them instead.
+ */
+long gpu3_recreate_logical_target()
+{
+	if(  !g_dev  ||  !g_target  ) { return 0; }
+
+	const long pending = gpu3_cl_pending_commands();
+	if(  g_control == GPU3_CTL_W_RESIZE_NO_REAL  ) {
+		// Control 14/32: say a resize happened and do nothing. The generation
+		// does not move, which is the whole point of counting effects rather
+		// than calls.
+		dbg->message( "q22_lifecycle", "control: target recreation SKIPPED, %ld pending", pending );
+		return 0;
+	}
+
+	if(  g_control == GPU3_CTL_W_RESIZE_DROP  ) {
+		// Control 12: throw the pending commands away instead of drawing them.
+		gpu3_cl_reset();
+		g_n_sched = 0; g_spay_n = 0;
+		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0;
+	}
+	else {
+		gpu3_execute_pending( GPU3_CUT_TARGET );
+		q21_pass_yield();
+	}
+
+	/*
+	 * On the late path the frame's command buffer holds unsubmitted work against
+	 * a texture that is about to be released, so it goes out first. This is the
+	 * intermediate submit, and it exists for exactly this - not for the palette,
+	 * which needed only ordering.
+	 */
+	if(  g_in_frame  &&  g_cmd  ) {
+		SDL_SubmitGPUCommandBuffer( g_cmd );
+		g_stats.submits++; g_stats.f_submits++;
+		g_stats.w_offscreen_submits++;
+		g_stats.intermediate_submits++;
+		g_cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+		g_stats.command_buffers++; g_stats.f_command_buffers++;
+		if(  !g_cmd  ) { fail( "reacquire after intermediate submit: %s", SDL_GetError() ); return 0; }
+	}
+
+	const int w = g_tw, h = g_th;
+	release_texture( g_target );
+	if(  !make_size_dependent( w, h )  ) { fail( "logical target recreation failed" ); return 0; }
+	g_target_gen++;
+	g_stats.w_target_gen = g_target_gen;
+	g_target_loaded = false;
+	g_snap_valid = false;
+	g_sd_any = false;
+	dbg->message( "q22_lifecycle", "logical target recreated: generation %ld, %ld commands pending before",
+	              g_target_gen, pending );
+	return g_target_gen;
+}
 
 
 static inline bool q21_hit(Sint32 ax0, Sint32 ay0, Sint32 ax1, Sint32 ay1,
@@ -4303,6 +4626,21 @@ void gpu3_execute_pending(int cut)
 
 void gpu3_report_commands()
 {
+	dbg->message( "q22", "frame path: %s  swapchain_gen=%ld target_gen=%ld"
+	              " late_acquires=%ld misses=%ld offscreen_submits=%ld intermediate_submits=%ld"
+	              " palette_inline=%ld transitions=%ld no_present=%ld cb_reuse=%ld",
+	              g_frame_path == GPU3_FRAME_LATE ? "late" : "legacy",
+	              g_swap_gen, g_target_gen,
+	              g_stats.w_late_acquires, g_stats.w_late_acquire_misses,
+	              g_stats.w_offscreen_submits, g_stats.intermediate_submits,
+	              g_stats.w_pal_inline_uploads, g_stats.w_pal_transitions,
+	              g_stats.w_frames_no_present, g_stats.w_cb_reuse_attempts );
+	dbg->message( "q22", "recreations: swapchain=%ld logical_target=%ld scratch=%ld"
+	              " sprite_atlas=%ld coverage_atlas=%ld",
+	              g_stats.swapchain_recreations, g_target_gen - 1,
+	              g_stats.w_scratch_recreations,
+	              g_stats.at_page_recreations, g_stats.tb_page_recreations );
+
 	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) {
 		dbg->message( "q21", "command path: legacy (three batches, at most one non-empty)" );
 		return;
@@ -4325,6 +4663,150 @@ void gpu3_report_commands()
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* Q22 §5: the contract probe                                                 */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Does this device let a command buffer that never touched the swapchain be
+ * submitted, and a LATER one acquire it?
+ *
+ * The header says yes - "the swapchain texture should only be referenced by the
+ * command buffer used to acquire it" - and the header is not a measurement. This
+ * runs the sequence on the live device and checks the pixels, because the whole
+ * of Q22 rests on it and a phase built on an unmeasured assumption is a phase
+ * that finds out at the end.
+ *
+ *   CB1  fill the left half of g_target        submit, NO swapchain
+ *   CB2  fill the right half of g_target       LOAD, so the left half must
+ *                                              survive the first submit
+ *        acquire the swapchain LATE
+ *        compose and present                   submit
+ *   read g_target back and check both halves
+ */
+static void probe_fill(SDL_GPUCommandBuffer *cb, int x0, int y0, int x1, int y1,
+                       PIXVAL colour, bool load)
+{
+	Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
+	memset( params, 0, sizeof(params) );
+	memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+	params[1] = 1;                  // daynight
+	params[2] = (Sint32)colour;
+	params[5] = 0;                  // sprite_w == 0: every texel is outside
+	params[18] = 0;                 // bg_mode: the uniform colour
+
+	SDL_GPUColorTargetInfo cti;
+	SDL_zero( cti );
+	cti.texture = g_target;
+	cti.load_op = load ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+	cti.store_op = SDL_GPU_STOREOP_STORE;
+
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( cb, &cti, 1, NULL );
+	SDL_GPUViewport vp = { 0.0f, 0.0f, (float)g_tw, (float)g_th, 0.0f, 1.0f };
+	SDL_SetGPUViewport( rp, &vp );
+	SDL_Rect sc = { x0, y0, x1 - x0, y1 - y0 };
+	SDL_SetGPUScissor( rp, &sc );
+	SDL_BindGPUGraphicsPipeline( rp, g_sprite_pipe );
+	SDL_GPUTextureSamplerBinding b[3];
+	b[0].texture = g_null; b[0].sampler = g_nearest;
+	b[1].texture = g_pal;  b[1].sampler = g_nearest;
+	b[2].texture = g_null; b[2].sampler = g_nearest;
+	SDL_BindGPUFragmentSamplers( rp, 0, b, 3 );
+	SDL_PushGPUFragmentUniformData( cb, 0, params, (Uint32)sizeof(params) );
+	SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+	SDL_EndGPURenderPass( rp );
+}
+
+
+bool gpu3_probe_contract()
+{
+	if(  !g_dev  ||  !g_target  ||  !g_sprite_pipe  ||  !g_present_pipe  ) {
+		dbg->error( "q22_contract", "device not ready" );
+		return false;
+	}
+	if(  g_in_frame  ) { dbg->error( "q22_contract", "inside a frame" ); return false; }
+
+	const PIXVAL left = 0x07E0, right = 0xF800;   // green, red
+	const int half = g_tw / 2;
+
+	// --- CB1: offscreen only ----------------------------------------------
+	SDL_GPUCommandBuffer *cb1 = SDL_AcquireGPUCommandBuffer( g_dev );
+	if(  !cb1  ) { dbg->error( "q22_contract", "CB1: %s", SDL_GetError() ); return false; }
+	probe_fill( cb1, 0, 0, half, g_th, left, false );
+	const Uint64 t0 = SDL_GetTicksNS();
+	const bool ok1 = SDL_SubmitGPUCommandBuffer( cb1 );
+	const double us_off = (double)(SDL_GetTicksNS() - t0) / 1000.0;
+	dbg->message( "q22_contract", "offscreen submit (no swapchain): %s, %.1f us",
+	              ok1 ? "ACCEPTED" : SDL_GetError(), us_off );
+	if(  !ok1  ) { return false; }
+
+	// --- CB2: more offscreen work, then a LATE acquire --------------------
+	SDL_GPUCommandBuffer *cb2 = SDL_AcquireGPUCommandBuffer( g_dev );
+	if(  !cb2  ) { dbg->error( "q22_contract", "CB2: %s", SDL_GetError() ); return false; }
+	probe_fill( cb2, half, 0, g_tw, g_th, right, true );
+
+	SDL_GPUTexture *sw = NULL;
+	Uint32 sw_w = 0, sw_h = 0;
+	const Uint64 t1 = SDL_GetTicksNS();
+	const bool acq = SDL_WaitAndAcquireGPUSwapchainTexture( cb2, g_window, &sw, &sw_w, &sw_h );
+	const double us_acq = (double)(SDL_GetTicksNS() - t1) / 1000.0;
+	dbg->message( "q22_contract", "late acquire on the SECOND command buffer: %s (%ux%u), %.1f us",
+	              (acq && sw) ? "OK" : "no texture", sw_w, sw_h, us_acq );
+
+	if(  acq  &&  sw  ) {
+		Sint32 params[4];
+		memset( params, 0, sizeof(params) );
+		params[0] = g_tw; params[1] = g_th;
+		SDL_GPUColorTargetInfo cti;
+		SDL_zero( cti );
+		cti.texture = sw;
+		cti.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		cti.store_op = SDL_GPU_STOREOP_STORE;
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass( cb2, &cti, 1, NULL );
+		SDL_GPUViewport vp = { 0.0f, 0.0f, (float)sw_w, (float)sw_h, 0.0f, 1.0f };
+		SDL_SetGPUViewport( rp, &vp );
+		SDL_Rect full = { 0, 0, (int)sw_w, (int)sw_h };
+		SDL_SetGPUScissor( rp, &full );
+		SDL_BindGPUGraphicsPipeline( rp, g_present_pipe );
+		SDL_GPUTextureSamplerBinding b;
+		b.texture = g_target; b.sampler = g_nearest;
+		SDL_BindGPUFragmentSamplers( rp, 0, &b, 1 );
+		SDL_PushGPUFragmentUniformData( cb2, 0, params, sizeof(params) );
+		SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
+		SDL_EndGPURenderPass( rp );
+	}
+	const bool ok2 = SDL_SubmitGPUCommandBuffer( cb2 );
+	dbg->message( "q22_contract", "presentation submit: %s", ok2 ? "OK" : SDL_GetError() );
+
+	// --- did the first submit survive the second? -------------------------
+	PIXVAL *fb = (PIXVAL *)malloc( sizeof(PIXVAL) * (size_t)g_tw * (size_t)g_th );
+	if(  !fb  ) { return false; }
+	int rw = 0, rh = 0;
+	long bad_left = 0, bad_right = 0;
+	if(  gpu3_readback( fb, &rw, &rh )  ) {
+		for(  int y = 0;  y < rh;  y++  ) {
+			for(  int x = 0;  x < rw;  x++  ) {
+				const PIXVAL v = fb[(size_t)y * rw + x];
+				if(  x < half  ) { if(  v != left  )  { bad_left++; } }
+				else             { if(  v != right  ) { bad_right++; } }
+			}
+		}
+	}
+	free( fb );
+
+	dbg->message( "q22_contract", "driver=%s offscreen_submit=%s target_preserved=%s"
+	              " second_cb_sees_first=%s late_acquire=%s present=%s"
+	              " left_wrong=%ld right_wrong=%ld VERDICT=%s",
+	              g_driver, ok1 ? "yes" : "no",
+	              bad_left == 0 ? "yes" : "no",
+	              bad_left == 0 ? "yes" : "no",
+	              (acq && sw) ? "yes" : "no", ok2 ? "yes" : "no",
+	              bad_left, bad_right,
+	              (ok1 && ok2 && acq && sw && bad_left == 0 && bad_right == 0) ? "PASS" : "FAIL" );
+	return ok1 && ok2 && acq && sw && bad_left == 0 && bad_right == 0;
+}
+
+
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
@@ -4335,6 +4817,63 @@ bool gpu3_end_frame()
 	gpu3_flush_batch( GPU3_FLUSH_FRAME );
 	const Uint64 t0 = SDL_GetTicksNS();
 
+	/*
+	 * Q22 §11/§16. The logical frame is finished; only now is a destination asked
+	 * for. Everything above this line drew into g_target and never referred to
+	 * the swapchain, which is what made a mid-frame palette copy and a mid-frame
+	 * target replacement possible at all.
+	 *
+	 * The acquire goes on the SAME command buffer, because the header requires
+	 * the swapchain texture to be referenced only by the buffer that acquired it
+	 * and the offscreen work is still unsubmitted in this one. §7 asks for the
+	 * variant with fewer buffers when the contract allows it, and it does: one
+	 * command buffer, one submit, on a frame with no state transition.
+	 */
+	// Control 4: the deferred upload lands here, after every draw in the frame.
+	if(  g_control == GPU3_CTL_W_PAL_LAST_WINS  &&  g_pal_shadow_valid  &&  g_cmd  ) {
+		upload_r16_into( g_cmd, g_pal, GPU3_PAL_W, GPU3_PAL_ROWS, g_pal_shadow );
+		g_pal_shadow_valid = false;
+	}
+
+	if(  g_frame_path == GPU3_FRAME_LATE  &&  g_control != GPU3_CTL_W_EARLY_ACQUIRE  ) {
+		const Uint64 ta0 = SDL_GetTicksNS();
+		if(  g_control != GPU3_CTL_NO_SWAPCHAIN  &&  g_control != GPU3_CTL_W_NO_ACQUIRE  ) {
+			if(  !SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &g_swap_tx, &g_swap_w, &g_swap_h )  ) {
+				g_swap_tx = NULL;
+			}
+			// Control 6: acquire a second time in the same frame.
+			if(  g_control == GPU3_CTL_W_DOUBLE_ACQUIRE  ) {
+				SDL_GPUTexture *again = NULL;
+				Uint32 aw = 0, ah = 0;
+				SDL_WaitAndAcquireGPUSwapchainTexture( g_cmd, g_window, &again, &aw, &ah );
+				if(  again  ) { g_swap_tx = again; g_swap_w = aw; g_swap_h = ah; }
+			}
+		}
+		/*
+		 * §12. This is where vsync blocks, and on the late path it blocks INSIDE
+		 * the window the frame timer measures - which on the legacy path it did
+		 * not, because the acquire happened before g_frame_t0 was set.
+		 *
+		 * Reporting the two raw numbers side by side would say the late path made
+		 * a 514 us frame into a 16 599 us one, which is false: the acquire median
+		 * is 16 019 us on BOTH paths. The wait moved; the work did not. So the
+		 * wait is subtracted from the frame it now sits in, and it is also
+		 * reported on its own, which is what "do not mix the vsync wait with
+		 * render time" has to mean if it is to mean anything.
+		 */
+		const Uint64 wait = SDL_GetTicksNS() - ta0;
+		t_add( &t_acquire, wait );
+		g_frame_wait_ns += wait;
+		g_stats.w_late_acquires++;
+		if(  !g_swap_tx  ) {
+			// §24: no destination this frame. The logical framebuffer, the atlas
+			// and the caches all survive - the frame simply does not present.
+			g_stats.swapchain_misses++;
+			g_stats.w_late_acquire_misses++;
+			g_stats.w_frames_no_present++;
+		}
+	}
+
 	if(  g_swap_tx  ) {
 		Sint32 params[4];
 		memset( params, 0, sizeof(params) );
@@ -4344,6 +4883,9 @@ bool gpu3_end_frame()
 		SDL_GPUColorTargetInfo cti;
 		SDL_zero( cti );
 		cti.texture = g_swap_tx;
+		// Control 18b: compose from the SCRATCH instead of the target, which still
+		// holds an older snapshot - a present of something that is nearly right and
+		// one frame stale, which is the failure a screenshot test exists to catch.
 		cti.load_op = SDL_GPU_LOADOP_DONT_CARE;
 		cti.store_op = SDL_GPU_STOREOP_STORE;
 
@@ -4354,7 +4896,8 @@ bool gpu3_end_frame()
 		SDL_SetGPUScissor( rp, &full );
 		SDL_BindGPUGraphicsPipeline( rp, g_present_pipe );
 		SDL_GPUTextureSamplerBinding b;
-		b.texture = g_target; b.sampler = g_nearest;
+		b.texture = (g_control == GPU3_CTL_W_STALE_PRESENT && g_scratch) ? g_scratch : g_target;
+		b.sampler = g_nearest;
 		SDL_BindGPUFragmentSamplers( rp, 0, &b, 1 );
 		SDL_PushGPUFragmentUniformData( g_cmd, 0, params, sizeof(params) );
 		SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
@@ -4373,14 +4916,17 @@ bool gpu3_end_frame()
 	t_add( &t_submit, ts1 - ts0 );
 	if(  !ok  ) { fail( "SDL_SubmitGPUCommandBuffer: %s", SDL_GetError() ); }
 	g_stats.submits++; g_stats.f_submits++;
+	if(  !g_swap_tx  ) { g_stats.w_offscreen_submits++; }
 	if(  g_swap_tx  ) { g_stats.presents++; g_stats.f_presents++; }
 
+	g_cmd_submitted = true;
 	g_cmd = NULL;
 	g_swap_tx = NULL;
 	g_in_frame = false;
 	g_stats.frames++;
 
-	const Uint64 whole = ts1 - g_frame_t0;
+	const Uint64 raw = ts1 - g_frame_t0;
+	const Uint64 whole = (raw > g_frame_wait_ns) ? (raw - g_frame_wait_ns) : raw;
 	t_add( &t_frame, whole );
 	// A frame that had to upload a sprite and a frame that did not are two
 	// different measurements, so they are kept apart rather than averaged.
