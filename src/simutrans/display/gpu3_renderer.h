@@ -145,6 +145,32 @@ struct gpu3_stats_t {
 	long sb_bg_items;                ///< items that read the target at all
 	long sb_pipeline_binds, sb_page_switches;
 
+	/*
+	 * Q20: the coverage atlas and the text batch. Named tb_* so the three
+	 * batches in this renderer - rectangles, sprites, text - never share a
+	 * counter. Q17 already learned that lesson with the sprite and text caches:
+	 * one merged "hits" hides which of them is behaving.
+	 */
+	long tb_pages, tb_page_allocs, tb_entries;
+	long tb_uploads;
+	uint64 tb_upload_bytes;
+	uint64 tb_page_bytes;
+	long tb_used_texels;
+	long tb_page_recreations, tb_place_failures;
+
+	long tb_logical;                 ///< runs handed to the batch (strings + glyphs)
+	long tb_draws;                   ///< physical GPU draws it produced
+	long tb_render_passes, tb_flushes;
+	long tb_flush_overlap, tb_flush_clip, tb_flush_page, tb_flush_sprite;
+	long tb_flush_prim, tb_flush_tint, tb_flush_full, tb_flush_frame;
+	long tb_flush_submit, tb_flush_target, tb_flush_unsupported;
+	long tb_vertices;
+	uint64 tb_buffer_bytes, tb_buffer_capacity;
+	long tb_buffer_reallocs, tb_buffer_high_water;
+	long tb_bg_copies;
+	long tb_pipeline_binds;
+	long tb_string_runs, tb_glyph_runs;   ///< which Q17 path each run came from
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -263,8 +289,64 @@ enum gpu3_control_t {
 	GPU3_CTL_A_OVERFLOW      = 117,  ///< 17: a full page hands out rectangles anyway
 	GPU3_CTL_A_STUCK_PAGE0   = 118,  ///< 18: the second page is never selected
 	GPU3_CTL_A_RESIZE_ATLAS  = 119,  ///< 19: resize throws the atlas away
-	GPU3_CTL_A_LEAK_PAGE     = 120   ///< 20: one atlas page is alive at exit
+	GPU3_CTL_A_LEAK_PAGE     = 120,  ///< 20: one atlas page is alive at exit
+
+	/*
+	 * Q20. Ids from 201. Numbers 17-20, 23, 24 and 26 of the §37 list are not
+	 * here, for the reason that has now held for four phases: a comparison of
+	 * the wrong frames, a stale capture, a swapped shader file, a fallback the
+	 * binary cannot perform, a counter that counts an announcement and a control
+	 * that only checks its own switch are not mistakes THIS binary can make.
+	 * They are made, and caught, in the harness.
+	 */
+	GPU3_CTL_X_REORDER       = 201,  ///< 1: the batch reorders two runs
+	GPU3_CTL_X_CROSS_SPRITE  = 202,  ///< 2: the batch survives a sprite
+	GPU3_CTL_X_CROSS_PRIM    = 203,  ///< 3: the batch survives a primitive
+	GPU3_CTL_X_CROSS_CLIP    = 204,  ///< 4: the quad is not clipped
+	GPU3_CTL_X_JOIN_OVERLAP  = 205,  ///< 5: overlapping runs share a batch
+	GPU3_CTL_X_BOUNDS_OFF1   = 206,  ///< 6: the overlap bounds are one pixel short
+	GPU3_CTL_X_PAGE_OFF1     = 207,  ///< 19-in-code: the page origin is off by one
+	GPU3_CTL_X_NO_BG         = 208,  ///< 15: the background copy is skipped
+	GPU3_CTL_X_BG_ALWAYS     = 209,  ///< 16: a background copy per run, always
+	GPU3_CTL_X_DROP_LAST     = 210,  ///< 14: the last run of a batch is dropped
+	GPU3_CTL_X_GLYPH_MERGE   = 211,  ///< 12: a colliding string uses one coverage
+	GPU3_CTL_X_GLYPH_REORDER = 212,  ///< 13: the glyphs of a run are reordered
+	GPU3_CTL_X_LEAK_BUFFER   = 213,  ///< 21: the batch buffer is alive at exit
+	GPU3_CTL_X_RESIZE_CACHE  = 214,  ///< 22: resize throws the coverage atlas away
+	GPU3_CTL_X_UTF8_CODEPOINT= 215,  ///< 27: n counts codepoints instead of bytes
+	GPU3_CTL_X_ALPHA_ONCE    = 216   ///< 28: the glyph path converts alpha once
 };
+
+
+/// §22: which text path is in force. There is no third value and no silent
+/// fallback - if the batch cannot be built, the renderer fails to start.
+enum gpu3_text_path_t {
+	GPU3_TEXT_SINGLE = 0,   ///< Q17: one texture, one copy pass and one render pass per run
+	GPU3_TEXT_BATCH  = 1    ///< Q20: a shared coverage page, quads, batched draws
+};
+
+gpu3_text_path_t gpu3_text_path();
+
+
+/// Q20. Why a TEXT batch was emitted. §26 asks for this census by name.
+enum gpu3_text_flush_t {
+	GPU3_TB_OVERLAP = 0,     ///< a run would blend against what this batch wrote
+	GPU3_TB_CLIP,            ///< kept for the census; the quad carries the clip
+	GPU3_TB_PAGE,
+	GPU3_TB_SPRITE,
+	GPU3_TB_PRIM,
+	GPU3_TB_TINT,
+	GPU3_TB_FULL,
+	GPU3_TB_FRAME,
+	GPU3_TB_SUBMIT,
+	GPU3_TB_TARGET,
+	GPU3_TB_UNSUPPORTED
+};
+
+void gpu3_flush_text(gpu3_text_flush_t why);
+
+/// Q20 §25/§34: the coverage atlas occupancy and the batch census.
+void gpu3_report_text_batch();
 
 
 /// §21: which sprite path is in force. There is no third value and no silent
