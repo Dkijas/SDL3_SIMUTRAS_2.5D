@@ -91,6 +91,27 @@ struct gpu3_stats_t {
 	long tint_draws;
 	long tx_pipeline_binds;
 
+	/*
+	 * Q18: solid-colour primitives. The batch is the only place in this renderer
+	 * where more than one logical draw becomes one physical draw, so the ratio
+	 * between these two numbers is the whole claim about it - and the flush
+	 * reasons are how a batch that quietly stopped preserving order would show.
+	 */
+	long pr_logical;              ///< rectangles handed to the batch
+	long pr_batched;              ///< rectangles that actually went into a batch
+	long pr_draws;                ///< physical GPU draws the batch produced
+	long pr_flushes;
+	long pr_flush_clip, pr_flush_sprite, pr_flush_text, pr_flush_tint;
+	long pr_flush_full, pr_flush_frame, pr_flush_submit, pr_flush_target;
+	long pr_vertices;
+	uint64 pr_buffer_bytes;       ///< bytes uploaded into the vertex buffer
+	long pr_buffer_reallocs;
+	long pr_buffer_high_water;    ///< largest batch, in rectangles
+	uint64 pr_buffer_capacity;    ///< current vertex buffer size in bytes
+	long pr_rejected;             ///< rectangles the CPU clip removed entirely
+	long pr_pipeline_binds;
+	long pr_array_draws;          ///< draw_array blits
+
 	// this frame
 	long f_draws, f_command_buffers, f_render_passes, f_copy_passes, f_submits, f_presents;
 	long f_uploads;
@@ -152,7 +173,36 @@ enum gpu3_control_t {
 	GPU3_CTL_T_UPLOAD_ALWAYS = 43,   ///< 13: upload the coverage every frame
 	GPU3_CTL_T_FAKE_HIT      = 44,   ///< 14: count a hit and re-upload anyway
 	GPU3_CTL_T_LEAK_TEXT     = 45,   ///< 15: one coverage texture alive at exit
-	GPU3_CTL_T_RESIZE_FLUSH  = 46    ///< 16: resize empties the text cache
+	GPU3_CTL_T_RESIZE_FLUSH  = 46,   ///< 16: resize empties the text cache
+
+	/*
+	 * Q18. Ids from 61. Numbers 22-26 of the §36 list are not here for the same
+	 * reason four of Q17's were not: a swapped shader file, a comparison of the
+	 * wrong frames, a region excluded by hand and a control that only checks its
+	 * own switch are not mistakes the binary can make.
+	 */
+	GPU3_CTL_P_RIGHT_INCL    = 61,   ///< 1: w treated as an inclusive right edge
+	GPU3_CTL_P_BOTTOM_INCL   = 62,   ///< 2: h treated as an inclusive bottom edge
+	GPU3_CTL_P_ZERO_AS_ONE   = 63,   ///< 3: width 0 drawn as width 1
+	GPU3_CTL_P_NO_CLIP       = 64,   ///< 4: the clip rectangle ignored
+	GPU3_CTL_P_DOT_RESTART   = 65,   ///< 5: the dotted pattern restarts at the clip
+	GPU3_CTL_P_NO_FIRST      = 66,   ///< 6: a line drops its first endpoint
+	GPU3_CTL_P_NO_LAST       = 67,   ///< 7: a line drops its last endpoint
+	GPU3_CTL_P_LINE_ASYM     = 68,   ///< 8: a line differs when its ends are swapped
+	GPU3_CTL_P_FLOAT_ROUND   = 69,   ///< 9: float rounding instead of the fixed point
+	GPU3_CTL_P_DOUBLE_CONV   = 70,   ///< 10: the colour converted twice
+	GPU3_CTL_P_ON_SWAPCHAIN  = 71,   ///< 11: primitives drawn onto the swapchain
+	GPU3_CTL_P_REORDER       = 72,   ///< 12: the batch flushed after, not before
+	GPU3_CTL_P_SILENT_DROP   = 73,   ///< 13: a primitive draw silently dropped
+	GPU3_CTL_P_FAKE_REACHED  = 74,   ///< 14: a callback counted without being reached
+	GPU3_CTL_P_EMPTY_ARRAY   = 75,   ///< 15: an empty array still reads memory
+	GPU3_CTL_P_SPAN_OOB      = 76,   ///< 16: a span allowed past the target edge
+	GPU3_CTL_P_CIRCLE_SMOOTH = 77,   ///< 17: a smoothed circle
+	GPU3_CTL_P_BEZIER_STEPS  = 78,   ///< 18: a different number of bezier steps
+	GPU3_CTL_P_ROUND_RADIUS  = 79,   ///< 19: an unclamped rounded-rect radius
+	GPU3_CTL_P_RESIZE_PIPE   = 80,   ///< 20: resize recreates the pipelines
+	GPU3_CTL_P_LEAK_BUFFER   = 81,   ///< 21: the vertex buffer leaks at shutdown
+	GPU3_CTL_P_CLIP_NO_FLUSH = 82    ///< extra: the clip change does not flush
 };
 
 
@@ -225,6 +275,42 @@ bool gpu3_draw_text_run(const gpu3_text_params_t *p);
 /// approximated - see §19.
 bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
                     int clip_x0, int clip_y0, int clip_x1, int clip_y1);
+
+/*
+ * Q18: solid-colour primitives.
+ *
+ * The seam does not move. simgraph_gpu3 runs trunk's own discrete algorithms -
+ * Bresenham for the circle, the 16.16 fixed point walk for the line, the five
+ * rectangles of the rounded box - and every one of them ends in a rectangle of
+ * one colour, already clipped, because that is what display_pixel and
+ * display_fb_internal are. This file receives rectangles and knows nothing about
+ * what drew them.
+ *
+ * @p x, @p y, @p w, @p h are trunk's: w and h are COUNTS, and the caller has
+ * already applied trunk's own clipping. A rectangle arriving here is a set of
+ * pixels to write, not a request to be interpreted.
+ */
+void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour);
+
+/// Reasons a batch is emitted. They are counted separately because "the batch
+/// preserved order" is a claim about WHEN it was flushed, and a flush that
+/// stopped happening would otherwise be invisible.
+enum gpu3_flush_reason_t {
+	GPU3_FLUSH_CLIP = 0,
+	GPU3_FLUSH_SPRITE,
+	GPU3_FLUSH_TEXT,
+	GPU3_FLUSH_TINT,
+	GPU3_FLUSH_FULL,
+	GPU3_FLUSH_FRAME,
+	GPU3_FLUSH_SUBMIT,
+	GPU3_FLUSH_TARGET
+};
+
+void gpu3_flush_batch(gpu3_flush_reason_t why);
+
+/// A raw PIXVAL block, uploaded and blitted. draw_array is not a span list and
+/// not a sprite: it carries no palette indices and resolves nothing.
+bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px);
 
 long gpu3_text_entries();
 
