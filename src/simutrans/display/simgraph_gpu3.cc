@@ -1015,6 +1015,114 @@ static void gpu3_calc_base_pal_from_night_shift(const int night)
 
 
 /*
+ * Q26 step 4A.2 - G2, owner-preapply.
+ *
+ * Before this, a palette write only set a flag, and the transition was
+ * materialised by whichever thread happened to draw next. In a normal frame
+ * that is a WORKER: simview calls set_daynight_level before the threaded
+ * section, the two drawing calls between them are both conditional and usually
+ * skipped, and the next thing to touch a drawing entry point is a display
+ * worker. So a worker rebuilt the tables, uploaded them, drained the pending
+ * command list and closed the owner's render pass. Measured 1 606 times per run
+ * at twelve threads.
+ *
+ * G2 applies the transition where it is WRITTEN. That is not a deferral - it is
+ * one step EARLIER than before, so Q22's same-frame semantics are kept by
+ * construction: nothing is drawn between the write and the first draw that used
+ * to trigger it, which is why the pictures are identical and the thread is not.
+ *
+ * The flag survives for the one case that has no GPU context to record into:
+ * the fifteen light colours the load sets before the first frame exists. Those
+ * are consumed by the owner-only path at frame open, exactly as before.
+ */
+enum q4a2_ctl_t {
+	Q4A2_CTL_NONE = 0,
+	Q4A2_CTL_LAZY,          ///< 38: the old model back, worker materialises
+	Q4A2_CTL_NEXT_FRAME,    ///< 39: the upload waits for the next frame
+	Q4A2_CTL_COLLAPSE,      ///< 40: only the frame's last generation is applied
+	Q4A2_CTL_DUP,           ///< 44: two rebuilds and two uploads per transition
+	Q4A2_CTL_ALWAYS,        ///< 45: apply even when the setter changed nothing
+	Q4A2_CTL_OLD_GEN,       ///< 43: upload the PREVIOUS generation's image
+	Q4A2_CTL_NO_PLAYER,     ///< 28: skip the eager player-offset materialisation
+	Q4A2_CTL_NO_ASSERT,     ///< 15: the owner check stops refusing
+	Q4A2_CTL_WORKER_WRITE,  ///< 46: a runtime setter called from a worker
+	Q4A2_CTL_WORKER_WRITE_NA ///< 46+15: the same, with the owner check disabled
+};
+static q4a2_ctl_t q4a2_ctl = Q4A2_CTL_NONE;
+
+static long q4a2_setter_calls[Q4A_W_COUNT];
+static long q4a2_real_changes[Q4A_W_COUNT];
+static long q4a2_apply_owner    = 0;   ///< applied here and now, on the owner
+static long q4a2_apply_worker   = 0;   ///< MUST be 0: a worker reached the apply
+static long q4a2_apply_deferred = 0;   ///< no GPU context yet, flag left for the owner
+static long q4a2_worker_dirty_blocked = 0;  ///< worker saw dirty and did NOT rebuild
+static long q4a2_dirty_set_owner   = 0, q4a2_dirty_set_worker   = 0;
+static long q4a2_dirty_clear_owner = 0, q4a2_dirty_clear_worker = 0;
+static long q4a2_dirty_read_worker = 0;
+static long q4a2_collapse_pending  = 0;
+static PIXVAL q4a2_prev_pal[GPU3_PAL_W * GPU3_PAL_ROWS];   ///< control 43
+static bool   q4a2_prev_valid = false;
+
+static void gpu3_rebuild_tables();
+
+/// §20. Every write of the flag goes through here so its ownership is a
+/// measurement rather than an assumption.
+static void q4a2_set_dirty(bool v)
+{
+	const bool owner = gpu3_is_owner();
+	if(  v  ) { if(  owner  ) { q4a2_dirty_set_owner++;   } else { q4a2_dirty_set_worker++;   } }
+	else      { if(  owner  ) { q4a2_dirty_clear_owner++; } else { q4a2_dirty_clear_worker++; } }
+	tables_dirty = v;
+}
+
+
+static void gpu3_palette_apply(int which)
+{
+	q4a2_real_changes[which]++;
+	q4a_note_write( which );
+
+	// Control 38: the old lazy hand-off, put back exactly as it was. The picture
+	// may well come out identical - the point is that the ownership detector has
+	// to fail anyway.
+	if(  q4a2_ctl == Q4A2_CTL_LAZY  ) { q4a2_set_dirty( true ); return; }
+	// Control 39: nothing happens now, so the frame-open path applies it next
+	// frame. This is the one-frame delay Q22 exists to prevent.
+	if(  q4a2_ctl == Q4A2_CTL_NEXT_FRAME  ) { q4a2_set_dirty( true ); return; }
+	// Control 40: remembered, applied once at frame end, so every generation in
+	// the frame collapses onto the last one.
+	if(  q4a2_ctl == Q4A2_CTL_COLLAPSE  ) { q4a2_set_dirty( true ); q4a2_collapse_pending++; return; }
+
+	if(  !gpu3_is_ready()  ||  !frame_open  ) {
+		// §13. Init, pre-device, or between frames: there is nowhere to record a
+		// copy, so the flag does what it has always done and the owner consumes
+		// it when the frame opens.
+		q4a2_apply_deferred++;
+		q4a2_set_dirty( true );
+		return;
+	}
+	if(  !gpu3_is_owner()
+	     &&  q4a2_ctl != Q4A2_CTL_NO_ASSERT  &&  q4a2_ctl != Q4A2_CTL_WORKER_WRITE_NA  ) {
+		/*
+		 * §10. This must never happen: 4A measured zero worker writes in 3 192
+		 * transitions. If it does, it is counted and the work is left for the
+		 * owner - not serialised behind a mutex, which would hide the fact that
+		 * the model is wrong rather than fix it.
+		 */
+		q4a2_apply_worker++;
+		q4a2_set_dirty( true );
+		return;
+	}
+
+	q4a2_apply_owner++;
+	gpu3_rebuild_tables();
+	// Control 44: the same transition materialised twice. The pixels agree; the
+	// counts do not, which is the only place it can be caught.
+	if(  q4a2_ctl == Q4A2_CTL_DUP  ) { q4a2_set_dirty( true ); q4a2_apply_owner++; gpu3_rebuild_tables(); }
+}
+
+
+
+/*
  * The shader reads ONE texture, laid out as ADR-0013 fixed it. The player
  * substitution that trunk bakes into rgbmap_*[0x8000..0x800F] is deliberately
  * NOT baked in here: the shader looks the ramp up from the special row using
@@ -1060,9 +1168,21 @@ static void gpu3_rebuild_tables()
 		pal_image[68 * GPU3_PAL_W + 256 + i] = specialcolormap_all_day[i];
 	}
 
-	gpu3_set_player_offsets( player_offsets );
-	gpu3_upload_tables( pal_image );
-	tables_dirty = false;
+	// Control 28: the player offsets are NOT part of the palette texture - they
+	// travel in the fragment uniform block and are drained separately - so
+	// skipping this must be visible in the player regions and nowhere else.
+	if(  q4a2_ctl != Q4A2_CTL_NO_PLAYER  ) { gpu3_set_player_offsets( player_offsets ); }
+	// Control 43: upload the generation BEFORE this one. Everything downstream is
+	// correct; only the bytes are one transition stale.
+	if(  q4a2_ctl == Q4A2_CTL_OLD_GEN  &&  q4a2_prev_valid  ) {
+		gpu3_upload_tables( q4a2_prev_pal );
+	}
+	else {
+		gpu3_upload_tables( pal_image );
+	}
+	memcpy( q4a2_prev_pal, pal_image, sizeof(q4a2_prev_pal) );
+	q4a2_prev_valid = true;
+	q4a2_set_dirty( false );
 	if(  q26_diag  ) {
 		SDL_AddAtomicInt( &q4a_executed_gen, 1 );
 		SDL_AddAtomicInt( &q4a_pal_image_active, -1 );
@@ -1426,21 +1546,30 @@ static void gpu3_env_t_rgb_to_system_colors()
 static void gpu3_set_player_color_scheme(const int player, const uint8 col1, const uint8 col2)
 {
 	note( CB_set_player_color_scheme );
+	q4a2_setter_calls[Q4A_W_PLAYER]++;
 	if(  player_offsets[player][0] != col1  ||  player_offsets[player][1] != col2  ) {
-		q4a_note_write( Q4A_W_PLAYER );
 		player_offsets[player][0] = col1;
 		player_offsets[player][1] = col2;
 		gpu3_rebuild_all_day();
+		gpu3_palette_apply( Q4A_W_PLAYER );
 	}
+	else if(  q4a2_ctl == Q4A2_CTL_ALWAYS  ) { gpu3_palette_apply( Q4A_W_PLAYER ); }
 }
 
 static void gpu3_set_light_color(int light_idx, rgb888_t day_colour, rgb888_t night_colour)
 {
 	note( CB_set_light_color );
-	q4a_note_write( Q4A_W_LIGHT );
+	q4a2_setter_calls[Q4A_W_LIGHT]++;
 	day_lights[light_idx]   = day_colour;
 	night_lights[light_idx] = night_colour;
-	tables_dirty = true;
+	/*
+	 * The lights feed the tables through gpu3_calc_base_pal_from_night_shift,
+	 * which the other two writers reach on their own; this one only ever set the
+	 * flag. At load time there is no device yet, which is exactly the deferred
+	 * case gpu3_palette_apply keeps the flag for.
+	 */
+	if(  gpu3_is_ready()  ) { gpu3_calc_base_pal_from_night_shift( night_shift ); }
+	gpu3_palette_apply( Q4A_W_LIGHT );
 }
 
 static void gpu3_set_daynight_level(int night)
@@ -1455,10 +1584,16 @@ static void gpu3_set_daynight_level(int night)
 	 * of a transition per frame and it is a research control, not a mode.
 	 */
 	if(  q4a_force  ) { night = (int)(gpu3_frame_no % 5); }
+	q4a2_setter_calls[Q4A_W_DAYNIGHT]++;
 	if(  night != night_shift  ) {
-		q4a_note_write( Q4A_W_DAYNIGHT );
 		night_shift = night;
 		gpu3_calc_base_pal_from_night_shift( night );
+		gpu3_palette_apply( Q4A_W_DAYNIGHT );
+	}
+	else if(  q4a2_ctl == Q4A2_CTL_ALWAYS  ) {
+		// Control 45: materialise for a setter that changed nothing. §11 says a
+		// no-op must stay a no-op, and only a redundancy counter can say so.
+		gpu3_palette_apply( Q4A_W_DAYNIGHT );
 	}
 }
 
@@ -1619,6 +1754,23 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	q26_diag = getenv( "SIMUTRANS_Q26_DIAG" ) != NULL;
 	q26_lock_on = getenv( "SIMUTRANS_Q26_LOCK" ) != NULL;   // D4, diagnostic only
 	q4a_force = getenv( "SIMUTRANS_Q26_PAL_FORCE" ) != NULL;   // §34, research only
+	if(  const char *gc = getenv( "SIMUTRANS_Q26_G2_CTL" )  ) {
+		if(       strcmp( gc, "lazy" )         == 0  ) { q4a2_ctl = Q4A2_CTL_LAZY; }
+		else if(  strcmp( gc, "next_frame" )   == 0  ) { q4a2_ctl = Q4A2_CTL_NEXT_FRAME; }
+		else if(  strcmp( gc, "collapse" )     == 0  ) { q4a2_ctl = Q4A2_CTL_COLLAPSE; }
+		else if(  strcmp( gc, "dup" )          == 0  ) { q4a2_ctl = Q4A2_CTL_DUP; }
+		else if(  strcmp( gc, "always" )       == 0  ) { q4a2_ctl = Q4A2_CTL_ALWAYS; }
+		else if(  strcmp( gc, "old_gen" )      == 0  ) { q4a2_ctl = Q4A2_CTL_OLD_GEN; }
+		else if(  strcmp( gc, "no_player" )    == 0  ) { q4a2_ctl = Q4A2_CTL_NO_PLAYER; }
+		else if(  strcmp( gc, "no_assert" )    == 0  ) { q4a2_ctl = Q4A2_CTL_NO_ASSERT; }
+		else if(  strcmp( gc, "worker_write" ) == 0  ) { q4a2_ctl = Q4A2_CTL_WORKER_WRITE; }
+		else if(  strcmp( gc, "worker_write_noassert" ) == 0  ) { q4a2_ctl = Q4A2_CTL_WORKER_WRITE_NA; }
+		else { dbg->error( "q4a2", "SIMUTRANS_Q26_G2_CTL=%s is not a known control", gc ); }
+		if(  q4a2_ctl != Q4A2_CTL_NONE  ) {
+			dbg->message( "q4a2", "negative control %s active - this run is"
+			              " deliberately wrong and its output is not a result", gc );
+		}
+	}
 	if(  const char *oc = getenv( "SIMUTRANS_Q26_ORACLE_CTL" )  ) {
 		if(       strcmp( oc, "no_readback" ) == 0  ) { q4a1_ctl = Q4A1_CTL_NO_READBACK; }
 		else if(  strcmp( oc, "zero_pixels" ) == 0  ) { q4a1_ctl = Q4A1_CTL_ZERO_PIXELS; }
@@ -2018,6 +2170,27 @@ static void ensure_frame()
 		}
 	}
 	if(  frame_open  &&  tables_dirty  &&  gpu3_is_ready()  ) {
+		if(  !gpu3_is_owner()  ) { q4a2_dirty_read_worker++; }
+		/*
+		 * Q26 4A.2. This branch was the whole defect: any thread that got here
+		 * with the flag set rebuilt the tables and uploaded them, and in a normal
+		 * frame that thread is a worker. Under G2 the owner has already applied
+		 * the change at the point it was written, so a worker reaching a set flag
+		 * means the deferred case - and it draws with what is loaded instead of
+		 * materialising GPU work from the wrong thread.
+		 */
+		/*
+		 * Controls 39 and 40 both have to suppress THIS path as well, and the
+		 * first version of 40 did not - so in the oracle scene, where every draw
+		 * is on the owner, the very next draw applied the change and the control
+		 * measured identical to the baseline. A control that cannot reach the
+		 * behaviour it mutates is not a control.
+		 */
+		if(  q4a2_ctl == Q4A2_CTL_NEXT_FRAME  ||  q4a2_ctl == Q4A2_CTL_COLLAPSE  ) { return; }
+		if(  q4a2_ctl != Q4A2_CTL_LAZY  &&  !gpu3_is_owner()  ) {
+			q4a2_worker_dirty_blocked++;
+			return;
+		}
 		gpu3_rebuild_tables();
 		return;
 	}
@@ -2075,6 +2248,11 @@ static void gpu3_flush_framebuffer()
 {
 	note( CB_flush_framebuffer );
 	Q26_SCOPE( CB_flush_framebuffer );
+	// Control 40: everything the frame asked for is applied HERE, once, so only
+	// the last generation survives and B/C/D must land on it.
+	if(  q4a2_ctl == Q4A2_CTL_COLLAPSE  &&  tables_dirty  &&  frame_open  &&  gpu3_is_ready()  ) {
+		gpu3_rebuild_tables();
+	}
 	ensure_frame();
 	if(  frame_open  ) {
 		gpu3_end_frame();
@@ -2173,6 +2351,20 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 {
 	note( CB_draw_color_img );
 	Q26_SCOPE( CB_draw_color_img );
+	// Control 46: a runtime palette setter called from a worker. 4A measured zero
+	// of these in 3 192 transitions; this is what one would look like, and the
+	// owner check has to be what stops it rather than luck.
+	if(  (q4a2_ctl == Q4A2_CTL_WORKER_WRITE  ||  q4a2_ctl == Q4A2_CTL_WORKER_WRITE_NA)
+	     &&  !gpu3_is_owner()  ) {
+		/*
+		 * The first version passed gpu3_frame_no % 5, which is the value the OWNER
+		 * has usually just set, so night != night_shift was false and 589 127
+		 * setter calls produced no state change at all. A control that calls the
+		 * function without reaching the behaviour is inert, and it read as a pass.
+		 * This value is different by construction.
+		 */
+		gpu3_set_daynight_level( (night_shift + 1) % 5 );
+	}
 	if(  prim_off() & PRIM_OFF_SPRITE  ) { return; }
 	if(  n >= anz_images  ) { return; }
 	sprites_requested++;
@@ -4274,6 +4466,21 @@ static void gpu3_report()
 		              q4a_frames_with_transition, q4a_pal_before_workers,
 		              q4a_pal_after_workers, q4a_pal_image_concurrent );
 
+		/* Q26 4A.2: G2's own verdict. */
+		for(  int w = 0;  w < Q4A_W_COUNT;  w++  ) {
+			if(  q4a2_setter_calls[w]  ||  q4a2_real_changes[w]  ) {
+				dbg->message( "q4a2_setter", "%-24s calls=%ld real_changes=%ld",
+				              q4a_writer_name[w], q4a2_setter_calls[w], q4a2_real_changes[w] );
+			}
+		}
+		dbg->message( "q4a2_apply", "owner=%ld WORKER=%ld deferred_no_context=%ld"
+		              " worker_dirty_blocked=%ld worker_dirty_reads=%ld ctl=%d",
+		              q4a2_apply_owner, q4a2_apply_worker, q4a2_apply_deferred,
+		              q4a2_worker_dirty_blocked, q4a2_dirty_read_worker, (int)q4a2_ctl );
+		dbg->message( "q4a2_dirty", "set_owner=%ld SET_WORKER=%ld clear_owner=%ld CLEAR_WORKER=%ld",
+		              q4a2_dirty_set_owner, q4a2_dirty_set_worker,
+		              q4a2_dirty_clear_owner, q4a2_dirty_clear_worker );
+
 		if(  q26_lock_on  ) {
 			dbg->message( "q26_lock", "acquires=%ld contended=%ld wait_total_us=%llu"
 			              " wait_max_us=%llu",
@@ -4954,14 +5161,30 @@ static void gpu3_q21_block(int sw, int sh, int count, int mode)
 	 * evidence that this does. Measured separately, on purpose.
 	 */
 	if(  getenv( "SIMUTRANS_Q22_PLAYER" )  ) {
-		gfx->draw_color_img( q19_img[1], 480, 200, 1, true, false  CLIP_NUM_DEFAULT );
-		uint8 off[MAX_PLAYER_COUNT][2];
-		for(  int p = 0;  p < MAX_PLAYER_COUNT;  p++  ) {
-			off[p][0] = (uint8)((p * 8 + 24) % 128);
-			off[p][1] = (uint8)((p * 8 + 56) % 128);
-		}
-		gfx->set_player_color_scheme( 1, off[1][0], off[1][1] );
-		gfx->draw_color_img( q19_img[1], 480, 230, 1, true, false  CLIP_NUM_DEFAULT );
+		/*
+		 * Q26 4A.1 §25/§26. The first version of this block set the SAME offsets
+		 * every frame, so the only real transition happened once and by the
+		 * captured frame both regions were long stable: the two player region
+		 * hashes were identical in the baseline and in all five palette controls,
+		 * which is a region pair that cannot fail.
+		 *
+		 * Alternating on the frame number puts a genuine player-offset transition
+		 * INSIDE every captured frame, which is what makes the pair an oracle
+		 * rather than a decoration. Harness only - production offsets come from
+		 * simplay and are not touched.
+		 */
+		/*
+		 * q19_img[2], not [1]. The scene's own census reports image 489 (the
+		 * station) as carrying 0 player-coloured texels and image 3460 (the
+		 * vehicle) as carrying 311. Drawing the station was the deeper reason this
+		 * pair could never discriminate: no change of offsets moves a sprite that
+		 * has no player ramp in it.
+		 */
+		const uint8 base = (uint8)((q24_frame & 1) ? 24 : 40);
+		gfx->set_player_color_scheme( 1, base, (uint8)(base + 32) );
+		gfx->draw_color_img( q19_img[2], 480, 200, 1, true, false  CLIP_NUM_DEFAULT );
+		gfx->set_player_color_scheme( 1, (uint8)(base + 8), (uint8)(base + 40) );
+		gfx->draw_color_img( q19_img[2], 480, 230, 1, true, false  CLIP_NUM_DEFAULT );
 	}
 
 	/*
