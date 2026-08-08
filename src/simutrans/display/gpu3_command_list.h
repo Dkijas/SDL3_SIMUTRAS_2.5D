@@ -110,6 +110,10 @@ enum gpu3_cut_t {
 
 const char *gpu3_cl_cut_name(int cut);
 
+/// Q26 4B census: the same append counted with and without synchronisation.
+long gpu3_cl_adds_plain();
+long gpu3_cl_adds_atomic();
+
 
 /// A closed run, handed to the renderer to turn into draws. @p idx is owned by
 /// the list and valid only for the duration of the call.
