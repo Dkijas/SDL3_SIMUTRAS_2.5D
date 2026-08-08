@@ -11,6 +11,20 @@
 #include "../utils/simstring.h"
 #include "../simdebug.h"
 
+#include <SDL3/SDL_atomic.h>
+
+/*
+ * Q26 step 4B census. g_n, g_seq and g_st are plain counters written by every
+ * producer, and on the unified path the producers are the display workers. This
+ * pair asks the only question that settles whether the append path is racy: the
+ * same event counted once without synchronisation and once with it. If the two
+ * disagree, increments were lost, and a lost increment is a lost command.
+ */
+static long          q4b_add_plain = 0;
+static SDL_AtomicInt q4b_add_atomic;
+long gpu3_cl_adds_plain()  { return q4b_add_plain; }
+long gpu3_cl_adds_atomic() { return (long)SDL_GetAtomicInt( &q4b_add_atomic ); }
+
 
 /*
  * Q21. The scheduler, and nothing else. No SDL, no pipelines, no atlas, no
@@ -412,6 +426,8 @@ int gpu3_cl_add(int type, int group, int flags, sint32 x0, sint32 y0, sint32 x1,
 	}
 	if(  !cl_grow( g_n + 1 )  ) { return -1; }
 
+	q4b_add_plain++;
+	SDL_AddAtomicInt( &q4b_add_atomic, 1 );
 	const int ci = g_n++;
 	gpu3_cmd_t *c = &g_cmd[ci];
 	c->x0 = x0; c->y0 = y0; c->x1 = x1; c->y1 = y1;

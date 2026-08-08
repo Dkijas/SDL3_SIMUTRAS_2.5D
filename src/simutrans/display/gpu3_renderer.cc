@@ -18,6 +18,7 @@
 #include "gpu3_command_list.h"
 
 #include "../simdebug.h"
+#include "../simconst.h"
 #include "../macros.h"
 
 
@@ -428,6 +429,233 @@ static q26_ctl_t q26_ctl = Q26_CTL_NONE;
 /// route can be reached by a scene that never reaches the compiled one.
 static int g_q26_cap = 0;
 
+
+/* ------------------------------------------------------------------------ */
+/* Q26 step 4B: per-worker logical staging, replayed by the GPU owner        */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The census that opened this step found something bigger than the capacity
+ * drain it was looking for. gpu3_cl_add does
+ *
+ *     g_n++;  g_seq++;  g_st.commands++;
+ *
+ * with no synchronisation at all, and on the unified path its callers are the
+ * display workers. Counting the same append once plainly and once atomically:
+ *
+ *     t1    plain 405 948   atomic 405 948   lost 0
+ *     t4    plain 393 793   atomic 395 585   lost 1 792
+ *     t12   plain 476 758   atomic 481 269   lost 4 511
+ *
+ * About one per cent of the logical commands were being dropped in the ordinary
+ * workload, with no capacity override and with the batches nowhere near full.
+ * Capacity was the visible symptom of the wrong boundary, not the boundary.
+ *
+ * So the producers stop touching the shared list. Each writes into private
+ * storage; the owner replays what they produced through the SAME gpu3_cl_add,
+ * single-threaded, so Q21 - dependencies, cuts, RAW, WAR, WAW, pass planning -
+ * is not modified and does not need to be.
+ */
+enum q4b_kind_t { Q4B_SPRITE = 0, Q4B_SOLID, Q4B_TEXT, Q4B_TINT };
+
+/// One logical command, entirely by value: a record may not point at anything a
+/// producer can reuse before the owner has consumed it.
+struct q4b_rec_t {
+	Sint32 x0, y0, x1, y1;
+	union {
+		gpu3_sbi_t  sprite;
+		gpu3_prim_t solid;
+		gpu3_tbi_t  text;
+		gpu3_tint_t tint;
+	} p;
+	Sint32 group;
+	Uint8  kind;
+	Uint8  flags;
+};
+
+enum q4b_state_t { Q4B_OPEN = 0, Q4B_SEALED, Q4B_REPLAYED };
+
+struct q4b_chunk_t {
+	Uint64 open_seq;      ///< global, allocated when the chunk OPENS
+	Sint32 producer;
+	Sint32 first, count;
+	Sint32 cut_reason;
+	Sint32 state;
+	Sint32 id;
+};
+
+#define Q4B_SLOTS      (MAX_THREADS + 1)
+#define Q4B_OWNER_SLOT MAX_THREADS
+
+/*
+ * Cache-line aligned for the same reason the clip state is: twelve producers
+ * bumping n_rec inside one line would cost something for nothing.
+ */
+MSVC_ALIGN(64) struct q4b_stage_t {
+	q4b_rec_t   *rec;   Sint32 n_rec;  Sint32 cap_rec;
+	q4b_chunk_t *chk;   Sint32 n_chk;  Sint32 cap_chk;
+	Sint32 open_chunk;        ///< index into chk, or -1
+	Sint32 local_seq;
+} GCC_ALIGN(64);
+
+static q4b_stage_t   q4b_stage[Q4B_SLOTS];
+static SDL_AtomicInt q4b_open_seq;      ///< bumped ONCE PER CHUNK, never per command
+static SDL_ThreadID  q4b_tid[MAX_THREADS];
+static SDL_AtomicInt q4b_n_tid;
+static bool          q4b_replaying = false;   ///< reentrancy guard
+static Sint32        q4b_next_chunk_id = 0;
+
+/*
+ * These four are bumped by the PRODUCERS, so they are atomic - and they were
+ * not, in the first version. The conservation check then reported 529 494
+ * staged against 536 077 replayed: more work coming out than went in, which is
+ * impossible, and which happened because the counter that was supposed to
+ * detect lost increments was itself losing them. Exactly the defect this step
+ * exists to fix, reproduced inside its own instrument.
+ */
+static SDL_AtomicInt q4b_records_staged_a;
+static SDL_AtomicInt q4b_chunks_opened_a;
+static SDL_AtomicInt q4b_capacity_seals_a;
+static SDL_AtomicInt q4b_stage_failures_a;
+static long q4b_records_replayed  = 0;
+static long q4b_chunks_replayed   = 0;
+static long q4b_order_violations  = 0;
+static long q4b_reentry_blocked   = 0;
+static long q4b_arena_peak_bytes  = 0;
+static long q4b_replays           = 0;
+static long q4b_chunk_high_water  = 0;
+
+enum q4b_ctl_t {
+	Q4B_CTL_NONE = 0,
+	Q4B_CTL_DIRECT,        ///< workers append to the shared list again
+	Q4B_CTL_DROP_RECORD,
+	Q4B_CTL_DUP_RECORD,
+	Q4B_CTL_DUP_CHUNK,
+	Q4B_CTL_REV_SAME,      ///< two chunks of ONE producer swapped
+	Q4B_CTL_REV_CROSS,     ///< two chunks of DIFFERENT producers swapped
+	Q4B_CTL_BY_PRODUCER,   ///< merge by producer id instead of opening order
+	Q4B_CTL_BY_SEAL,       ///< merge by seal order
+	Q4B_CTL_NO_SEAL        ///< capacity never seals
+};
+static q4b_ctl_t q4b_ctl = Q4B_CTL_NONE;
+
+
+static int q4b_slot()
+{
+	const SDL_ThreadID me = SDL_GetCurrentThreadID();
+	if(  me == g_window_thread  ) { return Q4B_OWNER_SLOT; }
+	const int n = SDL_GetAtomicInt( &q4b_n_tid );
+	for(  int i = 0;  i < n  &&  i < MAX_THREADS;  i++  ) {
+		if(  q4b_tid[i] == me  ) { return i; }
+	}
+	const int s = SDL_AddAtomicInt( &q4b_n_tid, 1 );
+	if(  s < MAX_THREADS  ) { q4b_tid[s] = me; return s; }
+	SDL_AddAtomicInt( &q4b_n_tid, -1 );
+	return MAX_THREADS - 1;
+}
+
+
+/// Opens a chunk and takes its place in the global order. This is the ONLY
+/// synchronised operation on the producer path, and it happens once per chunk.
+static bool q4b_open_chunk(q4b_stage_t *st, int slot, int reason)
+{
+	if(  st->n_chk >= st->cap_chk  ) {
+		const int cap = st->cap_chk ? st->cap_chk * 2 : 16;
+		q4b_chunk_t *c = (q4b_chunk_t *)realloc( st->chk, sizeof(q4b_chunk_t) * (size_t)cap );
+		if(  !c  ) { return false; }
+		st->chk = c; st->cap_chk = cap;
+	}
+	q4b_chunk_t *c = &st->chk[st->n_chk];
+	c->open_seq   = (Uint64)SDL_AddAtomicInt( &q4b_open_seq, 1 );
+	c->producer   = slot;
+	c->first      = st->n_rec;
+	c->count      = 0;
+	c->cut_reason = reason;
+	c->state      = Q4B_OPEN;
+	c->id         = q4b_next_chunk_id++;
+	st->open_chunk = st->n_chk++;
+	SDL_AddAtomicInt( &q4b_chunks_opened_a, 1 );
+	return true;
+}
+
+
+static void q4b_seal(q4b_stage_t *st, int reason)
+{
+	// Same zero-initialised trap as in q4b_stage_record, and I only guarded it
+	// there the first time: open_chunk starts at 0 with no chunks allocated.
+	if(  st->open_chunk < 0  ||  st->open_chunk >= st->n_chk  ) { st->open_chunk = -1; return; }
+	st->chk[st->open_chunk].state      = Q4B_SEALED;
+	st->chk[st->open_chunk].cut_reason = reason;
+	st->open_chunk = -1;
+}
+
+
+static bool q4b_stage_record(int kind, int group, int flags,
+                             Sint32 x0, Sint32 y0, Sint32 x1, Sint32 y1,
+                             const void *payload, size_t payload_bytes)
+{
+	const int slot = q4b_slot();
+	q4b_stage_t *st = &q4b_stage[slot];
+
+	/*
+	 * open_chunk has to be tested against n_chk, not just against -1: these are
+	 * file statics, so they start at ZERO, and a zero open_chunk with an empty
+	 * chunk array is a null dereference on the very first record. It cost one
+	 * silent crash during the loading screen, before a single frame.
+	 */
+	if(  (st->open_chunk < 0  ||  st->open_chunk >= st->n_chk)
+	     &&  !q4b_open_chunk( st, slot, GPU3_CUT_CAPACITY )  ) {
+		SDL_AddAtomicInt( &q4b_stage_failures_a, 1 );
+		return false;
+	}
+
+	/*
+	 * Capacity seals a chunk and opens the next one. It does not drain, it does
+	 * not touch the GPU, and on a producer thread that is now all it means.
+	 */
+	const int cap = g_q26_cap ? g_q26_cap : GPU3_MAX_SPRITE_BATCH;
+	if(  st->chk[st->open_chunk].count >= cap  &&  q4b_ctl != Q4B_CTL_NO_SEAL  ) {
+		q4b_seal( st, GPU3_CUT_CAPACITY );
+		SDL_AddAtomicInt( &q4b_capacity_seals_a, 1 );
+		if(  !q4b_open_chunk( st, slot, GPU3_CUT_CAPACITY )  ) { SDL_AddAtomicInt( &q4b_stage_failures_a, 1 ); return false; }
+	}
+
+	if(  st->n_rec >= st->cap_rec  ) {
+		const int c = st->cap_rec ? st->cap_rec * 2 : 4096;
+		q4b_rec_t *r = (q4b_rec_t *)realloc( st->rec, sizeof(q4b_rec_t) * (size_t)c );
+		if(  !r  ) { SDL_AddAtomicInt( &q4b_stage_failures_a, 1 ); return false; }
+		st->rec = r; st->cap_rec = c;
+		const long bytes = (long)sizeof(q4b_rec_t) * c;
+		if(  bytes > q4b_arena_peak_bytes  ) { q4b_arena_peak_bytes = bytes; }
+	}
+
+	q4b_rec_t *r = &st->rec[st->n_rec++];
+	memset( r, 0, sizeof(*r) );
+	r->kind = (Uint8)kind; r->flags = (Uint8)flags; r->group = group;
+	r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1;
+	memcpy( &r->p, payload, payload_bytes );
+	st->chk[st->open_chunk].count++;
+	st->local_seq++;
+	SDL_AddAtomicInt( &q4b_records_staged_a, 1 );
+
+	// Control: the same record twice, from the producer side.
+	if(  q4b_ctl == Q4B_CTL_DUP_RECORD  &&  (SDL_GetAtomicInt( &q4b_records_staged_a ) % 997) == 0
+	     &&  st->n_rec < st->cap_rec  ) {
+		st->rec[st->n_rec] = *r;
+		st->n_rec++;
+		st->chk[st->open_chunk].count++;
+		SDL_AddAtomicInt( &q4b_records_staged_a, 1 );
+	}
+	// Control: quietly lose one.
+	if(  q4b_ctl == Q4B_CTL_DROP_RECORD  &&  (SDL_GetAtomicInt( &q4b_records_staged_a ) % 1009) == 0
+	     &&  st->chk[st->open_chunk].count > 0  ) {
+		st->n_rec--;
+		st->chk[st->open_chunk].count--;
+	}
+	return true;
+}
+
+
 /**
  * Called at every SDL_GPU operation that touches the frame's command buffer.
  * Returns true when the caller is the owner, so a control can act on it; the
@@ -548,6 +776,52 @@ static void q26_end_copy_pass(SDL_GPUCopyPass *cp, const char *site)
 #define SDL_BeginGPUCopyPass(cb)                q26_begin_copy_pass( (cb), __func__ )
 #define SDL_EndGPURenderPass(rp)                q26_end_render_pass( (rp), __func__ )
 #define SDL_EndGPUCopyPass(cp)                  q26_end_copy_pass( (cp), __func__ )
+
+/*
+ * Q26 4B. Who appends logical work, and in what order within a frame.
+ *
+ * The replay design depends entirely on this: if the owner only ever appends
+ * AFTER every worker has finished, the owner can replay "all workers, then
+ * me" and nothing needs a global sequence. If the owner appends on both sides
+ * of the band phase - a background fill before it, the GUI after it - then
+ * per-arena order is not enough and chunks need an opening sequence.
+ *
+ * Measured rather than assumed, because getting it wrong paints the background
+ * over the map and the counters would all still read zero.
+ */
+static long q4b_frame_owner_appends  = 0;   ///< this frame, so far
+static long q4b_frame_worker_appends = 0;
+static long q4b_owner_first = 0;   ///< frames whose first append was the owner's
+static long q4b_owner_only_after = 0;   ///< ...and the owner added nothing later
+static long q4b_owner_both_sides = 0;   ///< owner appended before AND after workers
+static bool q4b_seen_worker_this_frame = false;
+static bool q4b_owner_before_worker = false;
+static bool q4b_owner_after_worker  = false;
+
+static void q4b_note_append()
+{
+	if(  !q26_trace  ) { return; }
+	if(  SDL_GetCurrentThreadID() == g_window_thread  ) {
+		q4b_frame_owner_appends++;
+		if(  q4b_seen_worker_this_frame  ) { q4b_owner_after_worker = true; }
+		else                               { q4b_owner_before_worker = true; }
+	}
+	else {
+		q4b_frame_worker_appends++;
+		q4b_seen_worker_this_frame = true;
+	}
+}
+
+static void q4b_frame_boundary()
+{
+	if(  q4b_owner_before_worker  &&  q4b_owner_after_worker  ) { q4b_owner_both_sides++; }
+	else if(  q4b_owner_before_worker  )                        { q4b_owner_first++; }
+	else if(  q4b_owner_after_worker  )                         { q4b_owner_only_after++; }
+	q4b_seen_worker_this_frame = false;
+	q4b_owner_before_worker    = false;
+	q4b_owner_after_worker     = false;
+}
+
 
 // per-frame state
 static SDL_GPUCommandBuffer *g_cmd = NULL;
@@ -1704,6 +1978,20 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	// Q26 D20. SDL_gpu.h:4231 - the swapchain may only be acquired from the
 	// thread that created the window, so that thread has to be on record.
 	g_window_thread = SDL_GetCurrentThreadID();
+	if(  const char *bc = SDL_getenv( "SIMUTRANS_Q26_4B_CTL" )  ) {
+		if(       SDL_strcmp( bc, "direct" )      == 0  ) { q4b_ctl = Q4B_CTL_DIRECT; }
+		else if(  SDL_strcmp( bc, "drop" )        == 0  ) { q4b_ctl = Q4B_CTL_DROP_RECORD; }
+		else if(  SDL_strcmp( bc, "dup_record" )  == 0  ) { q4b_ctl = Q4B_CTL_DUP_RECORD; }
+		else if(  SDL_strcmp( bc, "dup_chunk" )   == 0  ) { q4b_ctl = Q4B_CTL_DUP_CHUNK; }
+		else if(  SDL_strcmp( bc, "rev_same" )    == 0  ) { q4b_ctl = Q4B_CTL_REV_SAME; }
+		else if(  SDL_strcmp( bc, "rev_cross" )   == 0  ) { q4b_ctl = Q4B_CTL_REV_CROSS; }
+		else if(  SDL_strcmp( bc, "by_producer" ) == 0  ) { q4b_ctl = Q4B_CTL_BY_PRODUCER; }
+		else if(  SDL_strcmp( bc, "by_seal" )     == 0  ) { q4b_ctl = Q4B_CTL_BY_SEAL; }
+		else if(  SDL_strcmp( bc, "no_seal" )     == 0  ) { q4b_ctl = Q4B_CTL_NO_SEAL; }
+		else { fail( "SIMUTRANS_Q26_4B_CTL=%s is not a known control", bc ); return false; }
+		dbg->message( "q4b", "negative control %s active - this run is"
+		              " deliberately wrong and its output is not a result", bc );
+	}
 	if(  const char *c = getenv( "SIMUTRANS_Q26_CTL" )  ) {
 		if(  strcmp( c, "fake_owner" ) == 0  ) { q26_ctl = Q26_CTL_FAKE_OWNER; }
 		else if(  strcmp( c, "skip_draw" ) == 0  ) { q26_ctl = Q26_CTL_SKIP_DRAW; }
@@ -3342,7 +3630,9 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	 * reader rule are Q19's and are not being rewritten.
 	 */
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_sbatch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_SPRITE_BATCH)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		// Q26 4B: nothing here any more. A full batch used to drain - from
+		// whichever thread happened to fill it - and now it seals a chunk inside
+		// q4b_stage_record, on that producer's own storage, with no GPU call.
 	}
 	// --- the four reasons this sprite cannot join the batch in progress ---
 	else if(  g_n_sbatch > 0  ) {
@@ -3377,7 +3667,15 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 		if(  y1 > g_sb_dirty_y1  ) { g_sb_dirty_y1 = y1; }
 	}
 
-	gpu3_sbi_t *it = &g_sbatch[g_n_sbatch];
+	/*
+	 * Q26 4B. The item is built LOCALLY and then either staged (the normal path,
+	 * on any thread) or written straight into the shared batch (legacy path, or
+	 * the owner replaying). Before this it was written directly into
+	 * g_sbatch[g_n_sbatch++] by up to twelve threads at once.
+	 */
+	gpu3_sbi_t item;
+	memset( &item, 0, sizeof(item) );
+	gpu3_sbi_t *it = &item;
 	it->qx = x0; it->qy = y0; it->qw = x1 - x0; it->qh = y1 - y0;
 	// Control 6: read the sprite one texel to the right of where it was put. In
 	// a single texture there is nothing there and the read returns the
@@ -3403,6 +3701,23 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	                     | ((p->blend  & 0x07) << 7) );
 	it->outline = p->outline;
 	it->reads_target = reads;
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
+	     &&  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
+		// Control 7: declare every sprite write-only - see below, unchanged.
+		const bool decl = reads  &&  g_control != GPU3_CTL_U_SPRITE_NOREAD;
+		q4b_note_append();
+		if(  !q4b_stage_record( Q4B_SPRITE, s->page, decl ? GPU3_CF_READS : 0,
+		                        it->qx, it->qy, it->qx + it->qw, it->qy + it->qh,
+		                        it, sizeof(*it) )  ) {
+			return false;
+		}
+		g_stats.sb_logical++;
+		if(  reads  ) { g_stats.sb_bg_items++; }
+		return true;
+	}
+
+	g_sbatch[g_n_sbatch] = item;
 	const int slot = g_n_sbatch++;
 
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
@@ -3411,6 +3726,7 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 		// alpha texel that says it reads nothing gets no snapshot and blends
 		// against whatever the scratch happens to hold.
 		const bool decl = reads  &&  g_control != GPU3_CTL_U_SPRITE_NOREAD;
+		q4b_note_append();
 		gpu3_cl_add( GPU3_CMD_SPRITE, s->page, decl ? GPU3_CF_READS : 0,
 		             it->qx, it->qy, it->qx + it->qw, it->qy + it->qh, (uint32)slot );
 	}
@@ -3517,7 +3833,18 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	if(  y + h > g_th  ) { h = g_th - y; }
 	if(  w <= 0  ||  h <= 0  ) { g_stats.pr_rejected++; return; }
 
-	if(  g_n_batch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_BATCH)  ) {
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
+	     &&  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
+		gpu3_prim_t item;
+		item.x = x; item.y = y; item.w = w; item.h = h;
+		item.colour = (Uint32)colour;
+		q4b_note_append();
+		if(  !q4b_stage_record( Q4B_SOLID, 0, 0, x, y, x + w, y + h, &item, sizeof(item) )  ) { return; }
+		g_stats.pr_batched++;
+		return;
+	}
+
+	if(  g_n_batch >= GPU3_MAX_BATCH  ) {
 		if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 		else { gpu3_flush_batch( GPU3_FLUSH_FULL ); }
 	}
@@ -3530,6 +3857,7 @@ void gpu3_solid_rect(int x, int y, int w, int h, PIXVAL colour)
 	// A solid rectangle carries its own colour and consults nothing: WRITE_ONLY,
 	// and the only kind in this renderer that is unconditionally so. §9.
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		q4b_note_append();
 		gpu3_cl_add( GPU3_CMD_SOLID, 0, 0, x, y, x + w, y + h, (uint32)slot );
 	}
 	g_stats.pr_batched++;
@@ -4236,7 +4564,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	// and it is the SAME question. Q20's rule does not change; what changes is
 	// that it is asked against every pending run rather than against one batch.
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_tbatch >= (g_q26_cap ? g_q26_cap : GPU3_MAX_TEXT_BATCH)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		// Q26 4B: capacity seals a chunk in q4b_stage_record; nothing drains here.
 	}
 	// --- the reasons this run cannot join the batch in progress ----------
 	else if(  g_n_tbatch > 0  ) {
@@ -4275,7 +4603,10 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 		if(  y1 > g_tb_dirty_y1  ) { g_tb_dirty_y1 = y1; }
 	}
 
-	gpu3_tbi_t *it = &g_tbatch[g_n_tbatch];
+	// Q26 4B: built locally, then staged or written directly - see sprite_batch_add.
+	gpu3_tbi_t titem;
+	memset( &titem, 0, sizeof(titem) );
+	gpu3_tbi_t *it = &titem;
 	it->qx = x0; it->qy = y0; it->qw = x1 - x0; it->qh = y1 - y0;
 	// Control 7 (§37.19 in code): read the coverage one texel to the right.
 	it->ax = (Sint16)(e->ax + (g_control == GPU3_CTL_X_PAGE_OFF1 ? 1 : 0));
@@ -4283,6 +4614,21 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	it->ox = (Sint16)p->cov_x; it->oy = (Sint16)p->cov_y;
 	it->w = (Uint16)p->cov_w;  it->h = (Uint16)p->cov_h;
 	it->colour = p->colour;
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
+	     &&  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
+		q4b_note_append();
+		if(  !q4b_stage_record( Q4B_TEXT, e->page,
+		                        (g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
+		                        it->qx, it->qy, it->qx + it->qw, it->qy + it->qh,
+		                        it, sizeof(*it) )  ) {
+			return false;
+		}
+		g_stats.tb_logical++;
+		return true;
+	}
+
+	g_tbatch[g_n_tbatch] = titem;
 	const int slot = g_n_tbatch++;
 
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
@@ -4291,6 +4637,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 		// flag is not a decision - it is a fact about the shader. §9.
 		// Control 8: text declared write-only. Every antialiased edge in the frame
 		// then composes against a stale scratch.
+		q4b_note_append();
 		gpu3_cl_add( GPU3_CMD_TEXT, e->page,
 		             (g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
 		             it->qx, it->qy, it->qx + it->qw, it->qy + it->qh, (uint32)slot );
@@ -4440,11 +4787,19 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 	 * is a full-screen triangle. Setting a scissor inside a pass is free.
 	 */
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
-		if(  g_n_tints >= (g_q26_cap ? g_q26_cap : GPU3_MAX_TINT)  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+		gpu3_tint_t tt;
+		tt.x0 = x0; tt.y0 = y0; tt.x1 = x1; tt.y1 = y1;
+		tt.colour = colour;
+		if(  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
+			q4b_note_append();
+			if(  !q4b_stage_record( Q4B_TINT, 0, GPU3_CF_READS | GPU3_CF_SOLO,
+			                        x0, y0, x1, y1, &tt, sizeof(tt) )  ) { return false; }
+			return true;
+		}
+		if(  g_n_tints >= GPU3_MAX_TINT  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
 		const int slot = g_n_tints;
-		gpu3_tint_t *t = &g_tints[g_n_tints++];
-		t->x0 = x0; t->y0 = y0; t->x1 = x1; t->y1 = y1;
-		t->colour = colour;
+		g_tints[g_n_tints++] = tt;
+		q4b_note_append();
 		gpu3_cl_add( GPU3_CMD_TINT, 0, GPU3_CF_READS | GPU3_CF_SOLO, x0, y0, x1, y1, (uint32)slot );
 		return true;
 	}
@@ -4930,12 +5285,178 @@ static bool q21_upload_buffer(SDL_GPUTransferBuffer *xfer, SDL_GPUBuffer *buf, c
  * different event from one that opens passes, and the step-4 target is about
  * the second kind.
  */
-static SDL_AtomicInt q26_cut_calls[GPU3_CUT_REASONS][2];   ///< [cut][worker?]
 
+/*
+ * Q26 4B, the merge. Chunks are ordered by the sequence they were OPENED with,
+ * never by producer id, seal time or arena address - the census showed the
+ * owner producing on both sides of the band phase (once in 2 210 frames at
+ * twelve threads, twenty-six times in 2 217 at four), so "every worker, then
+ * the owner" is not a valid order and the rare case is exactly the one a hash
+ * comparison would never catch.
+ *
+ * Ordering by opening sequence does NOT reconstruct the exact per-command
+ * interleaving between two producers, and is not meant to: it orders
+ * band-local units whose final writes are disjoint. The cross-producer
+ * reordering control is what keeps that premise honest.
+ */
+struct q4b_ref_t { Uint64 seq; Sint32 slot; Sint32 idx; };
+static q4b_ref_t *q4b_ref = NULL;
+static int        q4b_ref_cap = 0;
+
+static void q4b_replay_all()
+{
+	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) { return; }
+	// Reentrancy: the replay feeds gpu3_cl_add, which can hit its own capacity
+	// and drain, which comes back here. Once is enough.
+	if(  q4b_replaying  ) { q4b_reentry_blocked++; return; }
+	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
+
+	int n = 0;
+	for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
+		q4b_seal( &q4b_stage[i], GPU3_CUT_FRAME );
+		for(  int c = 0;  c < q4b_stage[i].n_chk;  c++  ) {
+			if(  q4b_stage[i].chk[c].state == Q4B_SEALED  ) { n++; }
+		}
+	}
+	if(  n > q4b_chunk_high_water  ) { q4b_chunk_high_water = n; }   // owner-side, unraced
+	if(  n == 0  ) { return; }
+	if(  n > q4b_ref_cap  ) {
+		int cap = q4b_ref_cap ? q4b_ref_cap : 64;
+		while(  cap < n  ) { cap *= 2; }
+		q4b_ref_t *r = (q4b_ref_t *)realloc( q4b_ref, sizeof(q4b_ref_t) * (size_t)cap );
+		if(  !r  ) { return; }
+		q4b_ref = r; q4b_ref_cap = cap;
+	}
+	int m = 0;
+	for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
+		for(  int c = 0;  c < q4b_stage[i].n_chk;  c++  ) {
+			if(  q4b_stage[i].chk[c].state != Q4B_SEALED  ) { continue; }
+			q4b_ref[m].seq  = q4b_stage[i].chk[c].open_seq;
+			q4b_ref[m].slot = i;
+			q4b_ref[m].idx  = c;
+			m++;
+		}
+	}
+
+	// Insertion sort: m is chunks, not commands - single digits in the normal
+	// workload and a few hundred under the capacity stress.
+	for(  int i = 1;  i < m;  i++  ) {
+		q4b_ref_t k = q4b_ref[i];
+		int j = i - 1;
+		while(  j >= 0  &&  q4b_ref[j].seq > k.seq  ) { q4b_ref[j + 1] = q4b_ref[j]; j--; }
+		q4b_ref[j + 1] = k;
+	}
+
+	// Controls 11/12/13: order by something that is not the opening sequence.
+	if(  q4b_ctl == Q4B_CTL_BY_PRODUCER  ) {
+		for(  int i = 1;  i < m;  i++  ) {
+			q4b_ref_t k = q4b_ref[i];
+			int j = i - 1;
+			while(  j >= 0  &&  (q4b_ref[j].slot > k.slot
+			        ||  (q4b_ref[j].slot == k.slot  &&  q4b_ref[j].seq > k.seq))  ) {
+				q4b_ref[j + 1] = q4b_ref[j]; j--;
+			}
+			q4b_ref[j + 1] = k;
+		}
+	}
+	else if(  q4b_ctl == Q4B_CTL_BY_SEAL  ) {
+		for(  int i = 1;  i < m;  i++  ) {
+			q4b_ref_t k = q4b_ref[i];
+			const Sint32 kid = q4b_stage[k.slot].chk[k.idx].id;
+			int j = i - 1;
+			while(  j >= 0  &&  q4b_stage[q4b_ref[j].slot].chk[q4b_ref[j].idx].id > kid  ) {
+				q4b_ref[j + 1] = q4b_ref[j]; j--;
+			}
+			q4b_ref[j + 1] = k;
+		}
+	}
+	// Controls 9/10: swap two adjacent chunks of the same, or of different,
+	// producers. The first must be caught; the second is the premise test.
+	if(  q4b_ctl == Q4B_CTL_REV_SAME  ||  q4b_ctl == Q4B_CTL_REV_CROSS  ) {
+		const bool want_same = (q4b_ctl == Q4B_CTL_REV_SAME);
+		for(  int i = 0;  i + 1 < m;  i++  ) {
+			const bool same = q4b_ref[i].slot == q4b_ref[i + 1].slot;
+			if(  same == want_same  ) {
+				const q4b_ref_t t = q4b_ref[i]; q4b_ref[i] = q4b_ref[i + 1]; q4b_ref[i + 1] = t;
+				i++;
+			}
+		}
+	}
+
+	q4b_replaying = true;
+	q4b_replays++;
+	Uint64 last_seq = 0;
+	for(  int i = 0;  i < m;  i++  ) {
+		const int  slot = q4b_ref[i].slot;
+		q4b_chunk_t *ch = &q4b_stage[slot].chk[q4b_ref[i].idx];
+		if(  ch->open_seq < last_seq  &&  q4b_ctl == Q4B_CTL_NONE  ) { q4b_order_violations++; }
+		last_seq = ch->open_seq;
+
+		int passes = 1;
+		if(  q4b_ctl == Q4B_CTL_DUP_CHUNK  &&  (i % 7) == 3  ) { passes = 2; }
+		for(  int rep = 0;  rep < passes;  rep++  ) {
+			for(  int k = 0;  k < ch->count;  k++  ) {
+				const q4b_rec_t *r = &q4b_stage[slot].rec[ch->first + k];
+				switch(  r->kind  ) {
+					case Q4B_SPRITE: {
+						if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+						g_sbatch[g_n_sbatch] = r->p.sprite;
+						const int ps = g_n_sbatch++;
+						gpu3_cl_add( GPU3_CMD_SPRITE, r->group, r->flags, r->x0, r->y0, r->x1, r->y1, (uint32)ps );
+						break;
+					}
+					case Q4B_SOLID: {
+						if(  g_n_batch >= GPU3_MAX_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+						g_batch[g_n_batch] = r->p.solid;
+						const int ps = g_n_batch++;
+						gpu3_cl_add( GPU3_CMD_SOLID, 0, r->flags, r->x0, r->y0, r->x1, r->y1, (uint32)ps );
+						break;
+					}
+					case Q4B_TEXT: {
+						if(  g_n_tbatch >= GPU3_MAX_TEXT_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+						g_tbatch[g_n_tbatch] = r->p.text;
+						const int ps = g_n_tbatch++;
+						gpu3_cl_add( GPU3_CMD_TEXT, r->group, r->flags, r->x0, r->y0, r->x1, r->y1, (uint32)ps );
+						break;
+					}
+					case Q4B_TINT: {
+						if(  g_n_tints >= GPU3_MAX_TINT  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
+						g_tints[g_n_tints] = r->p.tint;
+						const int ps = g_n_tints++;
+						gpu3_cl_add( GPU3_CMD_TINT, r->group, r->flags, r->x0, r->y0, r->x1, r->y1, (uint32)ps );
+						break;
+					}
+					default: break;
+				}
+				q4b_records_replayed++;
+			}
+			q4b_chunks_replayed++;
+		}
+		ch->state = Q4B_REPLAYED;
+	}
+	q4b_replaying = false;
+
+	// The arenas are frame-scoped: every chunk that existed has been replayed,
+	// so the storage goes back to the start rather than growing without end.
+	for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
+		q4b_stage[i].n_rec = 0;
+		q4b_stage[i].n_chk = 0;
+		q4b_stage[i].open_chunk = -1;
+	}
+}
+
+static SDL_AtomicInt q26_cut_calls[GPU3_CUT_REASONS][2];   ///< [cut][worker?]
 void gpu3_execute_pending_at(int cut, const char *site)
 {
 	q26_owner_check( Q26_OP_DRAIN, site );
 	if(  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) { return; }
+
+	/*
+	 * Q26 4B. Everything staged since the last drain becomes real here, in
+	 * opening-sequence order, on the owner. This is the only place the staged
+	 * work reaches Q21, and Q21 therefore still sees a single-threaded stream.
+	 */
+	q4b_replay_all();
 
 	{
 		const int w = (SDL_GetCurrentThreadID() == g_window_thread) ? 0 : 1;
@@ -5752,6 +6273,7 @@ bool gpu3_end_frame()
 	// closes, the swapchain is acquired against the WINDOW thread, and the
 	// buffer is submitted against the thread that acquired it.
 	q26_owner_check( Q26_OP_SUBMIT, "gpu3_end_frame" );
+	q4b_frame_boundary();
 	gpu3_execute_pending( GPU3_CUT_FRAME );
 	q21_pass_close( 2 );
 	gpu3_flush_text( GPU3_TB_FRAME );
@@ -6138,6 +6660,34 @@ void gpu3_report_thread_ownership()
 		              owner, worker, worker > 0 ? "   <-- WORKER REACHABLE" : "" );
 	}
 	dbg->message( "q26_route", "rows=%d capacity=%d lost=%ld", nr, Q26_ROUTES, q26_routes_lost );
+
+	/*
+	 * Q26 4B. The append path, counted twice. gpu3_cl_add does g_n++ and g_seq++
+	 * with no synchronisation at all, and on the unified path its callers are the
+	 * display workers - so this is the difference between the commands the
+	 * producers believe they appended and the ones the list actually recorded.
+	 */
+	{
+		const long p = gpu3_cl_adds_plain(), a = gpu3_cl_adds_atomic();
+		dbg->message( "q4b_append", "plain=%ld atomic=%ld LOST=%ld", p, a, a - p );
+		dbg->message( "q4b_stage", "records staged=%ld replayed=%ld LOST=%ld"
+		              " chunks opened=%ld replayed=%ld high_water=%ld"
+		              " capacity_seals=%ld replays=%ld reentry_blocked=%ld"
+		              " order_violations=%ld stage_failures=%ld arena_peak=%ld ctl=%d",
+		              (long)SDL_GetAtomicInt( &q4b_records_staged_a ), q4b_records_replayed,
+		              (long)SDL_GetAtomicInt( &q4b_records_staged_a ) - q4b_records_replayed,
+		              (long)SDL_GetAtomicInt( &q4b_chunks_opened_a ), q4b_chunks_replayed,
+		              q4b_chunk_high_water,
+		              (long)SDL_GetAtomicInt( &q4b_capacity_seals_a ), q4b_replays, q4b_reentry_blocked,
+		              q4b_order_violations, (long)SDL_GetAtomicInt( &q4b_stage_failures_a ),
+		              q4b_arena_peak_bytes,
+		              (int)q4b_ctl );
+		dbg->message( "q4b_order", "owner_appends=%ld worker_appends=%ld"
+		              " frames_owner_first_only=%ld frames_owner_after_only=%ld"
+		              " frames_owner_BOTH_SIDES=%ld",
+		              q4b_frame_owner_appends, q4b_frame_worker_appends,
+		              q4b_owner_first, q4b_owner_only_after, q4b_owner_both_sides );
+	}
 
 	for(  int c = 0;  c < GPU3_CUT_REASONS;  c++  ) {
 		const int o = SDL_GetAtomicInt( &q26_cut_calls[c][0] );
