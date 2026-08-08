@@ -179,9 +179,9 @@
 	GPU3_X(push_clip_rect,              IMPLEMENTED) \
 	GPU3_X(swap_clip_rect,              IMPLEMENTED) \
 	GPU3_X(pop_clip_rect,               IMPLEMENTED) \
-	GPU3_X(add_poly_clip,               UNSUPPORTED) \
-	GPU3_X(clear_all_poly_clip,         UNSUPPORTED) \
-	GPU3_X(activate_ribi_clip,          UNSUPPORTED)
+	GPU3_X(add_poly_clip,               IMPLEMENTED) \
+	GPU3_X(clear_all_poly_clip,         IMPLEMENTED) \
+	GPU3_X(activate_ribi_clip,          IMPLEMENTED)
 
 enum {
 #define GPU3_X(n, s) CB_##n,
@@ -1063,6 +1063,368 @@ MSVC_ALIGN(64) struct q27_slot_t {
 	long tid_foreign;      ///< arrivals from a DIFFERENT thread on the same slot
 } GCC_ALIGN(64);
 
+/* ======================================================================= */
+/* Q28: polygon clipping                                                   */
+/* ======================================================================= */
+
+/*
+ * §3 said not to assume this is a scissor, and §4 said to read the code before
+ * modelling it. The code says something better than either guess.
+ *
+ * POLY_CLIP_MODEL. Each add_poly_clip is a RAY, not an edge of a polygon:
+ * clip_line_t's own comment is "clip (do not draw) everything right from the
+ * ray (x0,y0)->(x1,y1); pixels on the ray are not drawn". Up to six of them
+ * (MAX_POLY_CLIPS) live per clipping_info_t, each tagged with a ribi, and
+ * activate_ribi_clip selects which are in force by `clip_ribi[i] & active_ribi`.
+ * Bit 16 of the activation switches the rays to a non-convex L-shaped path.
+ *
+ * The decisive part is how trunk USES them. display_img_pc does not test
+ * pixels against lines at all: it calls init_ranges once for the first visible
+ * row and then, per row, get_xrange_and_step_y, which starts from the
+ * RECTANGULAR clip
+ *
+ *     xmin = clip_rect.x;  xmax = clip_rect.xx;
+ *
+ * and lets each active ray narrow it. So the whole of polygon clipping, as the
+ * game actually uses it, is a per-row half-open x-interval [xmin, xmax), and
+ * the rectangle is not a separate stage - it is the interval's initial value.
+ * That answers §13 exactly: intersection, with the rectangle first.
+ *
+ * Two consequences decide the implementation:
+ *
+ *  - the boundary rule (§17) is xmin <= x < xmax, left inclusive and right
+ *    exclusive, on integers that come out of a fixed-point Bresenham walk. It
+ *    is not a float comparison and must not become one.
+ *
+ *  - GPU3 already clips by cutting the QUAD on the CPU and passing the
+ *    unclipped origin alongside it (gpu3_sbi_t: "the quad, clipped, in target
+ *    pixels" with ox/oy the unclipped origin). Geometry says which pixels are
+ *    touched, the origin says which texel each reads. A per-row interval is
+ *    therefore expressible in the mechanism that is already there: one quad
+ *    per row-run, same sprite, same origin, same batch.
+ *
+ * So Q28 needs no shader, no mask texture, no stencil and no new record kind.
+ * It also needs no clip-state id in the record (§27/§28/§32): the state is
+ * consumed where it is produced, on the worker, as pure CPU arithmetic, and
+ * what reaches staging is geometry - which cannot go stale, because a
+ * clear_all_poly_clip afterwards has nothing left to invalidate.
+ *
+ * The three methods below are a port of clip_line_t from simgraph16.cc, kept
+ * line for line including the fixed-point bias, because §114 says the pixel
+ * set has to match the software renderer and not merely look like it.
+ */
+
+#define Q28_MAX_CLIPS 6          /* trunk's MAX_POLY_CLIPS */
+#define Q28_SLOTS     (MAX_THREADS + 1)
+
+struct q28_xrange_t {
+	sint64 sx, sy;
+	scr_coord_val y;
+	bool non_convex_active;
+};
+
+struct q28_line_t {
+	int x0, y0;
+	int dx, dy;
+	sint64 sdy, sdx;
+	sint64 inc;
+	bool non_convex;
+
+	void clip_from_to(int x0_, int y0_, int x1, int y1, bool non_convex_) {
+		x0 = x0_;
+		dx = x1 - x0;
+		y0 = y0_;
+		dy = y1 - y0;
+		non_convex = non_convex_;
+		sdx = sdy = inc = 0;
+		int steps = (abs(dx) > abs(dy) ? abs(dx) : abs(dy));
+		if(  steps == 0  ) {
+			return;
+		}
+		sdx = ((sint64)dx << 16) / steps;
+		sdy = ((sint64)dy << 16) / steps;
+		if(  dy > 0  ) {
+			if(  dy > dx  ) {
+				inc = 1 << 16;
+			}
+			else {
+				inc = ((sint64)dx << 16) / dy - (1 << 16);
+			}
+		}
+		else if(  dy < 0  ) {
+			// Both branches are zero in trunk - the second is not a computed
+			// bias. Writing the symmetric-looking expression here instead would
+			// have moved the right border of every downward ray by a texel and
+			// sent me looking for an off-by-one in the oracle.
+			inc = 0;
+		}
+	}
+
+	void get_x_range(scr_coord_val y, q28_xrange_t &r, bool use_non_convex) const {
+		y--;
+		r.y = y;
+		r.sx = 0; r.sy = 0;
+		r.non_convex_active = false;
+		if(  non_convex  &&  use_non_convex  &&  y < y0  &&  y < (y0 + dy)  ) {
+			r.non_convex_active = true;
+			y = min( y0, y0 + dy ) - 1;
+		}
+		if(  dy != 0  ) {
+			const sint64 t = (((sint64)y - y0) << 16) / sdy;
+			r.sx = t * sdx + inc + ((sint64)x0 << 16);
+			r.sy = t * sdy + ((sint64)y0 << 16);
+		}
+	}
+
+	void inc_y(q28_xrange_t &r, int &xmin, int &xmax) const {
+		r.y++;
+		if(  r.non_convex_active  ) {
+			if(  r.y == min( y0, y0 + dy )  ) {
+				r.non_convex_active = false;
+			}
+			else {
+				if(  dy < 0  ) {
+					const int r_xmax = x0 + dx;
+					if(  xmax > r_xmax  ) { xmax = r_xmax; }
+				}
+				else {
+					const int r_xmin = x0 + 1;
+					if(  xmin < r_xmin  ) { xmin = r_xmin; }
+				}
+				return;
+			}
+		}
+		if(  dy != 0  ) {
+			if(  dy > 0  ) {
+				do {
+					r.sx += sdx;
+					r.sy += sdy;
+				} while(  (r.sy >> 16) < r.y  );
+				const int r_xmin = (int)(r.sx >> 16);
+				if(  xmin < r_xmin  ) { xmin = r_xmin; }
+			}
+			else {
+				do {
+					r.sx -= sdx;
+					r.sy -= sdy;
+				} while(  (r.sy >> 16) < r.y  );
+				const int r_xmax = (int)(r.sx >> 16);
+				if(  xmax > r_xmax  ) { xmax = r_xmax; }
+			}
+		}
+		else {
+			const bool clip = dx * (r.y - y0) > 0;
+			if(  clip  ) {
+				xmin = +1;
+				xmax = -1;
+			}
+		}
+	}
+};
+
+/*
+ * §9/§11/§12. POLY_CLIP_STATE_SCOPE = PER_BAND. Trunk keeps this inside
+ * clipping_info_t, one per clip_num, alongside the rectangular clip that Q26
+ * already treats as per-producer - so it is not global and it must not be
+ * given a lock and shared. It is indexed here by the same injective identity
+ * Q27 settled on (§70/§71/§72): the owner, or the producer's clip_num, with no
+ * modulo and no first-come slot table.
+ */
+struct q28_state_t {
+	int    number_of_clips;
+	uint8  active_ribi;
+	uint8  clip_ribi[Q28_MAX_CLIPS];
+	q28_line_t line[Q28_MAX_CLIPS];
+	uint32 generation;    ///< bumped on every mutation: the state's identity
+	uint32 overflow;      ///< adds refused because the six slots were full
+};
+
+static q28_state_t q28_st[Q28_SLOTS];
+
+enum q28_ctl_t {
+	Q28_CTL_NONE = 0,
+	Q28_CTL_OFF,           ///< §83 draw the clipped call unclipped
+	Q28_CTL_SHARED,        ///< §73 every producer shares one state slot
+	Q28_CTL_NO_CLEAR,      ///< §74 ignore clear_all_poly_clip
+	Q28_CTL_NO_ACTIVATE,   ///< §75 ignore activate_ribi_clip
+	Q28_CTL_WRONG_RIBI,    ///< §76 rotate the ribi of every added ray
+	Q28_CTL_EDGE_BIAS,     ///< §77 move the half-open boundary by one
+	Q28_CTL_FLIP_NORMAL,   ///< §78 reverse each ray
+	Q28_CTL_DROP_EDGE,     ///< §79 refuse the last ray of a multi-ray state
+	Q28_CTL_DUP_EDGE,      ///< §80 add every ray twice
+	Q28_CTL_CLIP_ALL,      ///< §84 ignore the ribi selection, clip with every ray
+	Q28_CTL_STALE          ///< §81 use the frame's first state for every draw
+};
+static q28_ctl_t q28_ctl = Q28_CTL_NONE;
+
+MSVC_ALIGN(64) struct q28_slot_t {
+	long calls_add, calls_clear, calls_activate;
+	long draws_clipped;        ///< draw_img_aux calls that took the poly path
+	long rows_examined;        ///< screen rows walked
+	long runs_emitted;         ///< quads actually staged
+	long rows_empty;           ///< rows the polygon removed entirely
+	long draws_fully_removed;  ///< draws where every row was empty
+	long state_changes;        ///< mutations of this producer's state
+	long produced_sig, replayed_sig;   ///< §58 conservation
+	long wrong_state;          ///< §59 signature mismatch at emit time
+	long max_edges;            ///< §61 most rays active at once
+	long unsupported;          ///< §40
+	uint8 who;                 ///< 1 owner, 2 worker
+	uint32 ribi_seen;          ///< bitmask of ribi values observed
+} GCC_ALIGN(64);
+static q28_slot_t q28_s[Q28_SLOTS];
+
+/*
+ * §44. The boundary oracle. A whole-frame comparison says the pictures match;
+ * it does not say which side of a ray a given pixel landed on, and an
+ * off-by-one that moves an edge by one texel is exactly the failure that a
+ * full-frame hash reports as "different somewhere". These are named pixels with
+ * a known intended classification, written into the signature file so software
+ * and GPU can be compared one pixel at a time.
+ */
+#define Q28_MAX_PROBES 24
+struct q28_probe_t {
+	char name[28];
+	int  x, y;       ///< the pixel under test, in the clipped cell
+	int  rx, ry;     ///< the SAME pixel of an identical, unclipped cell
+	int  px, py;     ///< a pixel of the bare plate, for "removed"
+	int  want;       ///< 1 the sprite must survive here, 0 it must be removed
+};
+static q28_probe_t q28_probe[Q28_MAX_PROBES];
+static int  q28_n_probes = 0;
+static long q28_scene_draws = 0;      ///< §86: clipped draws inside the captured frame
+static bool q28_scene_on = false;
+
+/*
+ * NC-28-stale (§81). The design consumes the polygon where the draw is
+ * produced, so "read the current state at replay" cannot be expressed - there
+ * is no later read to corrupt. That is a property worth having, but a control
+ * that cannot fire proves nothing, so this reproduces the hazard the honest
+ * way: freeze the first state of the frame and use it for every clipped draw
+ * afterwards. The A/clear/B sequence then draws B's sprite through A's polygon.
+ */
+static q28_state_t q28_frozen[Q28_SLOTS];
+static bool q28_frozen_set[Q28_SLOTS];
+
+/// §29/§61. Unique effective states, counted globally by signature so the
+/// payload question ("do millions of callbacks mean millions of states?") is
+/// answered with a number instead of a guess.
+#define Q28_SIGS 512
+static uint32 q28_sig_tab[Q28_SIGS];
+static long   q28_sig_hits[Q28_SIGS];
+static long   q28_sig_overflow = 0;
+static long   q28_unique_states = 0;
+
+static void q28_note_state(uint32 sig)
+{
+	uint32 h = sig & (Q28_SIGS - 1);
+	for(  int i = 0;  i < 64;  i++  ) {
+		uint32 &e = q28_sig_tab[(h + i) & (Q28_SIGS - 1)];
+		if(  e == sig  ) { q28_sig_hits[(h + i) & (Q28_SIGS - 1)]++; return; }
+		if(  e == 0  ) {
+			e = sig; q28_sig_hits[(h + i) & (Q28_SIGS - 1)] = 1;
+			q28_unique_states++;
+			return;
+		}
+	}
+	q28_sig_overflow++;
+}
+
+
+#ifdef MULTI_THREAD
+#	define Q28_SLOT() ( gpu3_is_owner() ? MAX_THREADS : gpu3_clip_slot( clip_num ) )
+#else
+#	define Q28_SLOT() 0
+#endif
+
+/// The control that puts every producer on one state (§73). Kept as a separate
+/// function so the injective mapping above stays the only thing production uses.
+static inline int q28_slot_of(int sl)
+{
+	return q28_ctl == Q28_CTL_SHARED ? 0 : sl;
+}
+
+
+/*
+ * The whole of Q28's drawing, in one function: walk the rows this sprite
+ * covers, ask trunk's own algebra for each row's [xmin, xmax), merge equal
+ * neighbouring rows, and hand each run to the ordinary sprite path with the
+ * rectangular clip narrowed to that run. Nothing else in the pipeline learns
+ * that polygon clipping exists.
+ *
+ * `emit` is called with (x0, y0, x1, y1) of each run and does the drawing.
+ */
+template<typename EMIT>
+static void q28_walk_rows(const q28_state_t &st, int slot,
+                          int org_y, int img_h, const clip_dimension &rect,
+                          EMIT emit)
+{
+	q28_slot_t &q = q28_s[slot];
+
+	const int ry0 = max( rect.y,  org_y );
+	const int ry1 = min( rect.yy, org_y + img_h );
+	if(  ry1 <= ry0  ) { return; }
+
+	// init_ranges(), on a local copy: the walk consumes the xrange state, and a
+	// producer may draw many sprites against one polygon.
+	q28_xrange_t xr[Q28_MAX_CLIPS];
+	const bool use_nc = (st.active_ribi & 16) != 0;
+	const uint8 sel = (q28_ctl == Q28_CTL_CLIP_ALL) ? 15 : (uint8)(st.active_ribi & 15);
+	int active = 0;
+	for(  int i = 0;  i < st.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+		if(  st.clip_ribi[i] & sel  ) {
+			st.line[i].get_x_range( (scr_coord_val)ry0, xr[i], use_nc );
+			active++;
+		}
+	}
+	if(  active > q.max_edges  ) { q.max_edges = active; }
+
+	int run_y0 = ry0, run_x0 = 0, run_x1 = 0;
+	bool have = false;
+	for(  int y = ry0;  y < ry1;  y++  ) {
+		int xmin = rect.x, xmax = rect.xx;
+		for(  int i = 0;  i < st.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+			if(  st.clip_ribi[i] & sel  ) {
+				st.line[i].inc_y( xr[i], xmin, xmax );
+			}
+		}
+		q.rows_examined++;
+		// NC-28-edge: the half-open rule moved by one. Trunk draws xmin <= x <
+		// xmax; this makes it draw one texel more on the right, which is the
+		// off-by-one §77 asks to be able to produce on demand.
+		if(  q28_ctl == Q28_CTL_EDGE_BIAS  ) { xmax++; }
+		if(  xmax <= xmin  ) {
+			q.rows_empty++;
+			if(  have  ) { emit( run_x0, run_y0, run_x1, y ); q.runs_emitted++; have = false; }
+			continue;
+		}
+		if(  have  &&  xmin == run_x0  &&  xmax == run_x1  ) { continue; }
+		if(  have  ) { emit( run_x0, run_y0, run_x1, y ); q.runs_emitted++; }
+		run_x0 = xmin; run_x1 = xmax; run_y0 = y; have = true;
+	}
+	if(  have  ) { emit( run_x0, run_y0, run_x1, ry1 ); q.runs_emitted++; }
+}
+
+/// §30/§37. A cheap signature of the EFFECTIVE state - the rays that are
+/// actually in force - so a draw can be checked against the state its producer
+/// held rather than against whatever is current later.
+static uint32 q28_signature(const q28_state_t &st)
+{
+	uint32 h = 2166136261u;
+	for(  int i = 0;  i < st.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+		if(  !(st.clip_ribi[i] & (st.active_ribi & 15))  ) { continue; }
+		const q28_line_t &l = st.line[i];
+		const int v[5] = { l.x0, l.y0, l.dx, l.dy, (int)l.non_convex };
+		for(  int k = 0;  k < 5;  k++  ) {
+			h = (h ^ (uint32)v[k]) * 16777619u;
+		}
+		h = (h ^ st.clip_ribi[i]) * 16777619u;
+	}
+	h = (h ^ st.active_ribi) * 16777619u;
+	return h ? h : 1u;
+}
+
+
 #define Q27_MAX_PAIRS 8
 struct q27_pair_t { char name[24]; int ax, ay, bx, by, w, h; };
 static q27_pair_t q27_pair[Q27_MAX_PAIRS];
@@ -1074,24 +1436,6 @@ static bool q27_scene_on = false;
 
 static q27_slot_t q27_s[Q27_SLOTS];
 static bool q27_in[Q27_SLOTS];        ///< §7 attribution: inside a Q27 delegation
-static uint8 q27_poly_depth[Q27_SLOTS];
-
-/*
- * §17. GPU3 has no polygon clipping - add_poly_clip is UNSUPPORTED and always
- * has been - so there is no number_of_clips to read. The state trunk keeps per
- * clip_num is mirrored here for one purpose only: to answer how many real
- * draw_img_aux calls would have taken trunk's display_img_pc branch, which is
- * the size of the Q28 handoff (§93). It never changes what is drawn.
- */
-static void q27_note_poly_set(int slot, uint8 v)
-{
-	// Indexed by CLIP SLOT, not by thread slot: trunk keeps number_of_clips in
-	// CR, which is per clip_num, and a producer draws with the clip_num it was
-	// handed. Reading it through q26_thread_slot() would have been a different
-	// array with a coincidentally similar range - the §24 aliasing mistake that
-	// cost step 2 a silent race - so both ends of this use gpu3_clip_slot.
-	if(  (unsigned)slot < (unsigned)Q27_SLOTS  ) { q27_poly_depth[slot] = v; }
-}
 
 
 static inline uint64 q27_key(uint8 img_flags, sint8 player_nr, bool daynight, bool poly)
@@ -1970,6 +2314,26 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	cb_silent = getenv( "SIMUTRANS_GPU3_SILENT_CALLBACKS" ) != NULL;
 	q25_census = getenv( "SIMUTRANS_Q25_CENSUS" ) != NULL;
 	q27_census = getenv( "SIMUTRANS_Q27_CENSUS" ) != NULL;
+	for(  int i = 0;  i < Q28_SLOTS;  i++  ) { q28_st[i].active_ribi = 15; }
+	if(  const char *c = getenv( "SIMUTRANS_Q28_CTL" )  ) {
+		if(       strcmp( c, "off" )          == 0  ) { q28_ctl = Q28_CTL_OFF; }
+		else if(  strcmp( c, "shared" )       == 0  ) { q28_ctl = Q28_CTL_SHARED; }
+		else if(  strcmp( c, "no_clear" )     == 0  ) { q28_ctl = Q28_CTL_NO_CLEAR; }
+		else if(  strcmp( c, "no_activate" )  == 0  ) { q28_ctl = Q28_CTL_NO_ACTIVATE; }
+		else if(  strcmp( c, "wrong_ribi" )   == 0  ) { q28_ctl = Q28_CTL_WRONG_RIBI; }
+		else if(  strcmp( c, "edge_bias" )    == 0  ) { q28_ctl = Q28_CTL_EDGE_BIAS; }
+		else if(  strcmp( c, "flip_normal" )  == 0  ) { q28_ctl = Q28_CTL_FLIP_NORMAL; }
+		else if(  strcmp( c, "drop_edge" )    == 0  ) { q28_ctl = Q28_CTL_DROP_EDGE; }
+		else if(  strcmp( c, "dup_edge" )     == 0  ) { q28_ctl = Q28_CTL_DUP_EDGE; }
+		else if(  strcmp( c, "clip_all" )     == 0  ) { q28_ctl = Q28_CTL_CLIP_ALL; }
+		else if(  strcmp( c, "stale" )        == 0  ) { q28_ctl = Q28_CTL_STALE; }
+		else {
+			dbg->error( "gpu3", "SIMUTRANS_Q28_CTL=%s is not a known control", c );
+			return false;
+		}
+		dbg->message( "q28", "negative control %s active - this run is"
+		              " deliberately wrong and its output is not a result", c );
+	}
 	q27_poly_draw = getenv( "SIMUTRANS_Q27_POLY_DRAW" ) != NULL;
 	if(  const char *e = getenv( "SIMUTRANS_Q27_EVERY" )  ) {
 		q27_ctl_every = atoi( e );
@@ -2533,6 +2897,16 @@ static void gpu3_flush_framebuffer()
 	q4a_tr_this_frame  = 0;
 
 	gpu3_frame_no++;
+	{
+		static long q28_seen_wrong = -1;
+		long w = 0, d = 0;
+		for(  int i = 0;  i < Q28_SLOTS;  i++  ) { w += q28_s[i].wrong_state; d += q28_s[i].draws_clipped; }
+		if(  (w > 0  &&  w != q28_seen_wrong)  ||  (gpu3_frame_no % 512) == 0  ) {
+			q28_seen_wrong = w;
+			dbg->message( "q28_live", "frame=%ld clipped_draws=%ld WRONG_POLY_STATE=%ld",
+			              gpu3_frame_no, d, w );
+		}
+	}
 
 	/*
 	 * Q26 step 3. Open the next frame here, on the owner. This is the whole of
@@ -3534,7 +3908,18 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 	}
 	q.this_frame++;
 
-	const bool q27_poly = q27_poly_depth[ gpu3_clip_slot( clip_num ) ] != 0;
+	const int q28_sl = Q28_SLOT();
+	const q28_state_t &q28_cur = q28_st[ q28_slot_of( q28_sl ) ];
+	// "Active" is not "present": a state with rays whose ribi the current
+	// activation does not select clips nothing, and counting those as clipped
+	// would have inflated the Q28 coverage number with draws that never needed
+	// it. Trunk asks the same question the same way in get_xrange_and_step_y.
+	bool q28_active = false;
+	for(  int i = 0;  i < q28_cur.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+		if(  q28_cur.clip_ribi[i] & (q28_cur.active_ribi & 15)  ) { q28_active = true; break; }
+	}
+	if(  q28_ctl == Q28_CTL_CLIP_ALL  &&  q28_cur.number_of_clips > 0  ) { q28_active = true; }
+	const bool q27_poly = q28_active;
 	if(  q27_poly  ) { q.poly++; }
 	if(  zoom_factor != ZOOM_NEUTRAL  ) { q.zoom_other++; }
 	if(  !daynight  ) { q.daynight_false++; }
@@ -3559,7 +3944,10 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 			 */
 			bool unsupported = false;
 			if(  zoom_factor != ZOOM_NEUTRAL  ) { unsupported = true; }
-			if(  q27_poly  &&  !q27_poly_draw  ) { unsupported = true; }
+			// Q28. Polygon clipping used to make the call unsupported outright.
+			// It is now carried, so the only thing left that defers a call is a
+			// zoom this renderer cannot express.
+			if(  q27_poly  &&  q28_ctl == Q28_CTL_OFF  ) { q28_s[q28_sl].unsupported++; }
 
 			if(  unsupported  ) {
 				q.unsupported++;
@@ -3582,8 +3970,64 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 					const bool q27_outer = !q27_in[ (unsigned)q27_sl < (unsigned)Q27_SLOTS ? q27_sl : 0 ];
 					if(  q27_outer  ) { q27_in[q27_sl] = true; }
 					q.delegated++;
-					gpu3_draw_color_img( q27_n, xp, yp, q27_player, q27_dn, dirty  CLIP_NUM_PAR );
-					if(  q27_ctl == Q27_CTL_DUP  &&  (q.supported % q27_ctl_every) == 0  ) {
+					/*
+					 * §26. One polygon-clipped call becomes several ordinary
+					 * sprite draws, one per run of rows sharing an x-interval,
+					 * each with the rectangular clip narrowed to that run. The
+					 * sprite path, the atlas, the staging and Q21 see nothing
+					 * new - which is why Q28 needs no record field, no shader
+					 * and no second renderer.
+					 *
+					 * The state is read HERE, on the producer, at draw time,
+					 * and what leaves this function is geometry. §27's hazard -
+					 * an owner replaying a draw against whatever polygon
+					 * happens to be current later - cannot arise, because by
+					 * then there is no polygon left to read.
+					 */
+					const bool q28_split = q27_poly  &&  q28_ctl != Q28_CTL_OFF;
+					if(  q28_split  ) {
+						q28_s[q28_sl].draws_clipped++;
+						// NC-28-stale: the frame's first state, kept and reused.
+						if(  q28_ctl == Q28_CTL_STALE  &&  !q28_frozen_set[q28_sl]  ) {
+							q28_frozen[q28_sl] = q28_cur;
+							q28_frozen_set[q28_sl] = true;
+						}
+						const q28_state_t &q28_use =
+							(q28_ctl == Q28_CTL_STALE  &&  q28_frozen_set[q28_sl])
+							? q28_frozen[q28_sl] : q28_cur;
+						const uint32 sig_before = q28_signature( q28_use );
+						q28_s[q28_sl].produced_sig++;
+						const clip_dimension saved = CLIP.rect;
+						int emitted = 0;
+						q28_walk_rows( q28_use, q28_sl, aim->y + yp, aim->h, saved,
+						               [&](int rx0, int ry0, int rx1, int ry1) {
+							CLIP.rect.x  = max( saved.x,  (scr_coord_val)rx0 );
+							CLIP.rect.y  = max( saved.y,  (scr_coord_val)ry0 );
+							CLIP.rect.xx = min( saved.xx, (scr_coord_val)rx1 );
+							CLIP.rect.yy = min( saved.yy, (scr_coord_val)ry1 );
+							CLIP.rect.w  = max( 0, CLIP.rect.xx - CLIP.rect.x );
+							CLIP.rect.h  = max( 0, CLIP.rect.yy - CLIP.rect.y );
+							if(  CLIP.rect.w > 0  &&  CLIP.rect.h > 0  ) {
+								gpu3_draw_color_img( q27_n, xp, yp, q27_player, q27_dn, dirty  CLIP_NUM_PAR );
+								emitted++;
+							}
+						} );
+						CLIP.rect = saved;
+						if(  emitted == 0  ) { q28_s[q28_sl].draws_fully_removed++; }
+						// §37/§59. The state must not have moved under the draw.
+						// It is the producer's own, so this can only fire if the
+						// slot is shared - which is exactly what NC-28-shared
+						// makes happen.
+						if(  q28_signature( q28_st[ q28_slot_of( q28_sl ) ] ) != sig_before  ) {
+							q28_s[q28_sl].wrong_state++;
+						}
+						q28_s[q28_sl].replayed_sig++;
+						q28_note_state( sig_before );
+					}
+					else {
+						gpu3_draw_color_img( q27_n, xp, yp, q27_player, q27_dn, dirty  CLIP_NUM_PAR );
+					}
+					if(  !q28_split  &&  q27_ctl == Q27_CTL_DUP  &&  (q.supported % q27_ctl_every) == 0  ) {
 						// Displaced on purpose: a second draw of an opaque
 						// sprite onto its own pixels is invisible, and an
 						// invisible mutation is the inert control §78 refuses
@@ -4453,13 +4897,99 @@ static bool gpu3_take_screenshot(const scr_rect &, const char *)
 }
 
 #ifdef MULTI_THREAD
-static void gpu3_add_poly_clip(int, int, int, int, int  CLIP_NUM_DEF) { note( CB_add_poly_clip ); q26_note_poly( clip_num ); q27_note_poly_set( gpu3_clip_slot( clip_num ), 1 ); }
-static void gpu3_clear_all_poly_clip(const sint8 clip_num) { note( CB_clear_all_poly_clip ); q26_note_poly( clip_num ); q27_note_poly_set( gpu3_clip_slot( clip_num ), 0 ); }
-static void gpu3_activate_ribi_clip(int  CLIP_NUM_DEF) { note( CB_activate_ribi_clip ); q26_note_poly( clip_num ); }
+static void gpu3_add_poly_clip(int x0, int y0, int x1, int y1, int ribi  CLIP_NUM_DEF)
+{
+	note( CB_add_poly_clip );
+	q26_note_poly( clip_num );
+	const int sl = Q28_SLOT();
+	q28_state_t &st = q28_st[ q28_slot_of( sl ) ];
+	q28_s[sl].calls_add++;
+	if(  q28_s[sl].who == 0  ) { q28_s[sl].who = gpu3_is_owner() ? 1 : 2; }
+	q28_s[sl].ribi_seen |= 1u << (ribi & 31);
+	if(  q28_ctl == Q28_CTL_DROP_EDGE  &&  st.number_of_clips >= 1  ) { return; }
+	if(  q28_ctl == Q28_CTL_WRONG_RIBI  ) { ribi = (ribi & ~15) | (((ribi & 15) << 1 | (ribi & 15) >> 3) & 15); }
+	for(  int rep = 0;  rep < (q28_ctl == Q28_CTL_DUP_EDGE ? 2 : 1);  rep++  ) {
+		if(  st.number_of_clips >= Q28_MAX_CLIPS  ) { st.overflow++; break; }
+		if(  q28_ctl == Q28_CTL_FLIP_NORMAL  ) {
+			st.line[st.number_of_clips].clip_from_to( x1, y1, x0, y0, (ribi & 16) != 0 );
+		}
+		else {
+			st.line[st.number_of_clips].clip_from_to( x0, y0, x1, y1, (ribi & 16) != 0 );
+		}
+		st.clip_ribi[st.number_of_clips] = (uint8)(ribi & 15);
+		st.number_of_clips++;
+	}
+	st.generation++;
+	q28_s[sl].state_changes++;
+}
+
+static void gpu3_clear_all_poly_clip(const sint8 clip_num)
+{
+	note( CB_clear_all_poly_clip );
+	q26_note_poly( clip_num );
+	const int sl = Q28_SLOT();
+	q28_s[sl].calls_clear++;
+	if(  q28_s[sl].who == 0  ) { q28_s[sl].who = gpu3_is_owner() ? 1 : 2; }
+	if(  q28_ctl == Q28_CTL_NO_CLEAR  ) { return; }
+	q28_state_t &st = q28_st[ q28_slot_of( sl ) ];
+	st.number_of_clips = 0;
+	st.active_ribi = 15;         // trunk: everything active again
+	st.generation++;
+	q28_s[sl].state_changes++;
+}
+
+static void gpu3_activate_ribi_clip(int ribi  CLIP_NUM_DEF)
+{
+	note( CB_activate_ribi_clip );
+	q26_note_poly( clip_num );
+	const int sl = Q28_SLOT();
+	q28_s[sl].calls_activate++;
+	if(  q28_s[sl].who == 0  ) { q28_s[sl].who = gpu3_is_owner() ? 1 : 2; }
+	q28_s[sl].ribi_seen |= 1u << (ribi & 31);
+	if(  q28_ctl == Q28_CTL_NO_ACTIVATE  ) { return; }
+	q28_state_t &st = q28_st[ q28_slot_of( sl ) ];
+	st.active_ribi = (uint8)ribi;
+	st.generation++;
+	q28_s[sl].state_changes++;
+}
 #else
-static void gpu3_add_poly_clip(int, int, int, int, int) { note( CB_add_poly_clip ); q27_note_poly_set( 0, 1 ); }
-static void gpu3_clear_all_poly_clip() { note( CB_clear_all_poly_clip ); q27_note_poly_set( 0, 0 ); }
-static void gpu3_activate_ribi_clip(int) { note( CB_activate_ribi_clip ); }
+/*
+ * The same three, for a build without MULTI_THREAD. They are not stubs any
+ * more: a single-threaded build has one producer, so it is the same state
+ * machine with the slot fixed at 0, and leaving them empty would have made
+ * polygon clipping silently absent exactly where it is easiest to test.
+ */
+static void gpu3_add_poly_clip(int x0, int y0, int x1, int y1, int ribi)
+{
+	note( CB_add_poly_clip );
+	q28_state_t &st = q28_st[0];
+	q28_s[0].calls_add++;
+	q28_s[0].who = 1;
+	q28_s[0].ribi_seen |= 1u << (ribi & 31);
+	if(  st.number_of_clips >= Q28_MAX_CLIPS  ) { st.overflow++; return; }
+	st.line[st.number_of_clips].clip_from_to( x0, y0, x1, y1, (ribi & 16) != 0 );
+	st.clip_ribi[st.number_of_clips] = (uint8)(ribi & 15);
+	st.number_of_clips++;
+	st.generation++;
+}
+
+static void gpu3_clear_all_poly_clip()
+{
+	note( CB_clear_all_poly_clip );
+	q28_s[0].calls_clear++;
+	q28_st[0].number_of_clips = 0;
+	q28_st[0].active_ribi = 15;
+	q28_st[0].generation++;
+}
+
+static void gpu3_activate_ribi_clip(int ribi)
+{
+	note( CB_activate_ribi_clip );
+	q28_s[0].calls_activate++;
+	q28_s[0].ribi_seen |= 1u << (ribi & 31);
+	q28_st[0].active_ribi = (uint8)ribi;
+	q28_st[0].generation++;
+}
 #endif
 
 
@@ -4676,6 +5206,61 @@ static void gpu3_report()
 	dbg->message( "gpu3_report", "callbacks total=%d implemented=%d minimal=%d unsupported=%d"
 	              " unsupported_reached=%d silenced=%d",
 	              CB_COUNT, n_impl, n_min, n_unsup, n_unsup_hit, (int)cb_silent );
+
+	/* ------------------------------------------------------------------ */
+	/* Q28: polygon clipping                                              */
+	/* ------------------------------------------------------------------ */
+	{
+		long add = 0, clr = 0, act = 0, drawn = 0, rows = 0, runs = 0, empty = 0;
+		long removed = 0, changes = 0, prod = 0, repl = 0, wrong = 0, unsup = 0;
+		long maxedges = 0, ovf = 0;
+		long owner_cb = 0, worker_cb = 0;
+		uint32 ribi = 0;
+		int slots = 0;
+		for(  int i = 0;  i < Q28_SLOTS;  i++  ) {
+			const q28_slot_t &q = q28_s[i];
+			const long cb = q.calls_add + q.calls_clear + q.calls_activate;
+			if(  cb == 0  &&  q.draws_clipped == 0  ) { continue; }
+			slots++;
+			add += q.calls_add; clr += q.calls_clear; act += q.calls_activate;
+			drawn += q.draws_clipped; rows += q.rows_examined; runs += q.runs_emitted;
+			empty += q.rows_empty; removed += q.draws_fully_removed;
+			changes += q.state_changes; prod += q.produced_sig; repl += q.replayed_sig;
+			wrong += q.wrong_state; unsup += q.unsupported;
+			if(  q.max_edges > maxedges  ) { maxedges = q.max_edges; }
+			ribi |= q.ribi_seen;
+			if(  q.who == 1  ) { owner_cb += cb; } else { worker_cb += cb; }
+			ovf += q28_st[i].overflow;
+		}
+		dbg->message( "q28", "add=%ld clear=%ld activate=%ld | producer_slots=%d"
+		              " owner_callbacks=%ld worker_callbacks=%ld state_changes=%ld",
+		              add, clr, act, slots, owner_cb, worker_cb, changes );
+		dbg->message( "q28", "clipped_draws=%ld rows=%ld runs=%ld empty_rows=%ld"
+		              " fully_removed=%ld | rows/draw=%.2f runs/draw=%.2f",
+		              drawn, rows, runs, empty, removed,
+		              drawn ? (double)rows / (double)drawn : 0.0,
+		              drawn ? (double)runs / (double)drawn : 0.0 );
+		dbg->message( "q28", "unique_states=%ld sig_overflow=%ld max_active_edges=%ld"
+		              " edge_overflow=%ld unsupported=%ld",
+		              q28_unique_states, q28_sig_overflow, maxedges, ovf, unsup );
+		dbg->message( "q28", "poly state produced=%ld replayed=%ld WRONG=%ld %s",
+		              prod, repl, wrong,
+		              (prod == repl  &&  wrong == 0) ? "" : "   <== STATE NOT CONSERVED" );
+		char rb[160]; int rp = 0;
+		for(  int v = 0;  v < 32  &&  rp < 140;  v++  ) {
+			if(  ribi & (1u << v)  ) { rp += snprintf( rb + rp, sizeof(rb) - rp, "%d ", v ); }
+		}
+		rb[rp] = 0;
+		dbg->message( "q28", "ribi values observed: %s", rb );
+		for(  int i = 0;  i < Q28_SLOTS;  i++  ) {
+			const q28_slot_t &q = q28_s[i];
+			if(  q.draws_clipped == 0  &&  q.calls_add == 0  ) { continue; }
+			dbg->message( "q28_slot", "slot=%-2d %-6s add=%-8ld clear=%-9ld activate=%-8ld"
+			              " clipped=%-7ld runs=%-8ld wrong_state=%ld",
+			              i, q.who == 1 ? "owner" : "worker", q.calls_add, q.calls_clear,
+			              q.calls_activate, q.draws_clipped, q.runs_emitted, q.wrong_state );
+		}
+	}
 
 	/* ------------------------------------------------------------------ */
 	/* Q27: draw_img_aux                                                  */
@@ -5694,6 +6279,235 @@ static void gpu3_q27_block(int sw, int sh)
 }
 
 
+/*
+ * Q28 §41-§48. The controlled scene for polygon clipping.
+ *
+ * Everything goes through gfx->, so the same function builds the software
+ * reference and both GPU captures - the independent side of §42 is a different
+ * renderer executing the same calls, not a second opinion from the one under
+ * test.
+ *
+ * The cases are the ones the contract and the census say exist: cardinal rays,
+ * steep and shallow diagonals in both directions, two- and three-ray states
+ * (the census measured at most three active at once), the ribi selection, the
+ * non-convex bit that the real workload really does set, a transparent sprite
+ * where the clip crosses transparent texels, and the add/draw/clear/add/draw
+ * sequence whose whole point is that the second sprite must not be clipped by
+ * the first polygon.
+ */
+static void gpu3_q28_block(int sw, int sh)
+{
+	if(  q19_n_img <= 0  ) { return; }
+	const image_id op = q19_img[0];
+	const image_id tr = q19_n_img > 3 ? q19_img[3] : q19_img[0];
+	const PIXVAL bg = gfx->palette_lookup( COL_BLUE );
+	const PIXVAL c1 = gfx->palette_lookup( COL_RED );
+	const scr_rect oo = gfx->get_image_offset( op );
+	if(  oo.w <= 0  ||  oo.h <= 0  ) { return; }
+
+	q28_n_probes = 0;
+	const long before = q28_s[0].draws_clipped + q28_s[MAX_THREADS].draws_clipped;
+
+	/*
+	 * §44. The boundary cell, and the reason it is built from two identical
+	 * cells rather than from one cell and an assumption.
+	 *
+	 * The first version probed the clipped sprite and asked whether the pixel
+	 * was the plate colour. Nearly every probe read the plate on BOTH sides of
+	 * the ray - the points were outside the sprite altogether - so the test
+	 * would have passed whatever the clipping did. A probe is only evidence if
+	 * the sprite actually paints the pixel being probed and the two possible
+	 * answers are different.
+	 *
+	 * So: two cells, same sprite, same position within the cell, one clipped by
+	 * a vertical ray through the sprite's own middle and one not clipped at
+	 * all. "Survived" means the pixel equals the reference cell's; "removed"
+	 * means it equals the untouched plate. Neither depends on what colour the
+	 * sprite happens to be there.
+	 */
+	{
+		const int bx = 30, by = 480;      // clipped cell
+		const int rx = 260, ry = 480;     // the same thing, unclipped
+		const int px = 490, py = 480;     // bare plate, nothing drawn on it
+		const int mid = oo.w / 2;         // the ray goes through the sprite
+		const int prow = oo.h / 2;
+
+		gfx->draw_rect_clipped( bx - 6, by - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( rx - 6, by - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( px - 6, by - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->add_poly_clip( bx + mid, by - 6, bx + mid, by + oo.h + 6, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, bx - oo.x, by - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->draw_img_aux( op, rx - oo.x, by - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+
+		/*
+		 * §17, and the direction is not the one the comment suggests. The header
+		 * on clip_line_t says it removes "everything right from the ray", but
+		 * "right" is relative to walking ALONG the ray, and screen y grows
+		 * downwards - so a downward ray removes what is to the screen LEFT.
+		 * inc_y says the same thing without the ambiguity: dy > 0 raises xmin.
+		 *
+		 * The exact column follows from clip_from_to. For a vertical downward
+		 * ray dx = 0 and dy > dx, so inc = 1 << 16 and r_xmin = x0 + 1. The
+		 * first surviving column is therefore x0 + 1, and x0 itself is removed.
+		 * My first version of this table predicted the opposite side and read
+		 * three mismatches against a picture that was pixel-identical to the
+		 * software renderer - the expectation was wrong, not the clipping.
+		 */
+		const struct { const char *n; int dx; int want; } pts[4] = {
+			{ "deep_removed", mid / 2,       0 },
+			{ "last_removed", mid,           0 },
+			{ "first_kept",   mid + 1,       1 },
+			{ "deep_kept",    mid + mid / 2, 1 },
+		};
+		for(  int k = 0;  k < 4  &&  q28_n_probes < Q28_MAX_PROBES;  k++  ) {
+			q28_probe_t &pr = q28_probe[q28_n_probes++];
+			snprintf( pr.name, sizeof(pr.name), "bnd_%s", pts[k].n );
+			pr.x  = bx + pts[k].dx;  pr.y  = by + prow;
+			pr.rx = rx + pts[k].dx;  pr.ry = by + prow;
+			pr.px = px + pts[k].dx;  pr.py = by + prow;
+			pr.want = pts[k].want;
+		}
+
+		/*
+		 * The other boundary. An UPWARD ray has dy < 0, so inc_y lowers xmax
+		 * instead of raising xmin, and clip_from_to gives inc = 0 for it - so
+		 * r_xmax = x0 exactly, the last surviving column is x0 - 1 and x0 is the
+		 * first removed. Both halves of the half-open rule now have a probe on
+		 * them, which is what makes NC-28-edge visible here and not only in the
+		 * whole-frame hash.
+		 */
+		const int ux = 30, uy = 600;
+		const int urx = 260, upx = 490;
+		gfx->draw_rect_clipped( ux - 6, uy - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( urx - 6, uy - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( upx - 6, uy - 6, oo.w + 12, oo.h + 12, bg, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->add_poly_clip( ux + mid, uy + oo.h + 6, ux + mid, uy - 6, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, ux - oo.x, uy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->draw_img_aux( op, urx - oo.x, uy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+
+		const struct { const char *n; int dx; int want; } upts[4] = {
+			{ "deep_kept",    mid / 2,       1 },
+			{ "last_kept",    mid - 1,       1 },
+			{ "first_removed", mid,          0 },
+			{ "deep_removed", mid + mid / 2, 0 },
+		};
+		for(  int k = 0;  k < 4  &&  q28_n_probes < Q28_MAX_PROBES;  k++  ) {
+			q28_probe_t &pr = q28_probe[q28_n_probes++];
+			snprintf( pr.name, sizeof(pr.name), "up_%s", upts[k].n );
+			pr.x  = ux  + upts[k].dx;  pr.y  = uy + prow;
+			pr.rx = urx + upts[k].dx;  pr.ry = uy + prow;
+			pr.px = upx + upts[k].dx;  pr.py = uy + prow;
+			pr.want = upts[k].want;
+		}
+	}
+
+	// One cell: blue plate, one polygon state, one sprite, then clear.
+	// `ax,ay` are the ray endpoints in SCREEN pixels - §14: this state is in
+	// screen space, the same space the draw position is in, which is why no
+	// conversion appears anywhere in the walk.
+	struct ray_t { int x0, y0, x1, y1, ribi; };
+	struct cell_t {
+		const char *name;
+		int   nray;
+		ray_t r[3];
+		int   activate;         // -1 = leave the activation at 15
+		bool  transparent;
+	};
+	// Ray endpoints are relative to the cell origin and shifted when added.
+	// §14: they live in SCREEN pixels, the same space the draw position is in,
+	// which is why no conversion appears anywhere in the walk.
+	static const cell_t cells[] = {
+		// a vertical ray downwards: trunk keeps what is LEFT of it
+		{ "vert",     1, { {32,-4,32,80,1} },                                -1,      false },
+		// the same ray upwards, which keeps the other side
+		{ "vert_up",  1, { {32,80,32,-4,1} },                                -1,      false },
+		{ "steep",    1, { {10,-4,50,80,1} },                                -1,      false },
+		{ "shallow",  1, { {-4,20,80,50,1} },                                -1,      false },
+		{ "wedge",    2, { {8,-4,40,80,1},  {56,80,24,-4,2} },               -1,      false },
+		{ "three",    3, { {8,-4,40,80,1},  {56,80,24,-4,2}, {-4,60,80,40,4} }, -1,   false },
+		// two rays present, only the first activated
+		{ "ribi_one", 2, { {8,-4,40,80,1},  {56,80,24,-4,2} },                1,      false },
+		// the non-convex bit, which the real workload really does set
+		{ "nonconv",  1, { {20,60,60,10,1|16} },                              15|16,  false },
+		{ "transp",   1, { {30,-4,30,80,1} },                                -1,      true  },
+	};
+
+	const int per_row = 5, cw = 100, chh = 100;
+	for(  int i = 0;  i < (int)lengthof( cells );  i++  ) {
+		const cell_t &c = cells[i];
+		const int cx = 30 + (i % per_row) * cw;
+		const int cy = 40 + (i / per_row) * chh;
+		if(  cx + 90 > sw  ||  cy + 90 > sh  ) { continue; }
+
+		gfx->draw_rect_clipped( cx - 6, cy - 6, 92, 92, bg, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		for(  int r = 0;  r < c.nray;  r++  ) {
+			gfx->add_poly_clip( cx + c.r[r].x0, cy + c.r[r].y0,
+			                    cx + c.r[r].x1, cy + c.r[r].y1, c.r[r].ribi  CLIP_NUM_DEFAULT );
+		}
+		if(  c.activate >= 0  ) { gfx->activate_ribi_clip( c.activate  CLIP_NUM_DEFAULT ); }
+		gfx->draw_img_aux( c.transparent ? tr : op, cx - oo.x, cy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+
+	}
+
+	/*
+	 * §33/§81. The sequence the whole state-capture question is about. Polygon A
+	 * clips the first sprite, then it is cleared, then polygon B clips the
+	 * second. If a draw ever resolved its polygon later than where it was
+	 * produced, the first sprite would come out clipped by B.
+	 */
+	{
+		const int cx = 30, cy = 240;
+		gfx->draw_rect_clipped( cx - 6, cy - 6, 200, 92, bg, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->add_poly_clip( cx + 30, cy - 4, cx + 30, cy + 80, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, cx - oo.x, cy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->add_poly_clip( cx + 130, cy + 80, cx + 130, cy - 4, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, cx + 100 - oo.x, cy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+	}
+
+	/*
+	 * §51. Ordering: a primitive, a clipped sprite, an unclipped sprite and a
+	 * clipped sprite, all overlapping, so the order is observable at all.
+	 */
+	{
+		const int cx = 260, cy = 240;
+		gfx->draw_rect_clipped( cx - 6, cy - 6, 200, 92, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( cx, cy, 90, 60, c1, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->add_poly_clip( cx + 40, cy - 4, cx + 40, cy + 80, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, cx + 10 - oo.x, cy + 6 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->draw_color_img( op, cx + 40 - oo.x, cy + 12 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->add_poly_clip( cx + 110, cy + 80, cx + 110, cy - 4, 1  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( op, cx + 70 - oo.x, cy + 18 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+	}
+
+	/*
+	 * §41. The reference cell: the same sprite with NO polygon at all. If a
+	 * change made clipping apply where it should not, this is where it shows,
+	 * and NC-28-clip_all is the control that makes it show on demand.
+	 */
+	{
+		const int cx = 500, cy = 240;
+		gfx->draw_rect_clipped( cx - 6, cy - 6, 92, 92, bg, false  CLIP_NUM_DEFAULT );
+		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+		gfx->draw_img_aux( op, cx - oo.x, cy - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	q28_scene_draws = q28_s[0].draws_clipped + q28_s[MAX_THREADS].draws_clipped - before;
+}
+
+
 static void gpu3_q21_block(int sw, int sh, int count, int mode)
 {
 	if(  q19_n_img <= 0  ) { return; }
@@ -6571,7 +7385,16 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 	for(  int i = 0;  i < q27_n_pairs;  i++  ) { q27_cmp_total += q27_pair_cmp[i]; }
 
 	const char *verdict = "ORACLE_VALID";
-	if(  q27_scene_on  ) {
+	if(  q28_scene_on  ) {
+		// §86. The Q28 scene is exercised only if a polygon-clipped draw
+		// happened in the frame that was captured. A run whose polygon state
+		// never became active would otherwise capture a perfectly clean picture
+		// of nothing being clipped and read as a pass.
+		if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ) { verdict = "ORACLE_INVALID"; }
+		else if(  q28_n_probes <= 0  ) { verdict = "ORACLE_INVALID"; }
+		else if(  q28_scene_draws <= 0  ) { verdict = "SCENE_NOT_EXERCISED"; }
+	}
+	else if(  q27_scene_on  ) {
 		/*
 		 * §34, asked of the comparison this scene actually performs. The thing
 		 * that must have happened is a draw_img_aux call inside the frame that
@@ -6619,6 +7442,34 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 		}
 		fprintf( f, "q27_calls_captured_frame %ld\nq27_pairs %d\nq27_compared_pixels %ld\n",
 		         q27_calls_at_capture, q27_n_pairs, q27_cmp_total );
+		if(  q28_scene_on  ) {
+			fprintf( f, "q28_clipped_draws_captured %ld\nq28_probes %d\n",
+			         q28_scene_draws, q28_n_probes );
+			// §44. The pixel itself, not a verdict about it: software and GPU
+			// are compared on the value, and "inside" is decided by whether the
+			// pixel still carries the background the plate was painted with.
+			const PIXVAL plate = fb[0];
+			(void)plate;
+			long bad = 0, amb = 0;
+			for(  int i = 0;  i < q28_n_probes;  i++  ) {
+				const q28_probe_t &pr = q28_probe[i];
+				const PIXVAL v = fb[(size_t)pr.y * w + pr.x];
+				const PIXVAL r = fb[(size_t)pr.ry * w + pr.rx];
+				const PIXVAL b = fb[(size_t)pr.py * w + pr.px];
+				// Ambiguous if the sprite drew the plate colour here anyway:
+				// then the probe cannot tell the two answers apart and must be
+				// reported as such rather than counted either way.
+				const bool ambiguous = (r == b);
+				const int got = (v == r  &&  !ambiguous) ? 1 : (v == b ? 0 : -1);
+				if(  ambiguous  ) { amb++; }
+				else if(  got != pr.want  ) { bad++; }
+				fprintf( f, "q28_probe %s at %d,%d want %d got %d pix %04x ref %04x plate %04x%s\n",
+				         pr.name, pr.x, pr.y, pr.want, got,
+				         (unsigned)v, (unsigned)r, (unsigned)b,
+				         ambiguous ? " AMBIGUOUS" : (got != pr.want ? " MISMATCH" : "") );
+			}
+			fprintf( f, "q28_probe_mismatches %ld\nq28_probe_ambiguous %ld\n", bad, amb );
+		}
 		for(  int i = 0;  i < q27_n_pairs;  i++  ) {
 			fprintf( f, "q27_pair %s compared %ld diff %ld\n",
 			         q27_pair[i].name, q27_pair_cmp[i], q27_pair_diff[i] );
@@ -7075,6 +7926,10 @@ int gpu3_scene_main()
 	// account for a difference.
 	const bool q27_scene = q18 != NULL  &&  strcmp( q18, "q27" ) == 0;
 	q27_scene_on = q27_scene;
+	// Q28 §100: its OWN scene, so the Q27 capture stays comparable rather than
+	// being extended and then explained away.
+	const bool q28_scene = q18 != NULL  &&  strcmp( q18, "q28" ) == 0;
+	q28_scene_on = q28_scene;
 	const long q21_count = (e = getenv( "SIMUTRANS_Q21_COMMANDS" )) && *e ? atol( e ) : 100;
 	int q21_mode = 4;
 	if(  (e = getenv( "SIMUTRANS_Q21_MODE" )) != NULL  &&  *e  ) {
@@ -7378,6 +8233,10 @@ int gpu3_scene_main()
 		if(  q23_synth  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q23_synthetic_block( screen.w, screen.h );
+		}
+		if(  q28_scene  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q28_block( screen.w, screen.h );
 		}
 		if(  q27_scene  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
