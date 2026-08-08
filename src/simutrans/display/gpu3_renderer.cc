@@ -469,6 +469,14 @@ struct q4b_rec_t {
 		gpu3_tint_t tint;
 	} p;
 	Sint32 group;
+	/*
+	 * Q26 4B.1 §9. A diagnosis identity, minted ONCE where the record is
+	 * produced and never re-minted anywhere else. Without it "records staged ==
+	 * records replayed" is a sum, and a sum cannot tell a duplicate from a loss
+	 * that happen to cancel - which is exactly how the first dup_record control
+	 * managed to be inert.
+	 */
+	Sint32 rec_id;
 	Uint8  kind;
 	Uint8  flags;
 };
@@ -484,8 +492,17 @@ struct q4b_chunk_t {
 	Sint32 id;
 };
 
-#define Q4B_SLOTS      (MAX_THREADS + 1)
+/*
+ * MAX_THREADS producers, the owner, and TWO more for the synthetic harness of
+ * §37-43. The harness needs two producers that are genuinely distinct, and by
+ * the time it runs the twelve display workers have already claimed every
+ * ordinary slot - so a harness thread would have fallen back onto slot 11,
+ * shared an arena with a real worker, and quietly tested one producer twice.
+ */
+#define Q4B_SLOTS      (MAX_THREADS + 3)
 #define Q4B_OWNER_SLOT MAX_THREADS
+#define Q4B_SYN_SLOT_A (MAX_THREADS + 1)
+#define Q4B_SYN_SLOT_B (MAX_THREADS + 2)
 
 /*
  * Cache-line aligned for the same reason the clip state is: twelve producers
@@ -525,6 +542,91 @@ static long q4b_arena_peak_bytes  = 0;
 static long q4b_replays           = 0;
 static long q4b_chunk_high_water  = 0;
 
+/*
+ * Q26 4B.1. Everything below is diagnosis, not production behaviour.
+ *
+ * §45 the identity oracle. Ids are minted per FRAME (the arenas are frame
+ * scoped, so the owner resets the counter when it resets them) and the owner
+ * walks the whole range after every replay: an id nobody replayed is a loss, an
+ * id replayed twice is a duplicate, and neither can hide behind the other.
+ */
+static SDL_AtomicInt q4b_rec_id_a;
+static Uint8 *q4b_seen     = NULL;
+static int    q4b_seen_cap = 0;
+static long q4b_missing_ids = 0;   ///< minted, never replayed
+static long q4b_dup_ids     = 0;   ///< replayed more than once
+static long q4b_id_frames_bad = 0; ///< replays with either
+static long q4b_id_checked  = 0;   ///< ids actually examined - a validity witness
+
+/*
+ * §22-24 the overlap detector. Coarse coverage over the target, one bit per
+ * producer, built from the bounds the record carries - and those are the
+ * CLIPPED bounds (gpu3_sbi_t: "the quad, clipped, in target pixels"; the
+ * adapter clips rectangles in gpu3_fb_internal before the renderer sees them).
+ * So a sprite whose geometry crosses a band boundary does not count; only the
+ * part that is really written does.
+ */
+/*
+ * The first version of this was a 16x16 cell grid, and it reported 598 190
+ * cross-producer write/write events - which would have settled §25 on the spot,
+ * wrongly. The bands are vertical strips about 85 pixels wide, so their edges
+ * do not fall on cell boundaries: a cell straddling a boundary is written by
+ * two workers whose PIXELS never meet. §24 warns about precisely that, and a
+ * quantised detector cannot obey it. So the map is per pixel, one byte holding
+ * producer+1, and a report of an overlap is a report about a real pixel.
+ */
+static Uint8 *q4b_pix     = NULL;
+static int    q4b_pix_w   = 0, q4b_pix_h = 0;
+static int  q4b_ovl_on    = 0;
+static long q4b_ovl_ww_worker = 0;   ///< two DIFFERENT workers on one pixel
+static long q4b_ovl_ww_owner  = 0;   ///< owner over a worker, or the reverse
+static long q4b_ovl_rw    = 0;       ///< the later of the two also READS
+static long q4b_ovl_frames= 0;
+static long q4b_ovl_records_seen = 0;   ///< validity: the detector really ran
+static long q4b_ovl_pixels_seen  = 0;   ///< ...and how much of it it looked at
+static Sint32 q4b_ovl_ex_x = -1, q4b_ovl_ex_y = -1;
+static int    q4b_ovl_ex_a = -1, q4b_ovl_ex_b = -1, q4b_ovl_ex_kind = -1;
+static long   q4b_ovl_ex_frame = -1;
+
+/*
+ * §14. "A worker still had a chunk open" is not the same claim as "a worker was
+ * writing". A worker parked at the barrier with an unsealed chunk is exactly
+ * what the design expects; a worker INSIDE q4b_stage_record while the owner
+ * merges is a race. Only the second one is a fault, so only the second one is
+ * counted here.
+ */
+static SDL_AtomicInt q4b_inflight;
+static long q4b_replays_with_inflight = 0;
+static long q4b_inflight_peak = 0;
+/// A reordering control that never found a pair to reorder is inert, not a pass.
+static long q4b_swaps_done = 0;
+
+/*
+ * §49-50 progressive evidence. A destructive control may take the process down
+ * before the shutdown dump; a control whose only detector is that dump has no
+ * detector. One flushed line per replay, written BEFORE anything is submitted.
+ */
+static FILE *q4b_prog = NULL;
+static FILE *q4b_bc   = NULL;    ///< rewritten per chunk: where it died
+static long  q4b_frame_no = 0;
+
+/// §14: the owner sealing a chunk a worker still has open. If this is ever
+/// non-zero the merge is reading live storage and rev_cross is not the problem.
+static long q4b_sealed_live_worker = 0;
+static long q4b_replays_with_live_worker = 0;
+
+/// §37-43. The replay order, captured while the synthetic harness runs.
+#define Q4B_SYN_MAX_ORD 16
+struct q4b_syn_ord_t { Sint32 prod; Uint64 seq; Sint32 rec; Sint32 x, y; };
+static q4b_syn_ord_t q4b_syn_ord[Q4B_SYN_MAX_ORD];
+static int  q4b_syn_n_ord = 0;
+static bool q4b_syn_recording = false;
+enum q4b_syn_mode_t { Q4B_SYN_OFF = 0, Q4B_SYN_DISJOINT, Q4B_SYN_OVERLAP };
+static q4b_syn_mode_t q4b_syn_mode  = Q4B_SYN_OFF;
+static long           q4b_syn_frame = 120;
+static bool           q4b_syn_done  = false;
+static bool           q4b_syn_active = false;
+
 enum q4b_ctl_t {
 	Q4B_CTL_NONE = 0,
 	Q4B_CTL_DIRECT,        ///< workers append to the shared list again
@@ -533,6 +635,7 @@ enum q4b_ctl_t {
 	Q4B_CTL_DUP_CHUNK,
 	Q4B_CTL_REV_SAME,      ///< two chunks of ONE producer swapped
 	Q4B_CTL_REV_CROSS,     ///< two chunks of DIFFERENT producers swapped
+	Q4B_CTL_REV_CROSS_W,   ///< ...restricted to two WORKERS, never the owner
 	Q4B_CTL_BY_PRODUCER,   ///< merge by producer id instead of opening order
 	Q4B_CTL_BY_SEAL,       ///< merge by seal order
 	Q4B_CTL_NO_SEAL        ///< capacity never seals
@@ -540,9 +643,13 @@ enum q4b_ctl_t {
 static q4b_ctl_t q4b_ctl = Q4B_CTL_NONE;
 
 
+static SDL_ThreadID q4b_syn_tid_a = 0, q4b_syn_tid_b = 0;
+
 static int q4b_slot()
 {
 	const SDL_ThreadID me = SDL_GetCurrentThreadID();
+	if(  q4b_syn_tid_a  &&  me == q4b_syn_tid_a  ) { return Q4B_SYN_SLOT_A; }
+	if(  q4b_syn_tid_b  &&  me == q4b_syn_tid_b  ) { return Q4B_SYN_SLOT_B; }
 	if(  me == g_window_thread  ) { return Q4B_OWNER_SLOT; }
 	const int n = SDL_GetAtomicInt( &q4b_n_tid );
 	for(  int i = 0;  i < n  &&  i < MAX_THREADS;  i++  ) {
@@ -590,10 +697,16 @@ static void q4b_seal(q4b_stage_t *st, int reason)
 }
 
 
+struct q4b_inflight_guard_t {
+	q4b_inflight_guard_t()  { SDL_AddAtomicInt( &q4b_inflight,  1 ); }
+	~q4b_inflight_guard_t() { SDL_AddAtomicInt( &q4b_inflight, -1 ); }
+};
+
 static bool q4b_stage_record(int kind, int group, int flags,
                              Sint32 x0, Sint32 y0, Sint32 x1, Sint32 y1,
                              const void *payload, size_t payload_bytes)
 {
+	q4b_inflight_guard_t inflight;   // §14: measured on every exit path, including the failures
 	const int slot = q4b_slot();
 	q4b_stage_t *st = &q4b_stage[slot];
 
@@ -634,18 +747,17 @@ static bool q4b_stage_record(int kind, int group, int flags,
 	r->kind = (Uint8)kind; r->flags = (Uint8)flags; r->group = group;
 	r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1;
 	memcpy( &r->p, payload, payload_bytes );
+	r->rec_id = SDL_AddAtomicInt( &q4b_rec_id_a, 1 );   // §9: once, here, and nowhere else
 	st->chk[st->open_chunk].count++;
 	st->local_seq++;
 	SDL_AddAtomicInt( &q4b_records_staged_a, 1 );
 
-	// Control: the same record twice, from the producer side.
-	if(  q4b_ctl == Q4B_CTL_DUP_RECORD  &&  (SDL_GetAtomicInt( &q4b_records_staged_a ) % 997) == 0
-	     &&  st->n_rec < st->cap_rec  ) {
-		st->rec[st->n_rec] = *r;
-		st->n_rec++;
-		st->chk[st->open_chunk].count++;
-		SDL_AddAtomicInt( &q4b_records_staged_a, 1 );
-	}
+	/*
+	 * §44. The duplicating control USED to live here, and it also bumped the
+	 * counter that was supposed to catch it - so conservation balanced and the
+	 * control was inert while reading as a pass. It now duplicates at REPLAY,
+	 * without minting a second id, which is what a duplicate actually is.
+	 */
 	// Control: quietly lose one.
 	if(  q4b_ctl == Q4B_CTL_DROP_RECORD  &&  (SDL_GetAtomicInt( &q4b_records_staged_a ) % 1009) == 0
 	     &&  st->chk[st->open_chunk].count > 0  ) {
@@ -814,6 +926,11 @@ static void q4b_note_append()
 
 static void q4b_frame_boundary()
 {
+	q4b_frame_no++;
+	if(  q4b_ovl_ww_worker  ) { q4b_ovl_frames++; }
+	if(  q4b_ovl_on  &&  q4b_pix  ) {
+		memset( q4b_pix, 0, (size_t)q4b_pix_w * (size_t)q4b_pix_h );
+	}
 	if(  q4b_owner_before_worker  &&  q4b_owner_after_worker  ) { q4b_owner_both_sides++; }
 	else if(  q4b_owner_before_worker  )                        { q4b_owner_first++; }
 	else if(  q4b_owner_after_worker  )                         { q4b_owner_only_after++; }
@@ -1985,12 +2102,29 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		else if(  SDL_strcmp( bc, "dup_chunk" )   == 0  ) { q4b_ctl = Q4B_CTL_DUP_CHUNK; }
 		else if(  SDL_strcmp( bc, "rev_same" )    == 0  ) { q4b_ctl = Q4B_CTL_REV_SAME; }
 		else if(  SDL_strcmp( bc, "rev_cross" )   == 0  ) { q4b_ctl = Q4B_CTL_REV_CROSS; }
+		else if(  SDL_strcmp( bc, "rev_cross_w" ) == 0  ) { q4b_ctl = Q4B_CTL_REV_CROSS_W; }
 		else if(  SDL_strcmp( bc, "by_producer" ) == 0  ) { q4b_ctl = Q4B_CTL_BY_PRODUCER; }
 		else if(  SDL_strcmp( bc, "by_seal" )     == 0  ) { q4b_ctl = Q4B_CTL_BY_SEAL; }
 		else if(  SDL_strcmp( bc, "no_seal" )     == 0  ) { q4b_ctl = Q4B_CTL_NO_SEAL; }
 		else { fail( "SIMUTRANS_Q26_4B_CTL=%s is not a known control", bc ); return false; }
 		dbg->message( "q4b", "negative control %s active - this run is"
 		              " deliberately wrong and its output is not a result", bc );
+	}
+	// Q26 4B.1 §49-50. The evidence a destructive control needs BEFORE it dies.
+	if(  const char *pf = SDL_getenv( "SIMUTRANS_Q26_4B_PROG" )  ) {
+		q4b_prog = fopen( pf, "w" );
+		if(  !q4b_prog  ) { dbg->error( "q4b", "cannot write progress file %s", pf ); }
+	}
+	if(  const char *bf = SDL_getenv( "SIMUTRANS_Q26_4B_BC" )  ) {
+		q4b_bc = fopen( bf, "w" );
+		if(  !q4b_bc  ) { dbg->error( "q4b", "cannot write breadcrumb file %s", bf ); }
+	}
+	if(  SDL_getenv( "SIMUTRANS_Q26_4B_OVL" )  ) { q4b_ovl_on = 1; }
+	if(  const char *sy = SDL_getenv( "SIMUTRANS_Q26_4B_SYN" )  ) {
+		if(       SDL_strcmp( sy, "disjoint" ) == 0  ) { q4b_syn_mode = Q4B_SYN_DISJOINT; }
+		else if(  SDL_strcmp( sy, "overlap" )  == 0  ) { q4b_syn_mode = Q4B_SYN_OVERLAP; }
+		else { fail( "SIMUTRANS_Q26_4B_SYN=%s is not a known harness mode", sy ); return false; }
+		if(  const char *sf = SDL_getenv( "SIMUTRANS_Q26_4B_SYN_FRAME" )  ) { q4b_syn_frame = atol( sf ); }
 	}
 	if(  const char *c = getenv( "SIMUTRANS_Q26_CTL" )  ) {
 		if(  strcmp( c, "fake_owner" ) == 0  ) { q26_ctl = Q26_CTL_FAKE_OWNER; }
@@ -5299,6 +5433,51 @@ static bool q21_upload_buffer(SDL_GPUTransferBuffer *xfer, SDL_GPUBuffer *buf, c
  * band-local units whose final writes are disjoint. The cross-producer
  * reordering control is what keeps that premise honest.
  */
+/*
+ * §23. One record's contribution to the coverage grid. Called from the replay,
+ * so it is single-threaded and sees the records in the order they will really
+ * be drawn; `prod` is the producer of the chunk the record came from.
+ */
+static void q4b_note_cover(const q4b_rec_t *r, int prod, bool reads)
+{
+	if(  !q4b_ovl_on  ) { return; }
+	if(  !q4b_pix  ) {
+		q4b_pix_w = g_tw > 0 ? g_tw : 1024;
+		q4b_pix_h = g_th > 0 ? g_th : 768;
+		q4b_pix = (Uint8 *)calloc( (size_t)q4b_pix_w * (size_t)q4b_pix_h, 1 );
+		if(  !q4b_pix  ) { q4b_ovl_on = 0; return; }
+	}
+	q4b_ovl_records_seen++;
+	const Uint8 me = (Uint8)(prod + 1);
+	Sint32 x0 = r->x0 < 0 ? 0 : r->x0,  x1 = r->x1 > q4b_pix_w ? q4b_pix_w : r->x1;
+	Sint32 y0 = r->y0 < 0 ? 0 : r->y0,  y1 = r->y1 > q4b_pix_h ? q4b_pix_h : r->y1;
+	for(  Sint32 y = y0;  y < y1;  y++  ) {
+		Uint8 *row = q4b_pix + (size_t)y * (size_t)q4b_pix_w;
+		for(  Sint32 x = x0;  x < x1;  x++  ) {
+			const Uint8 was = row[x];
+			q4b_ovl_pixels_seen++;
+			if(  was  &&  was != me  ) {
+				const int other = (int)was - 1;
+				if(  other == Q4B_OWNER_SLOT  ||  prod == Q4B_OWNER_SLOT  ) { q4b_ovl_ww_owner++; }
+				else {
+					q4b_ovl_ww_worker++;
+					if(  q4b_ovl_ex_x < 0  ) {
+						q4b_ovl_ex_x = x; q4b_ovl_ex_y = y;
+						q4b_ovl_ex_a = prod; q4b_ovl_ex_b = other;
+						q4b_ovl_ex_kind = r->kind; q4b_ovl_ex_frame = q4b_frame_no;
+					}
+				}
+				// §28: sharing a pixel matters more when the later record also
+				// READS the destination, because then it is not just a paint
+				// order but a value dependency.
+				if(  reads  ) { q4b_ovl_rw++; }
+			}
+			row[x] = me;
+		}
+	}
+}
+
+
 struct q4b_ref_t { Uint64 seq; Sint32 slot; Sint32 idx; };
 static q4b_ref_t *q4b_ref = NULL;
 static int        q4b_ref_cap = 0;
@@ -5312,7 +5491,18 @@ static void q4b_replay_all()
 	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
 
 	int n = 0;
+	bool live_worker = false;
 	for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
+		/*
+		 * §14. Sealing a chunk that a WORKER still has open means the owner is
+		 * reading storage somebody is writing, and no reordering control could
+		 * be interpreted while that were true. Measured, not assumed.
+		 */
+		if(  i != Q4B_OWNER_SLOT
+		     &&  q4b_stage[i].open_chunk >= 0  &&  q4b_stage[i].open_chunk < q4b_stage[i].n_chk  ) {
+			q4b_sealed_live_worker++;
+			live_worker = true;
+		}
 		q4b_seal( &q4b_stage[i], GPU3_CUT_FRAME );
 		for(  int c = 0;  c < q4b_stage[i].n_chk;  c++  ) {
 			if(  q4b_stage[i].chk[c].state == Q4B_SEALED  ) { n++; }
@@ -5370,33 +5560,99 @@ static void q4b_replay_all()
 			q4b_ref[j + 1] = k;
 		}
 	}
-	// Controls 9/10: swap two adjacent chunks of the same, or of different,
-	// producers. The first must be caught; the second is the premise test.
-	if(  q4b_ctl == Q4B_CTL_REV_SAME  ||  q4b_ctl == Q4B_CTL_REV_CROSS  ) {
-		const bool want_same = (q4b_ctl == Q4B_CTL_REV_SAME);
+	/*
+	 * Controls 9/10 and its correction.
+	 *
+	 * rev_same swaps two chunks of ONE producer: that must be caught, and it is.
+	 *
+	 * rev_cross swaps any two adjacent chunks of different producers - and the
+	 * OWNER is a producer. The owner draws the interface over the whole window,
+	 * so an owner/worker swap is a reorder of two things that really do overlap
+	 * and really are not commutable; the control conflates it with the question
+	 * actually being asked. rev_cross_w asks the narrow one: two WORKERS, whose
+	 * bands are supposed to be disjoint.
+	 */
+	if(  q4b_ctl == Q4B_CTL_REV_SAME  ||  q4b_ctl == Q4B_CTL_REV_CROSS
+	     ||  q4b_ctl == Q4B_CTL_REV_CROSS_W  ) {
+		const bool want_same   = (q4b_ctl == Q4B_CTL_REV_SAME);
+		const bool workers_only = (q4b_ctl == Q4B_CTL_REV_CROSS_W);
 		for(  int i = 0;  i + 1 < m;  i++  ) {
-			const bool same = q4b_ref[i].slot == q4b_ref[i + 1].slot;
+			const int sa = q4b_ref[i].slot, sb = q4b_ref[i + 1].slot;
+			if(  workers_only  &&  (sa >= MAX_THREADS  ||  sb >= MAX_THREADS)  ) { continue; }
+			const bool same = sa == sb;
 			if(  same == want_same  ) {
 				const q4b_ref_t t = q4b_ref[i]; q4b_ref[i] = q4b_ref[i + 1]; q4b_ref[i + 1] = t;
+				q4b_swaps_done++;
 				i++;
 			}
 		}
 	}
 
+	if(  q4b_syn_recording  ) { q4b_syn_n_ord = 0; }
+	if(  live_worker  ) { q4b_replays_with_live_worker++; }
+	{
+		const int fl = SDL_GetAtomicInt( &q4b_inflight );
+		if(  fl > 0  ) { q4b_replays_with_inflight++; }
+		if(  fl > q4b_inflight_peak  ) { q4b_inflight_peak = fl; }
+	}
+
+	// §45. Every id minted since the last replay, so an id that never comes back
+	// is visible as itself and not as a number that failed to add up.
+	const int minted = SDL_GetAtomicInt( &q4b_rec_id_a );
+	if(  minted > q4b_seen_cap  ) {
+		int cap = q4b_seen_cap ? q4b_seen_cap : 4096;
+		while(  cap < minted  ) { cap *= 2; }
+		Uint8 *sn = (Uint8 *)realloc( q4b_seen, (size_t)cap );
+		if(  sn  ) { q4b_seen = sn; q4b_seen_cap = cap; }
+	}
+	if(  q4b_seen  &&  minted <= q4b_seen_cap  ) { memset( q4b_seen, 0, (size_t)minted ); }
+
 	q4b_replaying = true;
 	q4b_replays++;
 	Uint64 last_seq = 0;
+	Sint32 last_rec_id = -1, last_chunk_id = -1, last_slot = -1;
+	Uint64 last_open_seq = 0;
 	for(  int i = 0;  i < m;  i++  ) {
 		const int  slot = q4b_ref[i].slot;
 		q4b_chunk_t *ch = &q4b_stage[slot].chk[q4b_ref[i].idx];
 		if(  ch->open_seq < last_seq  &&  q4b_ctl == Q4B_CTL_NONE  ) { q4b_order_violations++; }
 		last_seq = ch->open_seq;
 
+		last_chunk_id = ch->id; last_slot = (Sint32)slot; last_open_seq = ch->open_seq;
+		if(  q4b_bc  ) {
+			// §49. Rewritten in place, so what survives a sudden death is where
+			// it was, not a log that never got flushed.
+			fseek( q4b_bc, 0, SEEK_SET );
+			fprintf( q4b_bc, "frame=%ld replay=%ld chunk %d/%d slot=%d id=%d seq=%llu"
+			                 " first=%d count=%d minted=%d              \n",
+			         q4b_frame_no, q4b_replays, i, m, slot, (int)ch->id,
+			         (unsigned long long)ch->open_seq, (int)ch->first, (int)ch->count, minted );
+			fflush( q4b_bc );
+		}
+
 		int passes = 1;
 		if(  q4b_ctl == Q4B_CTL_DUP_CHUNK  &&  (i % 7) == 3  ) { passes = 2; }
 		for(  int rep = 0;  rep < passes;  rep++  ) {
 			for(  int k = 0;  k < ch->count;  k++  ) {
 				const q4b_rec_t *r = &q4b_stage[slot].rec[ch->first + k];
+				last_rec_id = r->rec_id;
+				// §46: duplicate at REPLAY, with no new id, which is the only
+				// shape of duplicate an identity oracle can be asked to catch.
+				int emits = 1;
+				if(  q4b_ctl == Q4B_CTL_DUP_RECORD  &&  (r->rec_id % 997) == 0  ) { emits = 2; }
+				for(  int e = 0;  e < emits;  e++  ) {
+				if(  q4b_seen  &&  r->rec_id >= 0  &&  r->rec_id < minted  ) {
+					if(  q4b_seen[r->rec_id] < 255  ) { q4b_seen[r->rec_id]++; }
+				}
+				q4b_note_cover( r, ch->producer, (r->flags & GPU3_CF_READS) != 0 );
+				if(  q4b_syn_recording  &&  q4b_syn_n_ord < Q4B_SYN_MAX_ORD  ) {
+					q4b_syn_ord[q4b_syn_n_ord].prod = (Sint32)ch->producer;
+					q4b_syn_ord[q4b_syn_n_ord].seq  = ch->open_seq;
+					q4b_syn_ord[q4b_syn_n_ord].rec  = r->rec_id;
+					q4b_syn_ord[q4b_syn_n_ord].x    = r->x0;
+					q4b_syn_ord[q4b_syn_n_ord].y    = r->y0;
+					q4b_syn_n_ord++;
+				}
 				switch(  r->kind  ) {
 					case Q4B_SPRITE: {
 						if(  g_n_sbatch >= GPU3_MAX_SPRITE_BATCH  ) { gpu3_execute_pending( GPU3_CUT_CAPACITY ); }
@@ -5429,12 +5685,41 @@ static void q4b_replay_all()
 					default: break;
 				}
 				q4b_records_replayed++;
+				}
 			}
 			q4b_chunks_replayed++;
 		}
 		ch->state = Q4B_REPLAYED;
 	}
 	q4b_replaying = false;
+
+	// §45, the verdict for this replay. Walking the whole minted range costs one
+	// pass over a few hundred bytes and is the only thing that separates "the
+	// totals matched" from "every record arrived exactly once".
+	long missing = 0, dup = 0;
+	if(  q4b_seen  &&  minted <= q4b_seen_cap  ) {
+		for(  int i2 = 0;  i2 < minted;  i2++  ) {
+			if(       q4b_seen[i2] == 0  ) { missing++; }
+			else if(  q4b_seen[i2] >  1  ) { dup++; }
+		}
+		q4b_id_checked += minted;
+	}
+	q4b_missing_ids += missing;
+	q4b_dup_ids     += dup;
+	if(  missing  ||  dup  ) { q4b_id_frames_bad++; }
+
+	if(  q4b_prog  ) {
+		fprintf( q4b_prog, "frame=%ld replay=%ld chunks=%d minted=%d checked=%ld"
+		                   " missing=%ld dup=%ld ordviol=%ld ovl_ww=%ld ovl_rw=%ld"
+		                   " ovl_owner=%ld ovl_seen=%ld live_worker=%d swaps=%ld"
+		                   " last_slot=%d last_chunk=%d last_seq=%llu last_rec=%d ctl=%d\n",
+		         q4b_frame_no, q4b_replays, m, minted, q4b_id_checked,
+		         missing, dup, q4b_order_violations, q4b_ovl_ww_worker, q4b_ovl_rw,
+		         q4b_ovl_ww_owner, q4b_ovl_records_seen, live_worker ? 1 : 0, q4b_swaps_done,
+		         (int)last_slot, (int)last_chunk_id, (unsigned long long)last_open_seq,
+		         (int)last_rec_id, (int)q4b_ctl );
+		fflush( q4b_prog );
+	}
 
 	// The arenas are frame-scoped: every chunk that existed has been replayed,
 	// so the storage goes back to the start rather than growing without end.
@@ -5443,6 +5728,7 @@ static void q4b_replay_all()
 		q4b_stage[i].n_chk = 0;
 		q4b_stage[i].open_chunk = -1;
 	}
+	SDL_SetAtomicInt( &q4b_rec_id_a, 0 );
 }
 
 static SDL_AtomicInt q26_cut_calls[GPU3_CUT_REASONS][2];   ///< [cut][worker?]
@@ -6266,9 +6552,260 @@ bool gpu3_probe_contract()
 }
 
 
+
+/*
+ * ---------------------------------------------------------------------------
+ * Q26 4B.1 §37-43. The synthetic two-producer harness.
+ *
+ * The merge orders chunks by the sequence they were OPENED with. Two things
+ * follow from that and neither had a test:
+ *
+ *   - a chunk that stays open across another producer's whole chunk replays
+ *     BEFORE it, even though half its records were produced after (§37-39);
+ *   - two chunks from different producers may be swapped (§41).
+ *
+ * The real workload cannot answer either question, because its only oracle is
+ * single-threaded and because "the picture did not change" is not evidence when
+ * nothing made it change. So this builds the situation on purpose, with two
+ * genuinely different producer threads and two genuinely different arenas, and
+ * puts a framebuffer under it.
+ *
+ * Three passes over the same rectangles:
+ *
+ *   R  reference - drawn directly, in true PROGRAM order  A1 B1 B2 A2
+ *   S  staged    - replayed in opening-sequence order      A1 A2 B1 B2
+ *   X  staged    - same, with the cross-producer swap      B1 B2 A1 A2
+ *
+ * In the disjoint geometry all three must be identical. In the overlapping
+ * geometry they must NOT be, and that is the point: it proves the oracle can
+ * see a reorder at all, so the disjoint result means something.
+ * ---------------------------------------------------------------------------
+ */
+struct q4b_syn_rect_t { Sint32 x, y, w, h; PIXVAL c; };
+static q4b_syn_rect_t q4b_syn_bg = { 400, 300, 200, 100, 0x4208 };
+static q4b_syn_rect_t q4b_syn_a1 = { 400, 300,  90,  40, 0xF800 };
+static q4b_syn_rect_t q4b_syn_b1 = { 510, 300,  90,  40, 0x07E0 };
+static q4b_syn_rect_t q4b_syn_b2 = { 510, 350,  90,  40, 0x001F };
+static q4b_syn_rect_t q4b_syn_a2 = { 400, 350,  90,  40, 0xFFE0 };
+
+static SDL_Semaphore *q4b_syn_go_a = NULL, *q4b_syn_go_b = NULL;
+static long q4b_syn_stage_fail = 0;
+
+
+/// Stages one rectangle exactly the way the solid producer does, so the harness
+/// exercises the real path and not a copy of it.
+static void q4b_syn_stage(const q4b_syn_rect_t *r)
+{
+	gpu3_prim_t item;
+	item.x = r->x; item.y = r->y; item.w = r->w; item.h = r->h;
+	item.colour = (Uint32)r->c;
+	if(  !q4b_stage_record( Q4B_SOLID, 0, 0, r->x, r->y, r->x + r->w, r->y + r->h,
+	                        &item, sizeof(item) )  ) {
+		q4b_syn_stage_fail++;
+	}
+}
+
+
+static void q4b_syn_seal(int slot)
+{
+	q4b_seal( &q4b_stage[slot], GPU3_CUT_FRAME );
+}
+
+
+/*
+ * §37. A opens its chunk first and keeps it open across the whole of B's. This
+ * is the interleaving the merge has to survive, and it is not reachable by
+ * asking the game nicely.
+ */
+static int SDLCALL q4b_syn_fn_a(void *)
+{
+	q4b_syn_tid_a = SDL_GetCurrentThreadID();
+	q4b_syn_stage( &q4b_syn_a1 );            // opens A's chunk: sequence N
+	SDL_SignalSemaphore( q4b_syn_go_b );     // B may now open sequence N+1
+	SDL_WaitSemaphore( q4b_syn_go_a );       // ...and finish it
+	q4b_syn_stage( &q4b_syn_a2 );            // still A's FIRST chunk
+	q4b_syn_seal( Q4B_SYN_SLOT_A );
+	return 0;
+}
+
+
+static int SDLCALL q4b_syn_fn_b(void *)
+{
+	q4b_syn_tid_b = SDL_GetCurrentThreadID();
+	SDL_WaitSemaphore( q4b_syn_go_b );
+	q4b_syn_stage( &q4b_syn_b1 );
+	q4b_syn_stage( &q4b_syn_b2 );
+	q4b_syn_seal( Q4B_SYN_SLOT_B );
+	SDL_SignalSemaphore( q4b_syn_go_a );
+	return 0;
+}
+
+
+static Uint64 q4b_syn_hash(const PIXVAL *fb, int fw, int fh,
+                           const q4b_syn_rect_t *reg, long *pixels)
+{
+	Uint64 hv = 1469598103934665603ULL;
+	for(  Sint32 y = reg->y;  y < reg->y + reg->h;  y++  ) {
+		if(  y < 0  ||  y >= fh  ) { continue; }
+		for(  Sint32 x = reg->x;  x < reg->x + reg->w;  x++  ) {
+			if(  x < 0  ||  x >= fw  ) { continue; }
+			hv ^= (Uint64)fb[(size_t)y * (size_t)fw + (size_t)x];
+			hv *= 1099511628211ULL;
+			(*pixels)++;
+		}
+	}
+	return hv;
+}
+
+
+static void q4b_syn_describe(char *out, size_t n)
+{
+	size_t used = 0;
+	out[0] = 0;
+	for(  int i = 0;  i < q4b_syn_n_ord  &&  used + 32 < n;  i++  ) {
+		used += (size_t)SDL_snprintf( out + used, n - used, "%s(p%d,s%llu,%d,%d)",
+		                              i ? " " : "",
+		                              (int)q4b_syn_ord[i].prod,
+		                              (unsigned long long)q4b_syn_ord[i].seq,
+		                              (int)q4b_syn_ord[i].x, (int)q4b_syn_ord[i].y );
+	}
+	if(  q4b_syn_n_ord == 0  ) { SDL_snprintf( out, n, "(nothing recorded)" ); }
+}
+
+
+/// One pass. 0 = reference/direct/program order, 1 = staged, 2 = staged + swap.
+static void q4b_syn_pass(int which, Uint64 *hash, long *pixels, char *order, size_t order_n)
+{
+	// The background is always the owner's, and always direct: it is the thing
+	// the rectangles are compared against, not part of what is being ordered.
+	q4b_replaying = true;
+	gpu3_solid_rect( q4b_syn_bg.x, q4b_syn_bg.y, q4b_syn_bg.w, q4b_syn_bg.h, q4b_syn_bg.c );
+	if(  which == 0  ) {
+		gpu3_solid_rect( q4b_syn_a1.x, q4b_syn_a1.y, q4b_syn_a1.w, q4b_syn_a1.h, q4b_syn_a1.c );
+		gpu3_solid_rect( q4b_syn_b1.x, q4b_syn_b1.y, q4b_syn_b1.w, q4b_syn_b1.h, q4b_syn_b1.c );
+		gpu3_solid_rect( q4b_syn_b2.x, q4b_syn_b2.y, q4b_syn_b2.w, q4b_syn_b2.h, q4b_syn_b2.c );
+		gpu3_solid_rect( q4b_syn_a2.x, q4b_syn_a2.y, q4b_syn_a2.w, q4b_syn_a2.h, q4b_syn_a2.c );
+		SDL_snprintf( order, order_n, "program A1 B1 B2 A2" );
+	}
+	q4b_replaying = false;
+
+	if(  which != 0  ) {
+		q4b_syn_tid_a = 0; q4b_syn_tid_b = 0;
+		q4b_syn_go_a = SDL_CreateSemaphore( 0 );
+		q4b_syn_go_b = SDL_CreateSemaphore( 0 );
+		SDL_Thread *ta = SDL_CreateThread( q4b_syn_fn_a, "q4b_syn_a", NULL );
+		SDL_Thread *tb = SDL_CreateThread( q4b_syn_fn_b, "q4b_syn_b", NULL );
+		SDL_WaitThread( ta, NULL );
+		SDL_WaitThread( tb, NULL );
+		SDL_DestroySemaphore( q4b_syn_go_a ); q4b_syn_go_a = NULL;
+		SDL_DestroySemaphore( q4b_syn_go_b ); q4b_syn_go_b = NULL;
+
+		dbg->message( "q4b_syn", "pass %d producers: A slot=%d chunks=%d recs=%d seq=%llu"
+		              " | B slot=%d chunks=%d recs=%d seq=%llu",
+		              which,
+		              Q4B_SYN_SLOT_A, (int)q4b_stage[Q4B_SYN_SLOT_A].n_chk,
+		              (int)q4b_stage[Q4B_SYN_SLOT_A].n_rec,
+		              q4b_stage[Q4B_SYN_SLOT_A].n_chk
+		                  ? (unsigned long long)q4b_stage[Q4B_SYN_SLOT_A].chk[0].open_seq : 0ULL,
+		              Q4B_SYN_SLOT_B, (int)q4b_stage[Q4B_SYN_SLOT_B].n_chk,
+		              (int)q4b_stage[Q4B_SYN_SLOT_B].n_rec,
+		              q4b_stage[Q4B_SYN_SLOT_B].n_chk
+		                  ? (unsigned long long)q4b_stage[Q4B_SYN_SLOT_B].chk[0].open_seq : 0ULL );
+
+		const q4b_ctl_t keep = q4b_ctl;
+		if(  which == 2  ) { q4b_ctl = Q4B_CTL_REV_CROSS; }
+		q4b_syn_recording = true;
+		gpu3_execute_pending( GPU3_CUT_FRAME );
+		q4b_syn_recording = false;
+		q4b_ctl = keep;
+		q4b_syn_describe( order, order_n );
+	}
+	else {
+		gpu3_execute_pending( GPU3_CUT_FRAME );
+	}
+
+	gpu3_end_frame();
+
+	PIXVAL *fb = (PIXVAL *)malloc( sizeof(PIXVAL) * (size_t)g_tw * (size_t)g_th );
+	if(  !fb  ) { return; }
+	int rw = 0, rh = 0;
+	if(  gpu3_readback( fb, &rw, &rh )  ) {
+		*hash = q4b_syn_hash( fb, rw, rh, &q4b_syn_bg, pixels );
+	}
+	free( fb );
+}
+
+
+static void q4b_syn_run()
+{
+	if(  q4b_syn_mode == Q4B_SYN_OVERLAP  ) {
+		// A2 lands exactly on B1. In program order A2 is last and wins; in
+		// opening-sequence order B1 is last and wins. The difference is the
+		// whole experiment.
+		q4b_syn_a2.x = q4b_syn_b1.x;
+		q4b_syn_a2.y = q4b_syn_b1.y;
+	}
+
+	/*
+	 * Five passes, and the first is thrown away.
+	 *
+	 * The harness runs inside a frame the game has already drawn into, so pass
+	 * zero sits on a different picture from every later pass, which starts from
+	 * a fresh frame. The first version used pass zero as the reference and duly
+	 * reported LONG_OPEN=UNSAFE for rectangles that do not even touch. The
+	 * repeated reference caught it: R2 agreed with the staged passes and not
+	 * with R, which says the difference was the frame and not the order.
+	 *
+	 *   0  warm-up, program order   - discarded
+	 *   1  R   program order        - the reference
+	 *   2  S   opening-sequence order
+	 *   3  X   cross-producer swap
+	 *   4  R2  program order again  - the validity witness
+	 */
+	static const int what[5] = { 0, 0, 1, 2, 0 };
+	Uint64 h[5] = { 0, 0, 0, 0, 0 };
+	long   px[5] = { 0, 0, 0, 0, 0 };
+	char   ord[5][192];
+	for(  int i = 0;  i < 5;  i++  ) {
+		ord[i][0] = 0;
+		if(  i  &&  !gpu3_begin_frame()  ) {
+			dbg->error( "q4b_syn", "could not reopen a frame for pass %d", i );
+			return;
+		}
+		q4b_syn_pass( what[i], &h[i], &px[i], ord[i], sizeof(ord[i]) );
+	}
+
+	const bool repeatable = h[1] == h[4];
+	const bool valid = px[1] > 0  &&  px[2] > 0  &&  px[3] > 0  &&  px[4] > 0
+	                &&  q4b_syn_stage_fail == 0  &&  repeatable;
+	const char *longopen = !valid ? "CONTROL_INVALID" : (h[1] == h[2] ? "SAFE" : "UNSAFE");
+	const char *crossver = !valid ? "CONTROL_INVALID" : (h[2] == h[3] ? "NEUTRAL" : "OBSERVABLE");
+
+	dbg->message( "q4b_syn", "mode=%s frame=%ld pixels=%ld/%ld/%ld/%ld stage_failures=%ld",
+	              q4b_syn_mode == Q4B_SYN_OVERLAP ? "overlap" : "disjoint",
+	              q4b_frame_no, px[1], px[2], px[3], px[4], q4b_syn_stage_fail );
+	dbg->message( "q4b_syn", "R(program) =%016llx  order=%s", (unsigned long long)h[1], ord[1] );
+	dbg->message( "q4b_syn", "S(staged)  =%016llx  order=%s", (unsigned long long)h[2], ord[2] );
+	dbg->message( "q4b_syn", "X(swapped) =%016llx  order=%s", (unsigned long long)h[3], ord[3] );
+	dbg->message( "q4b_syn", "R2(repeat) =%016llx  repeatable=%s  (warm-up %016llx discarded)",
+	              (unsigned long long)h[4], repeatable ? "yes" : "NO",
+	              (unsigned long long)h[0] );
+	dbg->message( "q4b_syn", "VALID=%s LONG_OPEN_vs_PROGRAM=%s CROSS_SWAP=%s",
+	              valid ? "yes" : "NO", longopen, crossver );
+}
+
 bool gpu3_end_frame()
 {
 	if(  !g_in_frame  ) { return false; }
+	if(  q4b_syn_mode != Q4B_SYN_OFF  &&  !q4b_syn_done  &&  !q4b_syn_active
+	     &&  q4b_frame_no >= q4b_syn_frame
+	     &&  SDL_GetCurrentThreadID() == g_window_thread  ) {
+		q4b_syn_active = true;
+		q4b_syn_run();
+		q4b_syn_active = false;
+		q4b_syn_done = true;
+		return true;   // the harness left the frame closed
+	}
 	// Q26 D5/D20/D21. Three different owners are being asserted here: the frame
 	// closes, the swapchain is acquired against the WINDOW thread, and the
 	// buffer is submitted against the thread that acquired it.
@@ -6682,6 +7219,27 @@ void gpu3_report_thread_ownership()
 		              q4b_order_violations, (long)SDL_GetAtomicInt( &q4b_stage_failures_a ),
 		              q4b_arena_peak_bytes,
 		              (int)q4b_ctl );
+		/*
+		 * §45/§23. The two questions the totals above cannot answer: did every
+		 * record arrive exactly once, and do two producers ever write the same
+		 * pixel. `ids_checked` is the validity witness - a zero there makes the
+		 * two verdicts meaningless rather than good.
+		 */
+		dbg->message( "q4b_identity", "ids_checked=%ld missing=%ld duplicate=%ld"
+		              " bad_replays=%ld sealed_live_worker=%ld replays_with_live_worker=%ld"
+		              " replays_with_producer_INFLIGHT=%ld inflight_peak=%ld",
+		              q4b_id_checked, q4b_missing_ids, q4b_dup_ids, q4b_id_frames_bad,
+		              q4b_sealed_live_worker, q4b_replays_with_live_worker,
+		              q4b_replays_with_inflight, q4b_inflight_peak );
+		dbg->message( "q4b_control", "reorder swaps actually performed=%ld", q4b_swaps_done );
+		dbg->message( "q4b_overlap", "armed=%d records_seen=%ld pixels_seen=%ld"
+		              " WORKER_vs_WORKER=%ld owner_vs_worker=%ld read_after_foreign=%ld"
+		              " frames_with_worker_overlap=%ld"
+		              " example=(%d,%d) producers=%d/%d kind=%d frame=%ld",
+		              q4b_ovl_on, q4b_ovl_records_seen, q4b_ovl_pixels_seen,
+		              q4b_ovl_ww_worker, q4b_ovl_ww_owner, q4b_ovl_rw, q4b_ovl_frames,
+		              (int)q4b_ovl_ex_x, (int)q4b_ovl_ex_y, q4b_ovl_ex_a, q4b_ovl_ex_b,
+		              q4b_ovl_ex_kind, q4b_ovl_ex_frame );
 		dbg->message( "q4b_order", "owner_appends=%ld worker_appends=%ld"
 		              " frames_owner_first_only=%ld frames_owner_after_only=%ld"
 		              " frames_owner_BOTH_SIDES=%ld",
