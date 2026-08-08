@@ -721,22 +721,50 @@ static int q4a_force = 0;
 
 static long q4a_write_in_frame = 0;   ///< a live frame existed at the write
 static long q4a_write_no_frame = 0;   ///< it did not: G2 would have nowhere to record
+static long q4a_transitions    = 0;   ///< palette-state changes, diagnostics or not
+static long q4a_tr_this_frame  = 0;   ///< in-frame transitions of the frame being built
+static long q4a_tr_prev_frame  = 0;   ///< ...and of the one that just closed
+
+/*
+ * Q26 4A.1. The oracle's own vital signs.
+ *
+ * "0 differing pixels" is not a result unless something was captured and
+ * something was compared. Step 3 left a frame open, gpu3_readback refused, no
+ * file was written - and every consumer of that silence would have read it as a
+ * pass. These three are what turn a zero into evidence.
+ */
+static long q4a1_capture_attempts = 0;
+static long q4a1_readback_ok      = 0;
+static long q4a1_compared_pixels  = 0;
+
+enum q4a1_ctl_t { Q4A1_CTL_NONE = 0, Q4A1_CTL_NO_READBACK, Q4A1_CTL_ZERO_PIXELS };
+static q4a1_ctl_t q4a1_ctl = Q4A1_CTL_NONE;
 
 static bool gpu3_is_owner();   ///< defined with the frame ownership, below
 
 /// Records a palette-state write and returns the generation it produced.
 static void q4a_note_write(int which)
 {
+	// §20. The transition count is what says the scene was EXERCISED, so it is
+	// counted whether or not the diagnostics are on: an oracle run does not set
+	// SIMUTRANS_Q26_DIAG, and a run that reports zero transitions is not a
+	// baseline, it is a run that never reached the code under test.
+	q4a_transitions++;
+	/*
+	 * §36/§39, and §20's coverage test.
+	 *
+	 * Splitting these two is not bookkeeping. The load sets fifteen light
+	 * colours before any frame exists, so a run that never draws the palette
+	 * scene at all still reports sixteen transitions - which is how the
+	 * wrong-scene control first came back ORACLE_VALID. The event the oracle
+	 * exists to observe is a transition INSIDE a live frame, and that is the one
+	 * the verdict has to count.
+	 */
+	if(  frame_open  &&  gpu3_is_ready()  ) { q4a_write_in_frame++; q4a_tr_this_frame++; }
+	else                                    { q4a_write_no_frame++; }
 	if(  !q26_diag  ) { return; }
 	if(  gpu3_is_owner()  ) { q4a_writer_owner[which]++; }
 	else                    { q4a_writer_worker[which]++; }
-	/*
-	 * §36/§39. G2 stands or falls here: the owner can only apply a transition at
-	 * the point of the write if there is a live frame to record the copy into.
-	 * "The owner knew first" is not enough - it has to be able to act.
-	 */
-	if(  frame_open  &&  gpu3_is_ready()  ) { q4a_write_in_frame++; }
-	else                                    { q4a_write_no_frame++; }
 	SDL_AddAtomicInt( &q4a_desired_gen, 1 );
 	q4a_pal_tick_this_frame = SDL_AddAtomicInt( &q4a_tick, 1 );
 }
@@ -1591,6 +1619,11 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	q26_diag = getenv( "SIMUTRANS_Q26_DIAG" ) != NULL;
 	q26_lock_on = getenv( "SIMUTRANS_Q26_LOCK" ) != NULL;   // D4, diagnostic only
 	q4a_force = getenv( "SIMUTRANS_Q26_PAL_FORCE" ) != NULL;   // §34, research only
+	if(  const char *oc = getenv( "SIMUTRANS_Q26_ORACLE_CTL" )  ) {
+		if(       strcmp( oc, "no_readback" ) == 0  ) { q4a1_ctl = Q4A1_CTL_NO_READBACK; }
+		else if(  strcmp( oc, "zero_pixels" ) == 0  ) { q4a1_ctl = Q4A1_CTL_ZERO_PIXELS; }
+		else { dbg->error( "q4a1_oracle", "SIMUTRANS_Q26_ORACLE_CTL=%s is not no_readback/zero_pixels", oc ); }
+	}
 	if(  getenv( "SIMUTRANS_Q26_NO_OWNER_TRACE" )  ) { gpu3_set_owner_trace( false ); }
 	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
 	if(  const char *c = getenv( "SIMUTRANS_Q26_SLOT_CTL" )  ) {
@@ -2072,6 +2105,11 @@ static void gpu3_flush_framebuffer()
 	}
 	q4a_pal_tick_this_frame    = -1;
 	q4a_worker_tick_this_frame = -1;
+	// The capture runs immediately after dr_flush, so this is the count for the
+	// frame it is about to read back - which is the only frame the oracle
+	// compares, and therefore the only one whose coverage means anything.
+	q4a_tr_prev_frame  = q4a_tr_this_frame;
+	q4a_tr_this_frame  = 0;
 
 	gpu3_frame_no++;
 
@@ -5530,6 +5568,104 @@ static void gpu3_write_capture(const PIXVAL *fb, int w, int h, const char *dir, 
 }
 
 
+/*
+ * Q26 4A.1 §15. The Q22 scene already puts each palette generation in its own
+ * region, 30 pixels apart, precisely so that a wrong generation shows up as the
+ * wrong LETTER rather than as a whole-frame hash that differs somewhere. The
+ * full-frame hash never used that: it collapsed four answers into one, which is
+ * why five different palette defects produced one indistinguishable picture.
+ *
+ * The boxes are the scene's own draw coordinates, not new ones. The sprite is
+ * 30x21 with a 22,22 offset, so a 100x30 box anchored at the draw point
+ * contains exactly one generation and nothing of its neighbour.
+ */
+struct q4a1_region_t { const char *name; int x, y, w, h; };
+static const q4a1_region_t q4a1_region[] = {
+	{ "multiA_day",     555, 195, 100, 30 },   // gpu3_q21_block: 560,200 - day
+	{ "multiB_night2",  555, 225, 100, 30 },   //                 560,230 - night 2
+	{ "multiC_night4",  555, 255, 100, 30 },   //                 560,260 - night 4
+	{ "multiD_day",     555, 285, 100, 30 },   //                 560,290 - day again
+	{ "playerP_before", 475, 195, 100, 30 },   //                 480,200 - offsets before
+	{ "playerQ_after",  475, 225, 100, 30 },   //                 480,230 - offsets after
+};
+#define Q4A1_REGIONS ((int)(sizeof(q4a1_region) / sizeof(q4a1_region[0])))
+
+static uint64 q4a1_region_hash(const PIXVAL *fb, int w, int h, const q4a1_region_t &r)
+{
+	uint64 v = 1469598103934665603ULL;
+	for(  int y = r.y;  y < r.y + r.h;  y++  ) {
+		if(  y < 0  ||  y >= h  ) { continue; }
+		for(  int x = r.x;  x < r.x + r.w;  x++  ) {
+			if(  x < 0  ||  x >= w  ) { continue; }
+			const PIXVAL p = fb[(size_t)y * w + x];
+			v ^= (uint8)(p & 0xFF);  v *= 1099511628211ULL;
+			v ^= (uint8)(p >> 8);    v *= 1099511628211ULL;
+		}
+	}
+	return v;
+}
+
+
+/*
+ * §8/§16. The signature, written after both captures so it can carry what the
+ * comparison actually did. The verdict is part of the file: a consumer that
+ * reads fnv1a and ignores everything else still cannot mistake an empty run for
+ * a clean one, because the empty run says ORACLE_INVALID on its own line.
+ */
+static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
+                                        const char *dir, const char *tag, long frame)
+{
+	uint64 full = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < (size_t)w * h;  i++  ) {
+		full ^= (uint8)(fb[i] & 0xFF);  full *= 1099511628211ULL;
+		full ^= (uint8)(fb[i] >> 8);    full *= 1099511628211ULL;
+	}
+
+	const char *verdict = "ORACLE_VALID";
+	if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ||  q4a1_compared_pixels <= 0  ) {
+		verdict = "ORACLE_INVALID";
+	}
+	else if(  q4a_tr_prev_frame <= 0  ) {
+		// §20: the harness finished, which is not the same as the scene having
+		// run. Without SIMUTRANS_Q18_SCENE=interleaved the palette blocks are
+		// never reached and the capture is of something else entirely.
+		verdict = "SCENE_NOT_EXERCISED";
+	}
+
+	char path[512];
+	sprintf( path, "%s/%s.oracle.txt", dir, tag );
+	FILE *f = fopen( path, "w" );
+	if(  f  ) {
+		fprintf( f, "tag %s\nframe %ld\nverdict %s\n"
+		            "capture_attempts %ld\nsuccessful_readbacks %ld\ncompared_pixels %ld\n"
+		            "palette_transitions %ld\npalette_transitions_in_frame %ld\n"
+		            "palette_transitions_captured_frame %ld\n"
+		            "table_uploads %ld\nfull_hash %016llx\n",
+		         tag, frame, verdict,
+		         q4a1_capture_attempts, q4a1_readback_ok, q4a1_compared_pixels,
+		         q4a_transitions, q4a_write_in_frame, q4a_tr_prev_frame,
+		         gpu3_stats()->table_uploads,
+		         (unsigned long long)full );
+		for(  int i = 0;  i < Q4A1_REGIONS;  i++  ) {
+			fprintf( f, "region %s %016llx\n", q4a1_region[i].name,
+			         (unsigned long long)q4a1_region_hash( fb, w, h, q4a1_region[i] ) );
+		}
+		fclose( f );
+	}
+
+	dbg->message( "q4a1_oracle", "%s %s captures=%ld readbacks=%ld compared=%ld"
+	              " transitions=%ld in_frame=%ld captured_frame=%ld table_uploads=%ld full=%016llx",
+	              tag, verdict, q4a1_capture_attempts, q4a1_readback_ok,
+	              q4a1_compared_pixels, q4a_transitions, q4a_write_in_frame, q4a_tr_prev_frame,
+	              gpu3_stats()->table_uploads,
+	              (unsigned long long)full );
+	for(  int i = 0;  i < Q4A1_REGIONS;  i++  ) {
+		dbg->message( "q4a1_region", "%-16s %016llx", q4a1_region[i].name,
+		              (unsigned long long)q4a1_region_hash( fb, w, h, q4a1_region[i] ) );
+	}
+}
+
+
 /* ------------------------------------------------------------------------ */
 /* Q23: the presentation reference and the presented-image comparison         */
 /* ------------------------------------------------------------------------ */
@@ -5814,6 +5950,10 @@ static void q23_write_presentation(const PIXVAL *fb, int lw, int lh,
 			}
 		}
 	}
+
+	// Control 19: the comparison reports having compared nothing. It is the same
+	// shape as an empty capture and must reach the same verdict.
+	q4a1_compared_pixels += (q4a1_ctl == Q4A1_CTL_ZERO_PIXELS) ? 0 : compared;
 
 	// §15: the four edges are named separately, because "0 differences" over a
 	// region that quietly excluded them has been the shape of a false pass before.
@@ -6308,7 +6448,13 @@ int gpu3_scene_main()
 			const int w = gpu3_target_width(), h = gpu3_target_height();
 			PIXVAL *fb = MALLOCN( PIXVAL, (size_t)w * h );
 			int rw = 0, rh = 0;
-			if(  gpu3_readback( fb, &rw, &rh )  ) {
+			q4a1_capture_attempts++;
+			// Control 18/19: the readback is refused, or the comparison is told it
+			// compared nothing. Both must reach ORACLE_INVALID and neither may
+			// reach "0 differing pixels".
+			const bool got = (q4a1_ctl != Q4A1_CTL_NO_READBACK) && gpu3_readback( fb, &rw, &rh );
+			if(  got  ) {
+				q4a1_readback_ok++;
 				gpu3_write_capture( fb, rw, rh, dir, tag, f );
 				// Q23 §17. LEVEL 2, and only ever after LEVEL 1: the logical image
 				// is written first and compared against software exactly as before,
@@ -6316,9 +6462,17 @@ int gpu3_scene_main()
 				if(  strcmp( gpu3_present_readback_mode(), "off" ) != 0  ) {
 					q23_write_presentation( fb, rw, rh, dir, tag, f );
 				}
+				gpu3_write_oracle_signature( fb, rw, rh, dir, tag, f );
 			}
 			else {
-				dbg->error( "gpu3_scene", "readback failed: %s", gpu3_last_error() );
+				dbg->error( "gpu3_scene", "readback failed: %s",
+				            q4a1_ctl == Q4A1_CTL_NO_READBACK ? "control: readback suppressed"
+				                                             : gpu3_last_error() );
+				// §8. The signature is written even when nothing was captured -
+				// that is the whole point. A missing file is a silence somebody
+				// will read as a pass; ORACLE_INVALID is not.
+				memset( fb, 0, sizeof(PIXVAL) * (size_t)w * h );
+				gpu3_write_oracle_signature( fb, w, h, dir, tag, f );
 			}
 			free( fb );
 		}
