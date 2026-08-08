@@ -55,6 +55,15 @@ struct gpu3_sprite_t {
 	 * that owned a texture it did not create is how a leak starts.
 	 */
 	int             page, ax, ay;
+
+	/*
+	 * Q26 step 5. The entry's lifecycle, explicit. It used to be implied by a
+	 * combination of `tex` being null and the page being valid, which cannot
+	 * express "reserved but not yet on the GPU" at all - and that state is the
+	 * whole of step 5.
+	 */
+	int             state;      ///< gpu3_atlas_state_t
+	int             req_id;     ///< the request that will make it READY, or -1
 };
 
 
@@ -477,6 +486,10 @@ struct q4b_rec_t {
 	 * managed to be inert.
 	 */
 	Sint32 rec_id;
+	/// §49. The entry by INDEX, never by pointer: g_sprites is a fixed array
+	/// today, but a record that outlives a container is exactly what §50 warns
+	/// about, and an index costs nothing to be right about.
+	Sint32 atlas_entry;
 	Uint8  kind;
 	Uint8  flags;
 };
@@ -702,6 +715,19 @@ struct q4b_inflight_guard_t {
 	~q4b_inflight_guard_t() { SDL_AddAtomicInt( &q4b_inflight, -1 ); }
 };
 
+/// §49. Set on the record the calling producer has just staged. Kept apart from
+/// q4b_stage_record's signature because only one of four kinds has an atlas
+/// entry at all, and threading it through the other three would be noise.
+static q4b_rec_t *q4b_last_staged[Q4B_SLOTS];
+static void q4b_note_atlas_entry(int entry)
+{
+	const int sl = q4b_slot();
+	if(  sl >= 0  &&  sl < Q4B_SLOTS  &&  q4b_last_staged[sl]  ) {
+		q4b_last_staged[sl]->atlas_entry = (Sint32)entry;
+	}
+}
+
+
 static bool q4b_stage_record(int kind, int group, int flags,
                              Sint32 x0, Sint32 y0, Sint32 x1, Sint32 y1,
                              const void *payload, size_t payload_bytes)
@@ -742,12 +768,14 @@ static bool q4b_stage_record(int kind, int group, int flags,
 		if(  bytes > q4b_arena_peak_bytes  ) { q4b_arena_peak_bytes = bytes; }
 	}
 
+	q4b_last_staged[slot] = &st->rec[st->n_rec];
 	q4b_rec_t *r = &st->rec[st->n_rec++];
 	memset( r, 0, sizeof(*r) );
 	r->kind = (Uint8)kind; r->flags = (Uint8)flags; r->group = group;
 	r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1;
 	memcpy( &r->p, payload, payload_bytes );
 	r->rec_id = SDL_AddAtomicInt( &q4b_rec_id_a, 1 );   // §9: once, here, and nowhere else
+	r->atlas_entry = -1;
 	st->chk[st->open_chunk].count++;
 	st->local_seq++;
 	SDL_AddAtomicInt( &q4b_records_staged_a, 1 );
@@ -910,6 +938,129 @@ static bool q4b_seen_worker_this_frame = false;
 static bool q4b_owner_before_worker = false;
 static bool q4b_owner_after_worker  = false;
 
+enum gpu3_atlas_state_t {
+	GPU3_AT_MISSING = 0,
+	GPU3_AT_RESERVED,        ///< rectangle allocated on the CPU, no texels queued
+	GPU3_AT_PENDING_UPLOAD,  ///< texels queued, owner has not uploaded them
+	GPU3_AT_READY,           ///< the GPU has them
+	GPU3_AT_FAILED,
+	GPU3_AT_STATES
+};
+static const char *q5_state_name[GPU3_AT_STATES] = {
+	"MISSING", "RESERVED", "PENDING_UPLOAD", "READY", "FAILED"
+};
+
+/*
+ * §5/§6. The legal transitions, written down once. Everything else is counted
+ * and named rather than asserted away, because a research build that dies on an
+ * illegal transition tells you less than one that reports which it was.
+ */
+static const bool q5_legal[GPU3_AT_STATES][GPU3_AT_STATES] = {
+	/* from MISSING        */ { false, true,  false, false, true  },
+	/* from RESERVED       */ { false, false, true,  true,  true  },
+	/* from PENDING_UPLOAD */ { false, false, false, true,  true  },
+	/* from READY          */ { false, false, false, false, false },
+	/* from FAILED         */ { false, false, false, false, false },
+};
+static long q5_trans[GPU3_AT_STATES][GPU3_AT_STATES];
+static long q5_illegal_trans = 0;
+static int  q5_illegal_from = -1, q5_illegal_to = -1;
+
+enum q5_ctl_t {
+	Q5_CTL_NONE = 0,
+	Q5_CTL_WORKER_UPLOAD,   ///< §71: put the old direct worker upload back
+	Q5_CTL_READY_EARLY,     ///< §72: READY before the texels are on the GPU
+	Q5_CTL_SCRATCH,         ///< §73: point the request at the decode scratch
+	Q5_CTL_NO_DEDUP,        ///< §74: every miss reserves its own entry
+	Q5_CTL_NEXT_FRAME,      ///< §75: owner processes the queue one frame late
+	Q5_CTL_DROP_REQUEST,    ///< queue silently loses one
+	Q5_CTL_DUP_REQUEST,     ///< queue replays one twice
+	Q5_CTL_NO_READY,        ///< upload happens, READY transition omitted
+	Q5_CTL_GLOBAL_BIND      ///< the pre-step-5 global g_cur_sprite, back again
+};
+static q5_ctl_t q5_ctl = Q5_CTL_NONE;
+
+static void q5_set_state(gpu3_sprite_t *e, int to)
+{
+	const int from = e->state;
+	if(  from < 0  ||  from >= GPU3_AT_STATES  ||  to < 0  ||  to >= GPU3_AT_STATES  ) { return; }
+	q5_trans[from][to]++;
+	if(  !q5_legal[from][to]  ) {
+		q5_illegal_trans++;
+		if(  q5_illegal_from < 0  ) { q5_illegal_from = from; q5_illegal_to = to; }
+	}
+	e->state = to;
+}
+
+/*
+ * §17. One queued upload. The texels are OWNED by the request: a worker decodes
+ * into its own scratch (step 2 made that per-thread) and then that scratch is
+ * reused for the next image long before the owner gets here, so pointing at it
+ * would be a use-after-reuse with a picture for a symptom. §73 is the control
+ * that proves the copy is doing something.
+ */
+struct q5_req_t {
+	Sint32  entry;
+	Sint32  id;
+	Sint32  page, x, y, w, h;
+	PIXVAL *bytes;
+	Sint32  cap;        ///< allocated PIXVALs, so the buffer can be reused
+	PIXVAL *alias;      ///< the scratch-aliasing control only, never production
+	/*
+	 * §24. The REPLAY the request was created before, not the frame number.
+	 * q4b_frame_boundary() runs immediately before the frame-end drain, so by
+	 * the time the owner processes anything the frame counter has already moved
+	 * on: the first version of this stamped the frame and duly reported all
+	 * ninety-seven uploads as arriving a frame late, when every one of them was
+	 * uploaded in the same replay pass that then replayed the draws needing it.
+	 * commands_before_READY = 0 is the direct statement of the same fact.
+	 */
+	Sint32  epoch;
+};
+static q5_req_t *q5_req = NULL;
+static int       q5_n_req = 0, q5_cap_req = 0;
+static SDL_Mutex *q5_meta = NULL;
+
+static SDL_AtomicInt q5_req_next_id;
+static long q5_req_created = 0, q5_req_processed = 0, q5_req_failed = 0;
+static long q5_req_high_water = 0, q5_req_peak_bytes = 0, q5_req_bytes_now = 0;
+static long q5_reservations = 0, q5_dup_reservations = 0;
+/*
+ * §37, measured rather than argued. "duplicate reservations = 0" is worth
+ * nothing on its own: the counter only moves under the control that disables
+ * deduplication, so a clean run reports zero whether or not two producers ever
+ * wanted the same cold image. THIS counts the case itself - a producer that
+ * looked up a key and found an entry another producer had reserved and not yet
+ * had uploaded. A non-zero here is the positive witness that the coalescing
+ * path really ran.
+ */
+static long q5_coalesced_misses = 0;
+static long q5_owner_uploads = 0, q5_worker_uploads = 0;
+static long q5_ready_transitions = 0;
+static long q5_pages_logical = 0, q5_pages_gpu_owner = 0, q5_pages_gpu_worker = 0;
+static long q5_same_frame_uploads = 0, q5_next_frame_uploads = 0, q5_later_uploads = 0;
+static long q5_cmds_before_ready = 0, q5_draws_skipped_pending = 0;
+static long q5_lock_acquisitions = 0;
+static SDL_AtomicInt q5_lock_contended;
+static long q5_deferred_misses = 0;   ///< worker misses that became requests
+static int  q5_cold_every = 0;        ///< §35: forget entries every N frames
+static long q5_cold_forgotten = 0;
+
+/// §32: the critical section is metadata only, and §33 forbids holding it
+/// across anything that talks to SDL_GPU. Both are structural here - every
+/// SDL_GPU call in this file happens on the owner, outside these two.
+static void q5_lock()
+{
+	if(  !q5_meta  ) { return; }
+	q5_lock_acquisitions++;
+	if(  !SDL_TryLockMutex( q5_meta )  ) {
+		SDL_AddAtomicInt( &q5_lock_contended, 1 );
+		SDL_LockMutex( q5_meta );
+	}
+}
+static void q5_unlock() { if(  q5_meta  ) { SDL_UnlockMutex( q5_meta ); } }
+
+
 static void q4b_note_append()
 {
 	if(  !q26_trace  ) { return; }
@@ -927,6 +1078,21 @@ static void q4b_note_append()
 static void q4b_frame_boundary()
 {
 	q4b_frame_no++;
+	if(  q5_cold_every > 0  &&  (q4b_frame_no % q5_cold_every) == 0
+	     &&  SDL_GetCurrentThreadID() == g_window_thread  ) {
+		// Only the key is broken, never the entry: the atlas rectangle stays
+		// where it is and nothing that already referenced it moves.
+		q5_lock();
+		int forgotten = 0;
+		for(  int i = g_n_sprites - 1;  i >= 0  &&  forgotten < 8;  i--  ) {
+			if(  g_sprites[i].state == GPU3_AT_READY  ) {
+				g_sprites[i].key ^= 0x40000000u;
+				forgotten++;
+				q5_cold_forgotten++;
+			}
+		}
+		q5_unlock();
+	}
 	if(  q4b_ovl_ww_worker  ) { q4b_ovl_frames++; }
 	if(  q4b_ovl_on  &&  q4b_pix  ) {
 		memset( q4b_pix, 0, (size_t)q4b_pix_w * (size_t)q4b_pix_h );
@@ -2120,6 +2286,31 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		if(  !q4b_bc  ) { dbg->error( "q4b", "cannot write breadcrumb file %s", bf ); }
 	}
 	if(  SDL_getenv( "SIMUTRANS_Q26_4B_OVL" )  ) { q4b_ovl_on = 1; }
+	if(  !q5_meta  ) { q5_meta = SDL_CreateMutex(); }
+	if(  const char *q5c = SDL_getenv( "SIMUTRANS_Q26_Q5_CTL" )  ) {
+		if(       SDL_strcmp( q5c, "worker_upload" ) == 0  ) { q5_ctl = Q5_CTL_WORKER_UPLOAD; }
+		else if(  SDL_strcmp( q5c, "ready_early" )   == 0  ) { q5_ctl = Q5_CTL_READY_EARLY; }
+		else if(  SDL_strcmp( q5c, "scratch" )       == 0  ) { q5_ctl = Q5_CTL_SCRATCH; }
+		else if(  SDL_strcmp( q5c, "no_dedup" )      == 0  ) { q5_ctl = Q5_CTL_NO_DEDUP; }
+		else if(  SDL_strcmp( q5c, "next_frame" )    == 0  ) { q5_ctl = Q5_CTL_NEXT_FRAME; }
+		else if(  SDL_strcmp( q5c, "drop_request" )  == 0  ) { q5_ctl = Q5_CTL_DROP_REQUEST; }
+		else if(  SDL_strcmp( q5c, "dup_request" )   == 0  ) { q5_ctl = Q5_CTL_DUP_REQUEST; }
+		else if(  SDL_strcmp( q5c, "no_ready" )      == 0  ) { q5_ctl = Q5_CTL_NO_READY; }
+		else if(  SDL_strcmp( q5c, "global_bind" )   == 0  ) { q5_ctl = Q5_CTL_GLOBAL_BIND; }
+		else { fail( "SIMUTRANS_Q26_Q5_CTL=%s is not a known control", q5c ); return false; }
+		dbg->message( "q5", "negative control %s active - this run is deliberately"
+		              " wrong and its output is not a result", q5c );
+	}
+	/*
+	 * §35. The tutorial warms the atlas long before the workers start, so the
+	 * cold miss the whole step is about would never be exercised by the real
+	 * workload. This forgets entries at a frame boundary: the next thread that
+	 * wants one misses, decodes, reserves and queues, from inside the threaded
+	 * phase and through the real producer path. The rectangle it had is not
+	 * reclaimed - that is a leak the packer never sees, and acceptable in a
+	 * research build whose purpose is to force the path.
+	 */
+	if(  const char *cold = SDL_getenv( "SIMUTRANS_Q26_Q5_COLD" )  ) { q5_cold_every = atoi( cold ); }
 	if(  const char *sy = SDL_getenv( "SIMUTRANS_Q26_4B_SYN" )  ) {
 		if(       SDL_strcmp( sy, "disjoint" ) == 0  ) { q4b_syn_mode = Q4B_SYN_DISJOINT; }
 		else if(  SDL_strcmp( sy, "overlap" )  == 0  ) { q4b_syn_mode = Q4B_SYN_OVERLAP; }
@@ -2862,6 +3053,122 @@ bool gpu3_upload_tables(const PIXVAL *img)
 }
 
 
+/*
+ * ===========================================================================
+ * Q26 step 5, the census. Measured before anything is moved.
+ *
+ * §29 asks which of the two atlases a worker can actually reach, and §31 asks
+ * which shared CPU state the miss path touches. Reading the code first turned
+ * up a third question the brief does not ask, and it is larger than either:
+ *
+ *   gpu3_bind_sprite() ends by setting the FILE-STATIC g_cur_sprite, and
+ *   gpu3_draw_sprite()/sprite_batch_add() read it back on the next call.
+ *
+ * That is a bind/draw pair communicating through one global while twelve
+ * workers run it. It is the same shape as the gpu3_cl_add defect step 4B
+ * found, except that a lost write here does not lose a command: it draws a
+ * DIFFERENT SPRITE. So the census counts it directly - each thread remembers
+ * what it bound, and the draw compares.
+ * ===========================================================================
+ */
+enum q5_site_t {
+	Q5_RESIDENT = 0, Q5_BIND_SPRITE, Q5_SPRITE_HIT, Q5_SPRITE_MISS,
+	Q5_PLACE_SPRITE, Q5_ADDPAGE_SPRITE, Q5_MAKE_R16, Q5_UPLOAD_R16_SUB,
+	Q5_BIND_TEXT, Q5_TEXT_HIT, Q5_TEXT_MISS,
+	Q5_PLACE_COV, Q5_ADDPAGE_COV, Q5_MAKE_R8, Q5_UPLOAD_R8_SUB,
+	Q5_DRAW_SPRITE, Q5_DRAW_TEXT,
+	Q5_SITES
+};
+static const char *q5_site_name[Q5_SITES] = {
+	"sprite_resident", "bind_sprite", "sprite_HIT", "sprite_MISS",
+	"atlas_place(sprites)", "atlas_add_page(sprites)", "make_r16", "upload_r16_sub",
+	"bind_text", "text_HIT", "text_MISS",
+	"atlas_place(coverage)", "atlas_add_page(coverage)", "make_r8", "upload_r8_sub",
+	"draw_sprite", "draw_text"
+};
+static SDL_AtomicInt q5_calls[Q5_SITES][2];   ///< [site][worker?]
+
+static void q5_note(int site)
+{
+	const int w = (SDL_GetCurrentThreadID() == g_window_thread) ? 0 : 1;
+	SDL_AddAtomicInt( &q5_calls[site][w], 1 );
+}
+
+/*
+ * §52. The same two questions 4B asked of the command list, asked of the two
+ * cache tables: an append counted once plainly and once atomically. g_n_sprites
+ * and g_n_text are plain ints incremented by whoever missed.
+ */
+static long          q5_sprites_plain = 0;
+static SDL_AtomicInt q5_sprites_atomic;
+static long          q5_text_plain = 0;
+static SDL_AtomicInt q5_text_atomic;
+
+/*
+ * The binding race, measured rather than argued. Every thread records the entry
+ * index it bound; the draw compares that against the global the code will
+ * actually use. A mismatch is a sprite drawn with another thread's atlas rect.
+ */
+#define Q5_SLOTS (MAX_THREADS + 3)
+static int  q5_bound_sprite[Q5_SLOTS];
+static int  q5_bound_text[Q5_SLOTS];
+static long q5_sprite_bind_steal = 0;   ///< global moved between bind and draw
+static long q5_text_bind_steal   = 0;
+/*
+ * An independent witness for the same question, using data the DRAW already
+ * carries instead of my own bookkeeping. gpu3_draw_params_t brings the image's
+ * own width and height; gpu3_sprite_t holds the entry's. If the entry the draw
+ * is about to use has different dimensions from the image being drawn, it is
+ * not that image's entry - and no per-thread table of mine is involved in
+ * saying so.
+ */
+static long q5_dim_checked = 0, q5_dim_mismatch = 0;
+static int  q5_dim_ex_want_w = -1, q5_dim_ex_want_h = -1, q5_dim_ex_got_w = -1, q5_dim_ex_got_h = -1;
+static long q5_sprite_draw_checked = 0; ///< validity witness for the two above
+static long q5_text_draw_checked   = 0;
+static int  q5_steal_example_want = -1, q5_steal_example_got = -1;
+
+static void q5_note_bind(int *table, int idx)
+{
+	const int sl = q4b_slot();
+	if(  sl >= 0  &&  sl < Q5_SLOTS  ) { table[sl] = idx + 1; }
+}
+
+/*
+ * THE fix the census asked for. g_cur_sprite is a single variable holding "the
+ * entry the next draw will use", and twelve producers were writing it. Every
+ * bind already records its entry per producer; this is where the draw reads it
+ * back, so a producer can only ever see its own.
+ *
+ * g_cur_sprite is kept as the fallback for anything that draws without having
+ * bound on this thread, and as the control's answer (§71's sibling: put the
+ * global back and watch the witness light up again).
+ */
+static int q5_cur_sprite()
+{
+	if(  q5_ctl == Q5_CTL_GLOBAL_BIND  ) { return g_cur_sprite; }
+	const int sl = q4b_slot();
+	if(  sl >= 0  &&  sl < Q5_SLOTS  &&  q5_bound_sprite[sl] > 0  ) { return q5_bound_sprite[sl] - 1; }
+	return g_cur_sprite;
+}
+
+
+static void q5_check_draw(const int *table, int global_idx, long *checked, long *steal)
+{
+	const int sl = q4b_slot();
+	if(  sl < 0  ||  sl >= Q5_SLOTS  ) { return; }
+	if(  table[sl] == 0  ) { return; }   // nothing bound by this thread yet
+	(*checked)++;
+	if(  table[sl] - 1 != global_idx  ) {
+		(*steal)++;
+		if(  q5_steal_example_want < 0  ) {
+			q5_steal_example_want = table[sl] - 1;
+			q5_steal_example_got  = global_idx;
+		}
+	}
+}
+
+
 static uint32 mutate_key(uint32 key, int player, int night)
 {
 	// Control 10 folds the player into the key. Nothing else changes: the same
@@ -2882,36 +3189,112 @@ static uint32 mutate_key(uint32 key, int player, int night)
 
 
 /*
+ * ===========================================================================
+ * Q26 step 5. Atlas ownership.
+ *
+ * The census that opened this step asked which atlas a worker can reach. The
+ * answer was: the sprite one, 118 real upload_r16_sub calls per run, and the
+ * coverage/text one not at all. But the same census asked one more question and
+ * got a much larger answer:
+ *
+ *   sprite draws checked  467 418
+ *   entry dimensions WRONG  14 948      (t12)
+ *   entry dimensions WRONG       0      (t1)
+ *
+ * gpu3_bind_sprite() ended by setting the file-static g_cur_sprite, and the
+ * draw that follows read it back. Twelve workers, one variable: about three per
+ * cent of sprite draws at twelve threads sampled the atlas rectangle of an
+ * entry another thread had bound - an image drawn with another image's texels.
+ * The witness above uses the draw's own width and height against the entry's,
+ * so it does not depend on any bookkeeping of mine, and it is zero at one
+ * thread and grows with the thread count.
+ *
+ * So step 5 does two things:
+ *
+ *   1. the bound entry becomes per-producer instead of global;
+ *   2. a worker may RESERVE an atlas rectangle and queue its texels, but only
+ *      the owner creates pages, uploads, and marks the entry READY.
+ *
+ * The second is the smallest model that satisfies §4: the owner uploads at the
+ * top of the replay, before any staged record is handed to Q21, so a dependent
+ * draw cannot precede its upload and same-frame visibility is structural rather
+ * than arranged. The OWNER still uploads its own misses immediately - it owns
+ * the GPU, so deferring its work would buy nothing and would change the warm
+ * path for every single-threaded test.
+ * ===========================================================================
+ */
+
+
+
+/*
  * Q19. Places one sprite in the atlas, opening a page when the packer says the
  * ones that exist are full. §14: a second page is allowed, a repack is not, so
  * this can only ever end in "placed" or "refused" - there is no third path in
  * which existing entries move.
  */
+/*
+ * §13/§14/§15. The CPU half: find a rectangle for the sprite, opening a LOGICAL
+ * page if the packer needs one. It does not touch SDL_GPU, so a worker may run
+ * it - the page's texture is created by the owner in q5_process_requests, and
+ * until then g_atlas[page] is legitimately null.
+ *
+ * Callers hold q5_meta, which is what makes the packer safe to enter from more
+ * than one producer: gpu3_atlas_place and gpu3_atlas_add_page mutate one shelf
+ * allocator per atlas and have no synchronisation of their own.
+ */
+static bool q5_reserve_rect(int w, int h, gpu3_atlas_rect_t *out)
+{
+	q5_note( Q5_PLACE_SPRITE );
+	if(  gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, out )  ) { return true; }
+
+	q5_note( Q5_ADDPAGE_SPRITE );
+	if(  !gpu3_atlas_add_page( GPU3_ATLAS_SPRITES )  ) {
+		g_stats.at_place_failures++;
+		fail( "atlas full: %d pages of %dx%d, sprite %dx%d does not fit",
+		      gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_atlas_size, w, h );
+		return false;
+	}
+	q5_pages_logical++;
+	g_stats.at_pages = gpu3_atlas_pages( GPU3_ATLAS_SPRITES );
+	g_stats.at_page_bytes = (uint64)g_stats.at_pages * (uint64)g_atlas_size * (uint64)g_atlas_size * sizeof(PIXVAL);
+	if(  !gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, out )  ) {
+		g_stats.at_place_failures++;
+		fail( "sprite %dx%d does not fit a fresh %dx%d page", w, h, g_atlas_size, g_atlas_size );
+		return false;
+	}
+	return true;
+}
+
+
+/// §15. The GPU half of a logical page, owner only. Idempotent: a page whose
+/// texture already exists is left alone.
+static bool q5_realize_page(int page)
+{
+	if(  page < 0  ||  page >= GPU3_ATLAS_MAX_PAGES  ) { return false; }
+	if(  g_atlas[page]  ) { return true; }
+	const bool owner = SDL_GetCurrentThreadID() == g_window_thread;
+	q5_note( Q5_MAKE_R16 );
+	g_atlas[page] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	if(  !g_atlas[page]  ) {
+		fail( "atlas page %d (%dx%d): %s", page, g_atlas_size, g_atlas_size, SDL_GetError() );
+		return false;
+	}
+	if(  owner  ) { q5_pages_gpu_owner++; } else { q5_pages_gpu_worker++; }
+	g_stats.at_page_allocs++;
+	return true;
+}
+
+
 static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL *idx)
 {
 	gpu3_atlas_rect_t r;
-	if(  !gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, &r )  ) {
-		if(  !gpu3_atlas_add_page( GPU3_ATLAS_SPRITES )  ) {
-			g_stats.at_place_failures++;
-			fail( "atlas full: %d pages of %dx%d, sprite %dx%d does not fit",
-			      gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_atlas_size, w, h );
-			return false;
-		}
-		const int page = gpu3_atlas_pages( GPU3_ATLAS_SPRITES ) - 1;
-		g_atlas[page] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-		if(  !g_atlas[page]  ) {
-			fail( "atlas page %d (%dx%d): %s", page, g_atlas_size, g_atlas_size, SDL_GetError() );
-			return false;
-		}
-		g_stats.at_page_allocs++;
-		g_stats.at_pages = gpu3_atlas_pages( GPU3_ATLAS_SPRITES );
-		g_stats.at_page_bytes = (uint64)g_stats.at_pages * (uint64)g_atlas_size * (uint64)g_atlas_size * sizeof(PIXVAL);
-		if(  !gpu3_atlas_place( GPU3_ATLAS_SPRITES, w, h, &r )  ) {
-			g_stats.at_place_failures++;
-			fail( "sprite %dx%d does not fit a fresh %dx%d page", w, h, g_atlas_size, g_atlas_size );
-			return false;
-		}
-	}
+	// §33. The packer is metadata and takes the lock; the page and the upload
+	// are SDL_GPU and must not be inside it.
+	q5_lock();
+	const bool placed = q5_reserve_rect( w, h, &r );
+	q5_unlock();
+	if(  !placed  ) { return false; }
+	if(  !q5_realize_page( r.page )  ) { return false; }
 
 	if(  r.page < 0  ||  r.page >= GPU3_ATLAS_MAX_PAGES  ||  !g_atlas[r.page]  ) {
 		fail( "atlas placed on page %d, which has no texture", r.page );
@@ -2924,18 +3307,139 @@ static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL 
 	// their own shelf at x = 0, and the rows a small shift lands on are the ones
 	// the RLE left empty. The mistake worth modelling is the packer forgetting
 	// to advance, not a corner nudged.
+	q5_note( Q5_UPLOAD_R16_SUB );
+	if(  SDL_GetCurrentThreadID() == g_window_thread  ) { q5_owner_uploads++; }
+	else                                               { q5_worker_uploads++; }
 	if(  !upload_r16_sub( g_atlas[r.page], r.x, r.y, w, h, idx )  ) { return false; }
 
 	s->page = r.page; s->ax = r.x; s->ay = r.y;
 	s->tex = NULL;
+	q5_set_state( s, GPU3_AT_RESERVED );
+	q5_set_state( s, GPU3_AT_READY );
+	q5_ready_transitions++;
 	g_stats.at_entries++;
 	g_stats.at_used_texels += (long)w * (long)h;
 	return true;
 }
 
 
+/*
+ * §8. The worker half of a miss: reserve the rectangle and take a private copy
+ * of the texels. No SDL_GPU, no page texture, no upload.
+ */
+static bool q5_defer_upload(gpu3_sprite_t *s, int entry, int w, int h, const PIXVAL *idx)
+{
+	gpu3_atlas_rect_t r;
+	if(  !q5_reserve_rect( w, h, &r )  ) { q5_set_state( s, GPU3_AT_FAILED ); return false; }
+	s->page = r.page; s->ax = r.x; s->ay = r.y;
+	s->tex = NULL;
+	q5_set_state( s, GPU3_AT_RESERVED );
+
+	if(  q5_n_req >= q5_cap_req  ) {
+		const int cap = q5_cap_req ? q5_cap_req * 2 : 64;
+		q5_req_t *n = (q5_req_t *)realloc( q5_req, sizeof(q5_req_t) * (size_t)cap );
+		if(  !n  ) { q5_set_state( s, GPU3_AT_FAILED ); return false; }
+		memset( n + q5_cap_req, 0, sizeof(q5_req_t) * (size_t)(cap - q5_cap_req) );
+		q5_req = n; q5_cap_req = cap;
+	}
+	q5_req_t *q = &q5_req[q5_n_req];
+	const int need = w * h;
+	if(  q->cap < need  ) {
+		PIXVAL *b = (PIXVAL *)realloc( q->bytes, sizeof(PIXVAL) * (size_t)need );
+		if(  !b  ) { q5_set_state( s, GPU3_AT_FAILED ); return false; }
+		q5_req_bytes_now += (long)sizeof(PIXVAL) * (need - q->cap);
+		q->bytes = b; q->cap = need;
+		if(  q5_req_bytes_now > q5_req_peak_bytes  ) { q5_req_peak_bytes = q5_req_bytes_now; }
+	}
+	/*
+	 * §11/§73. The copy is the point. `idx` is the producer's decode scratch,
+	 * which step 2 made per-thread and which that same thread reuses for its
+	 * next image long before the owner reaches the queue.
+	 */
+	q->alias = NULL;
+	if(  q5_ctl == Q5_CTL_SCRATCH  ) { q->alias = (PIXVAL *)idx; }   // the control: do not copy
+	else                             { memcpy( q->bytes, idx, sizeof(PIXVAL) * (size_t)need ); }
+
+	q->entry = entry;
+	q->id    = SDL_AddAtomicInt( &q5_req_next_id, 1 );
+	q->page  = r.page; q->x = r.x; q->y = r.y; q->w = w; q->h = h;
+	q->epoch = (Sint32)q4b_replays;
+	s->req_id = q->id;
+	q5_n_req++;
+	q5_req_created++;
+	q5_deferred_misses++;
+	if(  q5_n_req > q5_req_high_water  ) { q5_req_high_water = q5_n_req; }
+	q5_set_state( s, GPU3_AT_PENDING_UPLOAD );
+	if(  q5_ctl == Q5_CTL_READY_EARLY  ) { q5_set_state( s, GPU3_AT_READY ); }
+	g_stats.at_entries++;
+	g_stats.at_used_texels += (long)w * (long)h;
+	return true;
+}
+
+
+/*
+ * §19/§21. The owner drains the queue at the top of the replay, so every upload
+ * is on the GPU before the first staged record that could reference it reaches
+ * Q21. That is why §22 and §24 need no arranging: the dependent draw cannot
+ * come first, and it cannot slip to the next frame.
+ */
+static void q5_process_requests()
+{
+	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
+	if(  q5_ctl == Q5_CTL_NEXT_FRAME  ) { return; }   // §75, drained a frame late
+
+	q5_lock();
+	const int n = q5_n_req;
+	q5_unlock();
+	if(  n <= 0  ) { return; }
+
+	for(  int i = 0;  i < n;  i++  ) {
+		q5_req_t *q = &q5_req[i];
+		if(  q5_ctl == Q5_CTL_DROP_REQUEST  &&  (q->id % 13) == 5  ) { continue; }
+		const int passes = (q5_ctl == Q5_CTL_DUP_REQUEST  &&  (q->id % 11) == 3) ? 2 : 1;
+		gpu3_sprite_t *e = (q->entry >= 0  &&  q->entry < g_n_sprites) ? &g_sprites[q->entry] : NULL;
+		bool ok = q5_realize_page( q->page );
+		for(  int r = 0;  ok  &&  r < passes;  r++  ) {
+			q5_note( Q5_UPLOAD_R16_SUB );
+			q5_owner_uploads++;
+			ok = upload_r16_sub( g_atlas[q->page], q->x, q->y, q->w, q->h,
+			                     q->alias ? q->alias : q->bytes );
+		}
+		q5_req_processed++;
+		if(  !e  ) { continue; }
+		if(  !ok  ) { q5_set_state( e, GPU3_AT_FAILED ); q5_req_failed++; continue; }
+		// §24: the replay it was queued for against the replay that met it.
+		const long d = (long)q4b_replays - (long)q->epoch;
+		if(       d <= 0  ) { q5_same_frame_uploads++; }
+		else if(  d == 1  ) { q5_next_frame_uploads++; }
+		else                { q5_later_uploads++; }
+		if(  q5_ctl != Q5_CTL_NO_READY  &&  e->state != GPU3_AT_READY  ) {
+			q5_set_state( e, GPU3_AT_READY );
+			q5_ready_transitions++;
+		}
+	}
+
+	q5_lock();
+	/*
+	 * Anything queued while the uploads ran stays. The leftovers are SWAPPED to
+	 * the front rather than moved down: each slot owns its texel buffer, and a
+	 * memmove would overwrite - and so leak - the buffers of the slots it lands
+	 * on, then go on using a `cap` that no longer described them.
+	 */
+	const int rest = q5_n_req - n;
+	for(  int i = 0;  i < rest;  i++  ) {
+		const q5_req_t t = q5_req[i];
+		q5_req[i] = q5_req[n + i];
+		q5_req[n + i] = t;
+	}
+	q5_n_req = rest;
+	q5_unlock();
+}
+
+
 bool gpu3_sprite_resident(uint32 key)
 {
+	q5_note( Q5_RESIDENT );
 	// Under a control the answer is always "no", so the caller always brings
 	// real pixels along. Controls 10 and 11 both make bind() upload again, and
 	// a caller that had been told "resident" would arrive with a null pointer.
@@ -2952,6 +3456,7 @@ bool gpu3_sprite_resident(uint32 key)
 bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h, const PIXVAL *idx)
 {
 	if(  !g_dev  ) { return false; }
+	q5_note( Q5_BIND_SPRITE );
 
 	const uint32 real_key = mutate_key( key, player, night );
 
@@ -2991,8 +3496,84 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 		return true;
 	}
 
+	/*
+	 * §8/§9/§32. Lookup and claim are ONE critical section. Two workers missing
+	 * the same key used to be two entries, two rectangles and two uploads; now
+	 * the second finds the first's entry, whatever state it is in, and simply
+	 * references it. The section holds no GPU call - the deferred path is pure
+	 * CPU, and the owner's own upload happens after the unlock.
+	 */
+	q5_lock();
+	int q5_found = -1;
 	for(  int i = 0;  i < g_n_sprites;  i++  ) {
-		if(  g_sprites[i].key == real_key  ) {
+		if(  g_sprites[i].key == real_key  ) { q5_found = i; break; }
+	}
+	if(  q5_found >= 0
+	     &&  (g_sprites[q5_found].state == GPU3_AT_RESERVED
+	          ||  g_sprites[q5_found].state == GPU3_AT_PENDING_UPLOAD)  ) {
+		q5_coalesced_misses++;
+	}
+	if(  q5_found >= 0  &&  q5_ctl == Q5_CTL_NO_DEDUP  ) {
+		q5_found = -1;                      // §74: pretend nobody got there first
+		q5_dup_reservations++;
+	}
+	int  q5_claimed = -1;
+	bool q5_deferred = false;
+	if(  q5_found < 0  ) {
+		if(  g_n_sprites >= GPU3_MAX_SPRITES  ) { q5_unlock(); fail( "sprite cache full (%d)", GPU3_MAX_SPRITES ); return false; }
+		q5_claimed = g_n_sprites++;
+		gpu3_sprite_t *ns = &g_sprites[q5_claimed];
+		memset( ns, 0, sizeof(*ns) );
+		ns->key = real_key; ns->w = w; ns->h = h;
+		ns->up_player = player; ns->up_night = night; ns->up_blend = blend;
+		ns->state = GPU3_AT_MISSING; ns->req_id = -1;
+		q5_reservations++;
+		q5_sprites_plain++;
+		SDL_AddAtomicInt( &q5_sprites_atomic, 1 );
+		const bool owner = SDL_GetCurrentThreadID() == g_window_thread;
+		if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  !owner  &&  idx
+		     &&  g_cmd_path == GPU3_COMMANDS_UNIFIED
+		     &&  q5_ctl != Q5_CTL_WORKER_UPLOAD  ) {
+			q5_deferred = q5_defer_upload( ns, q5_claimed, w, h, idx );
+		}
+	}
+	q5_unlock();
+
+	if(  q5_claimed >= 0  ) {
+		gpu3_sprite_t *ns = &g_sprites[q5_claimed];
+		g_stats.cache_misses++;
+		q5_note( Q5_SPRITE_MISS );
+		if(  !q5_deferred  ) {
+			// The owner, the legacy path, or the control that puts the direct
+			// worker upload back: realise it now, outside the lock.
+			if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
+				if(  !atlas_place_and_upload( ns, w, h, idx )  ) { return false; }
+			}
+			else {
+				SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+				if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
+				if(  !upload_r16( t, w, h, idx )  ) { release_texture( t ); return false; }
+				ns->tex = t;
+				q5_set_state( ns, GPU3_AT_RESERVED );
+				q5_set_state( ns, GPU3_AT_READY );
+			}
+		}
+		if(  idx  ) {
+			for(  int i = 0;  i < w * h;  i++  ) {
+				const PIXVAL v = idx[i];
+				if(  v >= 0xFFE2  )                       { ns->n_absent++; }
+				else if(  v >= 0x8020  &&  v <= 0xFFE0  ) { ns->n_transparent++; }
+			}
+		}
+		g_cur_sprite = q5_claimed;
+		q5_note_bind( q5_bound_sprite, q5_claimed );
+		g_stats.sprite_textures_alive++;
+		g_stats.at_metadata_bytes = (long)(sizeof(gpu3_sprite_t) * (size_t)g_n_sprites);
+		return true;
+	}
+
+	for(  int i = q5_found;  i == q5_found;  i++  ) {
+		{
 			gpu3_sprite_t *s = &g_sprites[i];
 			// Control 11: throw the texture away because the night changed.
 			if(  g_control == GPU3_CTL_REUPLOAD_NIGHT  &&  s->up_night != night  ) {
@@ -3026,63 +3607,14 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 			if(  s->up_night  != night  )  { g_stats.reuse_night++; }
 			if(  s->up_blend  != blend  )  { g_stats.reuse_composition++; }
 			g_stats.cache_hits++;
+			q5_note( Q5_SPRITE_HIT );
 			g_cur_sprite = i;
+			q5_note_bind( q5_bound_sprite, i );
 			return true;
 		}
 	}
 
-	if(  g_n_sprites >= GPU3_MAX_SPRITES  ) { fail( "sprite cache full (%d)", GPU3_MAX_SPRITES ); return false; }
-	g_stats.cache_misses++;
-
-	// §19: refuse the SECOND sprite texture, so the failure lands with one real
-	// texture already resident and the teardown has to release it.
-	if(  g_control == GPU3_CTL_FAIL_TEXTURE  &&  g_n_sprites >= 1  ) {
-		fail( "control 21: sprite texture creation refused after the first one" );
-		return false;
-	}
-
-	gpu3_sprite_t *s = &g_sprites[g_n_sprites];
-	memset( s, 0, sizeof(*s) );
-	s->key = real_key; s->w = w; s->h = h;
-	s->up_player = player; s->up_night = night; s->up_blend = blend;
-
-	if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
-		if(  !atlas_place_and_upload( s, w, h, idx )  ) { return false; }
-
-		/*
-		 * Control 3: a new sprite re-uploads every entry that is already in the
-		 * page. The picture does not change - the data is the same - and the
-		 * cost is quadratic in the number of distinct sprites, which is the
-		 * shape of an atlas that "rebuilds" instead of appending.
-		 */
-		if(  g_control == GPU3_CTL_A_REUPLOAD_ALL  ) {
-			for(  int i = 0;  i < g_n_sprites;  i++  ) {
-				const gpu3_sprite_t *o = &g_sprites[i];
-				if(  o->tex == NULL  ) {
-					// the same bytes, written again, one region at a time
-					upload_r16_sub( g_atlas[o->page], o->ax, o->ay, o->w, o->h, idx );
-				}
-			}
-			g_stats.at_rebuilds++;
-		}
-	}
-	else {
-		SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-		if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
-		if(  !upload_r16( t, w, h, idx )  ) { release_texture( t ); return false; }
-		s->tex = t;
-	}
-
-	for(  int i = 0;  i < w * h;  i++  ) {
-		const PIXVAL v = idx[i];
-		if(  v >= 0xFFE2  )                      { s->n_absent++; }
-		else if(  v >= 0x8020  &&  v <= 0xFFE0  ) { s->n_transparent++; }
-	}
-	g_cur_sprite = g_n_sprites;
-	g_n_sprites++;
-	g_stats.sprite_textures_alive++;
-	g_stats.at_metadata_bytes = (long)(sizeof(gpu3_sprite_t) * (size_t)g_n_sprites);
-	return true;
+	return false;   // q5_found was valid, so the loop above always returned
 }
 
 
@@ -3326,9 +3858,25 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_sprite" );
 	if(  !g_in_frame  ) { return false; }
 	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
+	q5_note( Q5_DRAW_SPRITE );
+	// The whole point of the census: is the entry this draw will use the entry
+	// THIS thread bound, or one another thread bound in between?
+	const int q5_cur = q5_cur_sprite();
+	q5_check_draw( q5_bound_sprite, q5_cur, &q5_sprite_draw_checked, &q5_sprite_bind_steal );
+	if(  q5_cur >= 0  &&  q5_cur < g_n_sprites  &&  p->sprite_w > 0  &&  p->sprite_h > 0  ) {
+		const gpu3_sprite_t *e = &g_sprites[q5_cur];
+		q5_dim_checked++;
+		if(  e->w != p->sprite_w  ||  e->h != p->sprite_h  ) {
+			q5_dim_mismatch++;
+			if(  q5_dim_ex_want_w < 0  ) {
+				q5_dim_ex_want_w = p->sprite_w; q5_dim_ex_want_h = p->sprite_h;
+				q5_dim_ex_got_w  = e->w;        q5_dim_ex_got_h  = e->h;
+			}
+		}
+	}
 
 	{
-		const gpu3_sprite_t *cs = &g_sprites[g_cur_sprite];
+		const gpu3_sprite_t *cs = &g_sprites[q5_cur_sprite()];
 		if(       p->blend != 0        ) { cen_draw_blend++; }
 		else if(  cs->n_transparent > 0 ) { cen_draw_alpha++; }
 		else if(  cs->n_absent > 0      ) { cen_draw_holed++; }
@@ -3430,7 +3978,7 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	SDL_SetGPUViewport( rp, &vp );
 	SDL_Rect sc = { x0, y0, x1 - x0, y1 - y0 };
 	SDL_SetGPUScissor( rp, &sc );
-	bind_and_push( rp, g_sprites[g_cur_sprite].tex, g_scratch, params, sizeof(params) );
+	bind_and_push( rp, g_sprites[q5_cur_sprite()].tex, g_scratch, params, sizeof(params) );
 	SDL_DrawGPUPrimitives( rp, 3, 1, 0, 0 );
 
 	// Control 12: submit with the render pass still open.
@@ -3719,7 +4267,7 @@ static inline bool rects_overlap(const gpu3_sbi_t *a, Sint32 x, Sint32 y, Sint32
 
 static bool sprite_batch_add(const gpu3_draw_params_t *p)
 {
-	const gpu3_sprite_t *s = &g_sprites[g_cur_sprite];
+	const gpu3_sprite_t *s = &g_sprites[q5_cur_sprite()];
 	if(  s->tex != NULL  ) { fail( "atlas path reached a sprite that has its own texture" ); return false; }
 	if(  !g_sbatch_pipe  ) { fail( "draw with no sprite batch pipeline" ); return false; }
 
@@ -3846,6 +4394,7 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 		                        it, sizeof(*it) )  ) {
 			return false;
 		}
+		q4b_note_atlas_entry( q5_cur_sprite() );
 		g_stats.sb_logical++;
 		if(  reads  ) { g_stats.sb_bg_items++; }
 		return true;
@@ -4265,6 +4814,7 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 {
 	if(  !g_dev  ) { return false; }
 	if(  w <= 0  ||  h <= 0  ) { return false; }
+	q5_note( Q5_BIND_TEXT );
 
 	const int clip[4] = { clip_x0, clip_y0, clip_x1, clip_y1 };
 	const uint64 real_key = mutate_text_key( key, colour, x, y, clip );
@@ -4299,7 +4849,9 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 		if(  e->up_x != x  ||  e->up_y != y  ) { g_stats.tx_reuse_position++; }
 		if(  memcmp( e->up_clip, clip, sizeof(clip) ) != 0  ) { g_stats.tx_reuse_clip++; }
 		g_stats.tx_hits++;
+		q5_note( Q5_TEXT_HIT );
 		g_cur_text = hit;
+		q5_note_bind( q5_bound_text, hit );
 		return true;
 	}
 
@@ -4320,6 +4872,7 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 		 * the same three lines.
 		 */
 		gpu3_atlas_rect_t r;
+		q5_note( Q5_PLACE_COV );
 		if(  !gpu3_atlas_place( GPU3_ATLAS_COVERAGE, w, h, &r )  ) {
 			// A run bigger than a whole page will never fit one, so do not open a
 			// page for it. Without this the packer answered a 26-character string
@@ -4331,6 +4884,7 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 				fail( "coverage run %dx%d does not fit a %d page at all", w, h, g_cov_size );
 				return false;
 			}
+			q5_note( Q5_ADDPAGE_COV );
 			if(  !gpu3_atlas_add_page( GPU3_ATLAS_COVERAGE )  ) {
 				g_stats.tb_place_failures++;
 				fail( "coverage atlas full: %d pages of %d, run %dx%d does not fit",
@@ -4338,6 +4892,7 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 				return false;
 			}
 			const int page = gpu3_atlas_pages( GPU3_ATLAS_COVERAGE ) - 1;
+			q5_note( Q5_MAKE_R8 );
 			g_cov[page] = make_r8( g_cov_size, g_cov_size );
 			if(  !g_cov[page]  ) { fail( "coverage page %d: %s", page, SDL_GetError() ); return false; }
 			g_stats.tb_page_allocs++;
@@ -4353,6 +4908,7 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 			fail( "coverage placed on page %d, which has no texture", r.page );
 			return false;
 		}
+		q5_note( Q5_UPLOAD_R8_SUB );
 		if(  !upload_r8_sub( g_cov[r.page], r.x, r.y, w, h, coverage )  ) { return false; }
 		e->page = r.page; e->ax = r.x; e->ay = r.y;
 		g_stats.tb_entries++;
@@ -4372,7 +4928,11 @@ bool gpu3_bind_text(uint64 key, int w, int h, const uint8 *coverage,
 	e->key = real_key; e->w = w; e->h = h;
 	e->up_colour = colour; e->up_x = x; e->up_y = y;
 	memcpy( e->up_clip, clip, sizeof(clip) );
+	q5_note( Q5_TEXT_MISS );
 	g_cur_text = g_n_text;
+	q5_note_bind( q5_bound_text, g_n_text );
+	q5_text_plain++;
+	SDL_AddAtomicInt( &q5_text_atomic, 1 );
 	g_n_text++;
 	g_stats.tx_entries_created++;
 	g_stats.tx_entries_alive++;
@@ -4796,6 +5356,8 @@ bool gpu3_draw_text_run(const gpu3_text_params_t *p)
 		gpu3_flush_batch( GPU3_FLUSH_TEXT );
 	}
 	if(  g_cur_text < 0  ) { fail( "text draw with no coverage bound" ); return false; }
+	q5_note( Q5_DRAW_TEXT );
+	q5_check_draw( q5_bound_text, g_cur_text, &q5_text_draw_checked, &q5_text_bind_steal );
 
 	if(  g_text_path == GPU3_TEXT_BATCH  ) {
 		const Uint64 tt0 = SDL_GetTicksNS();
@@ -5490,6 +6052,13 @@ static void q4b_replay_all()
 	if(  q4b_replaying  ) { q4b_reentry_blocked++; return; }
 	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
 
+	/*
+	 * §19/§21. Everything the workers asked for becomes real HERE, before the
+	 * first staged record is handed to Q21. Nothing downstream has to check
+	 * whether an entry is ready, because by construction it is.
+	 */
+	q5_process_requests();
+
 	int n = 0;
 	bool live_worker = false;
 	for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
@@ -5645,6 +6214,18 @@ static void q4b_replay_all()
 					if(  q4b_seen[r->rec_id] < 255  ) { q4b_seen[r->rec_id]++; }
 				}
 				q4b_note_cover( r, ch->producer, (r->flags & GPU3_CF_READS) != 0 );
+				/*
+				 * §22. No draw may reach Q21 while the atlas rectangle it
+				 * samples is still only reserved. The objective is zero, and it
+				 * is zero because q5_process_requests ran a few lines above -
+				 * the counter exists so that a change which breaks that
+				 * ordering says so instead of drawing from a blank page.
+				 */
+				if(  r->kind == Q4B_SPRITE  &&  r->atlas_entry >= 0
+				     &&  r->atlas_entry < g_n_sprites
+				     &&  g_sprites[r->atlas_entry].state != GPU3_AT_READY  ) {
+					q5_cmds_before_ready++;
+				}
 				if(  q4b_syn_recording  &&  q4b_syn_n_ord < Q4B_SYN_MAX_ORD  ) {
 					q4b_syn_ord[q4b_syn_n_ord].prod = (Sint32)ch->producer;
 					q4b_syn_ord[q4b_syn_n_ord].seq  = ch->open_seq;
@@ -7232,6 +7813,66 @@ void gpu3_report_thread_ownership()
 		              q4b_sealed_live_worker, q4b_replays_with_live_worker,
 		              q4b_replays_with_inflight, q4b_inflight_peak );
 		dbg->message( "q4b_control", "reorder swaps actually performed=%ld", q4b_swaps_done );
+
+		/*
+		 * Q26 step 5 census. Which atlas a worker reaches, and what it does
+		 * there. A site with worker calls but no GPU call underneath is CPU
+		 * metadata and is a different problem from one that uploads.
+		 */
+		for(  int i = 0;  i < Q5_SITES;  i++  ) {
+			const int o = SDL_GetAtomicInt( &q5_calls[i][0] );
+			const int w = SDL_GetAtomicInt( &q5_calls[i][1] );
+			if(  o == 0  &&  w == 0  ) { continue; }
+			dbg->message( "q5_site", "%-24s owner=%d worker=%d%s",
+			              q5_site_name[i], o, w, w ? "   <== WORKER REACHABLE" : "" );
+		}
+		dbg->message( "q5_tables", "sprite entries plain=%ld atomic=%ld LOST=%ld |"
+		              " text entries plain=%ld atomic=%ld LOST=%ld",
+		              q5_sprites_plain, (long)SDL_GetAtomicInt( &q5_sprites_atomic ),
+		              (long)SDL_GetAtomicInt( &q5_sprites_atomic ) - q5_sprites_plain,
+		              q5_text_plain, (long)SDL_GetAtomicInt( &q5_text_atomic ),
+		              (long)SDL_GetAtomicInt( &q5_text_atomic ) - q5_text_plain );
+		dbg->message( "q5_dedup", "second producer found an entry still being"
+		              " prepared: %ld times", q5_coalesced_misses );
+		dbg->message( "q5_atlas", "reservations=%ld duplicate=%ld deferred_misses=%ld"
+		              " requests created=%ld processed=%ld failed=%ld high_water=%ld"
+		              " peak_bytes=%ld pending_at_exit=%d",
+		              q5_reservations, q5_dup_reservations, q5_deferred_misses,
+		              q5_req_created, q5_req_processed, q5_req_failed,
+		              q5_req_high_water, q5_req_peak_bytes, q5_n_req );
+		dbg->message( "q5_owner", "atlas uploads owner=%ld WORKER=%ld |"
+		              " gpu pages owner=%ld WORKER=%ld logical=%ld |"
+		              " READY=%ld illegal_transitions=%ld (%s->%s)",
+		              q5_owner_uploads, q5_worker_uploads,
+		              q5_pages_gpu_owner, q5_pages_gpu_worker, q5_pages_logical,
+		              q5_ready_transitions, q5_illegal_trans,
+		              q5_illegal_from >= 0 ? q5_state_name[q5_illegal_from] : "-",
+		              q5_illegal_to   >= 0 ? q5_state_name[q5_illegal_to]   : "-" );
+		dbg->message( "q5_timing", "same_frame=%ld next_frame=%ld later=%ld |"
+		              " commands_before_READY=%ld draws_skipped_pending=%ld |"
+		              " cold_forgotten=%ld",
+		              q5_same_frame_uploads, q5_next_frame_uploads, q5_later_uploads,
+		              q5_cmds_before_ready, q5_draws_skipped_pending, q5_cold_forgotten );
+		dbg->message( "q5_lock", "acquisitions=%ld contended=%d",
+		              q5_lock_acquisitions, SDL_GetAtomicInt( &q5_lock_contended ) );
+		for(  int a = 0;  a < GPU3_AT_STATES;  a++  ) {
+			for(  int b = 0;  b < GPU3_AT_STATES;  b++  ) {
+				if(  q5_trans[a][b]  ) {
+					dbg->message( "q5_trans", "%-14s -> %-14s %ld%s",
+					              q5_state_name[a], q5_state_name[b], q5_trans[a][b],
+					              q5_legal[a][b] ? "" : "   <== ILLEGAL" );
+				}
+			}
+		}
+		dbg->message( "q5_dims", "independent witness: draws checked=%ld"
+		              " entry_dimensions_WRONG=%ld example wanted=%dx%d got=%dx%d",
+		              q5_dim_checked, q5_dim_mismatch,
+		              q5_dim_ex_want_w, q5_dim_ex_want_h, q5_dim_ex_got_w, q5_dim_ex_got_h );
+		dbg->message( "q5_binding", "sprite draws checked=%ld STOLEN=%ld |"
+		              " text draws checked=%ld STOLEN=%ld | example wanted=%d got=%d",
+		              q5_sprite_draw_checked, q5_sprite_bind_steal,
+		              q5_text_draw_checked, q5_text_bind_steal,
+		              q5_steal_example_want, q5_steal_example_got );
 		dbg->message( "q4b_overlap", "armed=%d records_seen=%ld pixels_seen=%ld"
 		              " WORKER_vs_WORKER=%ld owner_vs_worker=%ld read_after_foreign=%ld"
 		              " frames_with_worker_overlap=%ld"
