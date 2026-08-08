@@ -129,7 +129,7 @@
 	GPU3_X(move_scroll_band,            UNSUPPORTED) \
 	GPU3_X(set_image_procs,             IMPLEMENTED) \
 	GPU3_X(draw_img_aligned,            IMPLEMENTED) \
-	GPU3_X(draw_img_aux,                UNSUPPORTED) \
+	GPU3_X(draw_img_aux,                IMPLEMENTED) \
 	GPU3_X(draw_rezoomed_img_blend,     UNSUPPORTED) \
 	GPU3_X(draw_rezoomed_img_alpha,     UNSUPPORTED) \
 	GPU3_X(draw_color_img,              IMPLEMENTED) \
@@ -917,6 +917,226 @@ static void q26_note_poly(int clip_num_v)
 	if(  q26_poly_last_thread >= 0  &&  q26_poly_last_thread != slot  ) { q26_poly_cross_thread++; }
 	q26_poly_last_thread = slot;
 }
+
+
+/* ======================================================================= */
+/* Q27: draw_img_aux                                                       */
+/* ======================================================================= */
+
+/*
+ * §5 said to rebuild the contract from the code rather than from the Q25
+ * summary, and the code says something the summary had backwards.
+ *
+ * The summary called draw_img_aux "a very thin wrapper equivalent to the
+ * existing sprite/colour image path". In simgraph16 the wrapper runs the OTHER
+ * way round: simgraph16_draw_color_img resolves the player number, rezooms if
+ * the image is stale, recodes if that player's copy is missing, and then, for
+ * the whole ordinary case, CALLS simgraph16_draw_img_aux (simgraph16.cc:2760)
+ * and returns. draw_img_aux is the primitive; draw_color_img is the thing that
+ * prepares its arguments and falls back to a slow loop when it cannot.
+ *
+ * Three consequences, none of which are guessable from the signature:
+ *
+ *  - `daynight` is UNUSED in draw_img_aux - the parameter is commented out in
+ *    the definition (simgraph16.cc:2412). It draws images[n].data[player],
+ *    which is the copy recoded against rgbmap_day_night. So draw_img_aux always
+ *    means "day/night applied", whatever the caller passed. The GPU equivalent
+ *    is recoded=1, which gpu3_draw_color_img derives from
+ *    `daynight || night_shift == 0`. Passing the caller's flag through would
+ *    therefore draw the wrong table at night, and forcing `true` is not a
+ *    convenience - it is the contract. NC-27-daynight puts the flag back.
+ *
+ *  - the player number is resolved the same way in both
+ *    (recode_flags & FLAG_HAS_PLAYER_COLOR) * player_nr, and
+ *    gpu3_draw_color_img already does exactly that at line 2375, so nothing
+ *    needs doing here.
+ *
+ *  - `dirty` selects which mark_rect_dirty variant runs. GPU3 redraws the whole
+ *    frame and has no dirty rectangles, so it is inert here, as it already is
+ *    in gpu3_draw_color_img.
+ *
+ * What is left over is genuinely nothing: normalise daynight to true and hand
+ * the call to the path Q16b-Q26 already validated. §11 asked to prefer reuse
+ * over a new shader, atlas, batch or command type, and §45 asked to prefer
+ * normalising at the producer over a new record kind. Both are satisfied by a
+ * delegation, so Q27 adds no record kind, no shader and no staging system - the
+ * call becomes an ordinary sprite record and inherits Q26 ownership whole.
+ *
+ * The two things draw_img_aux can do that this path cannot are counted, not
+ * approximated (§54): polygon clipping is Q28 and non-neutral zoom needs a
+ * rezoomed source GPU3 does not build.
+ */
+
+/*
+ * §15 asked that the entry be bound to the right producer, and the first
+ * version of this got the producer wrong.
+ *
+ * q26_thread_slot() registers threads first-come-first-served and, once more
+ * than Q26_MAX_THREADS of them have ever asked, returns Q26_MAX_THREADS-1 to
+ * everybody. A real t12 run does exactly that - the witness recorded 3 127 453
+ * arrivals from a foreign thread on slot 15 - so the per-slot counters raced
+ * and, worse, q27_in[] would have been one flag shared by several producers.
+ * That is the shared mutable state §42 forbids, reached by accident through a
+ * helper that looked per-thread.
+ *
+ * The identity used instead is the one Q26 already validated and which cannot
+ * alias: the owner is the window thread, and every worker is its clip_num,
+ * which simview hands out as the band index and which already indexes the clip
+ * rect and the decode buffer. q4b_slot() in gpu3_renderer.cc separates the
+ * owner the same way, for the same reason.
+ */
+#define Q27_SLOTS      (MAX_THREADS + 1)
+#define Q27_OWNER_SLOT MAX_THREADS
+#ifdef MULTI_THREAD
+#	define Q27_SLOT() ( gpu3_is_owner() ? Q27_OWNER_SLOT : gpu3_clip_slot( clip_num ) )
+#else
+#	define Q27_SLOT() 0
+#endif
+#define Q27_SIGS  64
+#define Q27_IMGS  4096
+
+enum q27_ctl_t {
+	Q27_CTL_NONE = 0,
+	Q27_CTL_OFF,            ///< §65 the call goes back to being a no-op
+	Q27_CTL_WRONG_IMAGE,    ///< §66 draw the neighbouring image id
+	Q27_CTL_DROP,           ///< §67 skip one Q27 draw in N
+	Q27_CTL_DUP,            ///< §68 draw one Q27 draw in N twice, displaced
+	Q27_CTL_OPAQUE,         ///< §69 decode transparent runs as opaque
+	Q27_CTL_PASS_DAYNIGHT,  ///< §70 forward the caller's flag instead of true
+	Q27_CTL_WRONG_PLAYER,   ///< §71 draw with player+1
+	Q27_CTL_WRONG_ZOOM      ///< §72 build the cache key at another zoom
+};
+static q27_ctl_t q27_ctl = Q27_CTL_NONE;
+static int  q27_ctl_every = 16;      ///< the N of drop/dup
+static bool q27_enabled = true;      ///< §65: the implementation itself
+static bool q27_census = false;      ///< the per-signature tables
+static bool q27_poly_draw = false;   ///< draw poly-clipped calls unclipped
+
+/*
+ * §42 forbids a new shared mutable global that workers can touch, and §48
+ * forbids a lock on a path this hot, so every counter below is per producer and
+ * summed once, on the owner, at exit. Padding to a cache line because three
+ * million calls a run across twelve threads is exactly the shape that turns
+ * false sharing into a measurable number.
+ */
+struct q27_sig_t {
+	uint64 key;
+	long   calls;
+	long   first_frame, last_frame;
+};
+
+struct q27_img_ent_t {
+	sint32 id;
+	long   calls;
+	uint32 sigs;      ///< which signature slots referenced it
+	sint16 w, h;
+};
+
+MSVC_ALIGN(64) struct q27_slot_t {
+	long calls;            ///< every arrival, before any classification
+	long supported;        ///< handed to the GPU path
+	long unsupported;      ///< a semantic this subset does not implement
+	long gpu_draws;        ///< §7: reached gpu3_draw_sprite through Q27
+	long delegated;        ///< calls made into gpu3_draw_color_img
+	long bad_id, empty;    ///< the two the software renderer also drops
+	long invisible;        ///< outside the clip rect
+	long poly;             ///< §17 polygon clipping was active
+	long zoom_other;       ///< §21 non-neutral zoom
+	long player_nz;        ///< player_nr != 0 on an image that has player colour
+	long daynight_false;   ///< the caller passed false - the flag trunk ignores
+	long dropped, duped;   ///< the two destructive controls, as witnesses
+	long this_frame, max_per_frame, frame_of;
+	long frames;
+	/*
+	 * §39. q26_thread_slot() hands out slots first-come-first-served, so the
+	 * index says nothing about who the thread is - assuming slot 0, or the top
+	 * slot, is the owner would be reading a coincidence. It is asked once, on
+	 * the thread itself: 0 unknown, 1 owner, 2 worker.
+	 */
+	uint8 who;
+	q27_sig_t     sig[Q27_SIGS];
+	q27_img_ent_t img[Q27_IMGS];
+	long sig_overflow, img_overflow;
+	long sig_noted;        ///< arrivals that reached the signature table
+	long sig_skipped_off;  ///< arrivals that found the census switched off
+	SDL_ThreadID tid;      ///< the first thread seen on this slot
+	long tid_foreign;      ///< arrivals from a DIFFERENT thread on the same slot
+} GCC_ALIGN(64);
+
+#define Q27_MAX_PAIRS 8
+struct q27_pair_t { char name[24]; int ax, ay, bx, by, w, h; };
+static q27_pair_t q27_pair[Q27_MAX_PAIRS];
+static int  q27_n_pairs = 0;
+static long q27_pair_cmp[Q27_MAX_PAIRS];
+static long q27_pair_diff[Q27_MAX_PAIRS];
+static long q27_calls_at_capture = 0;   ///< §34: Q27 calls inside the captured frame
+static bool q27_scene_on = false;
+
+static q27_slot_t q27_s[Q27_SLOTS];
+static bool q27_in[Q27_SLOTS];        ///< §7 attribution: inside a Q27 delegation
+static uint8 q27_poly_depth[Q27_SLOTS];
+
+/*
+ * §17. GPU3 has no polygon clipping - add_poly_clip is UNSUPPORTED and always
+ * has been - so there is no number_of_clips to read. The state trunk keeps per
+ * clip_num is mirrored here for one purpose only: to answer how many real
+ * draw_img_aux calls would have taken trunk's display_img_pc branch, which is
+ * the size of the Q28 handoff (§93). It never changes what is drawn.
+ */
+static void q27_note_poly_set(int slot, uint8 v)
+{
+	// Indexed by CLIP SLOT, not by thread slot: trunk keeps number_of_clips in
+	// CR, which is per clip_num, and a producer draws with the clip_num it was
+	// handed. Reading it through q26_thread_slot() would have been a different
+	// array with a coincidentally similar range - the §24 aliasing mistake that
+	// cost step 2 a silent race - so both ends of this use gpu3_clip_slot.
+	if(  (unsigned)slot < (unsigned)Q27_SLOTS  ) { q27_poly_depth[slot] = v; }
+}
+
+
+static inline uint64 q27_key(uint8 img_flags, sint8 player_nr, bool daynight, bool poly)
+{
+	// §59: one signature, all four arguments, so a combination cannot be lost by
+	// being counted in two separate tables.
+	return ((uint64)(uint8)player_nr)
+	     | ((uint64)(daynight ? 1 : 0) <<  8)
+	     | ((uint64)(poly     ? 1 : 0) <<  9)
+	     | ((uint64)img_flags          << 12)
+	     | ((uint64)zoom_factor        << 20);
+}
+
+
+static void q27_note_sig(q27_slot_t &q, uint64 key, image_id n, sint16 w, sint16 h)
+{
+	if(  !q27_census  ) { q.sig_skipped_off++; return; }
+	q.sig_noted++;
+	int si = -1;
+	for(  int i = 0;  i < Q27_SIGS;  i++  ) {
+		if(  q.sig[i].calls  &&  q.sig[i].key == key  ) { si = i; break; }
+		if(  q.sig[i].calls == 0  ) {
+			q.sig[i].key = key; q.sig[i].first_frame = gpu3_frame_no;
+			si = i; break;
+		}
+	}
+	if(  si < 0  ) { q.sig_overflow++; return; }
+	q.sig[si].calls++;
+	q.sig[si].last_frame = gpu3_frame_no;
+
+	uint32 h32 = (uint32)q25_hash( (uint64)n );
+	for(  int k = 0;  k < 32;  k++  ) {
+		q27_img_ent_t &e = q.img[ (h32 + k) & (Q27_IMGS - 1) ];
+		if(  e.calls  &&  e.id == (sint32)n  ) {
+			e.calls++; e.sigs |= 1u << (si & 31); return;
+		}
+		if(  e.calls == 0  ) {
+			e.id = (sint32)n; e.calls = 1; e.sigs = 1u << (si & 31);
+			e.w = w; e.h = h;
+			return;
+		}
+	}
+	q.img_overflow++;
+}
+
 
 
 
@@ -1749,6 +1969,29 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 
 	cb_silent = getenv( "SIMUTRANS_GPU3_SILENT_CALLBACKS" ) != NULL;
 	q25_census = getenv( "SIMUTRANS_Q25_CENSUS" ) != NULL;
+	q27_census = getenv( "SIMUTRANS_Q27_CENSUS" ) != NULL;
+	q27_poly_draw = getenv( "SIMUTRANS_Q27_POLY_DRAW" ) != NULL;
+	if(  const char *e = getenv( "SIMUTRANS_Q27_EVERY" )  ) {
+		q27_ctl_every = atoi( e );
+		if(  q27_ctl_every < 1  ) { q27_ctl_every = 1; }
+	}
+	if(  const char *c = getenv( "SIMUTRANS_Q27_CTL" )  ) {
+		if(       strcmp( c, "off" )           == 0  ) { q27_ctl = Q27_CTL_OFF; q27_enabled = false; }
+		else if(  strcmp( c, "wrong_image" )   == 0  ) { q27_ctl = Q27_CTL_WRONG_IMAGE; }
+		else if(  strcmp( c, "drop" )          == 0  ) { q27_ctl = Q27_CTL_DROP; }
+		else if(  strcmp( c, "dup" )           == 0  ) { q27_ctl = Q27_CTL_DUP; }
+		else if(  strcmp( c, "opaque" )        == 0  ) { q27_ctl = Q27_CTL_OPAQUE; }
+		else if(  strcmp( c, "pass_daynight" ) == 0  ) { q27_ctl = Q27_CTL_PASS_DAYNIGHT; }
+		else if(  strcmp( c, "wrong_player" )  == 0  ) { q27_ctl = Q27_CTL_WRONG_PLAYER; }
+		else if(  strcmp( c, "wrong_zoom" )    == 0  ) { q27_ctl = Q27_CTL_WRONG_ZOOM; }
+		else {
+			dbg->error( "gpu3", "SIMUTRANS_Q27_CTL=%s is not a known control", c );
+			return false;
+		}
+		dbg->message( "q27", "negative control %s active (every=%d) - this run is"
+		              " deliberately wrong and its output is not a result",
+		              c, q27_ctl_every );
+	}
 	// Q26. Diagnostics off by default; §36 wants a run with them off to prove
 	// the instrument is not what makes the race disappear.
 	q26_diag = getenv( "SIMUTRANS_Q26_DIAG" ) != NULL;
@@ -2419,6 +2662,30 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
 		decodes++;
 		const bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
+		/*
+		 * NC-27-opaque (§69). TRANSPARENT is not an argument of draw_img_aux -
+		 * it is FLAG_HAS_TRANSPARENT_COLOR on the image - and GPU3 never reads
+		 * that flag: transparency is carried by the texel index and resolved in
+		 * the shader. So the only honest way to break transparency without the
+		 * shader change §86 forbids is to break the texels, here, after the
+		 * decode. It corrupts the cache entry for every later user of the image
+		 * too, which is fine in a run whose whole purpose is to be wrong.
+		 */
+		if(  ok  &&  q27_ctl == Q27_CTL_OPAQUE  ) {
+			/*
+			 * The q27_in gate that used to guard this made the control INERT and
+			 * it read as a pass: the decode only happens on a cache MISS, and by
+			 * the time an aux draw asks for the transparent sprite the
+			 * equivalence row has already made it resident through
+			 * draw_color_img, so the corruption was never reached. The gate is
+			 * gone. Every decode in the run is corrupted, which is acceptable in
+			 * a run that exists to be wrong, and it is the only way the texels
+			 * the aux draws sample are actually the corrupted ones.
+			 */
+			for(  int i = 0;  i < w * h;  i++  ) {
+				if(  rect[i] >= 0x8020  &&  rect[i] <= 0xFFE0  ) { rect[i] = 0x0020; }
+			}
+		}
 		if(  q26_diag  ) { SDL_AddAtomicInt( &q26_decode_active, -1 ); }
 		if(  !ok  ) {
 			decode_failures++;
@@ -2451,7 +2718,20 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 		clip_rejects++;
 	}
 
-	if(  gpu3_draw_sprite( &p )  ) { sprites_drawn++; }
+	if(  gpu3_draw_sprite( &p )  ) {
+		sprites_drawn++;
+		/*
+		 * §7. The callback counter says draw_img_aux was CALLED; this says the
+		 * call reached the GPU. They are different claims and the brief refuses
+		 * to accept the first as evidence for the second, so the witness is
+		 * taken here, at the last statement before the record is staged, and
+		 * not at the entry point.
+		 */
+		const int q27_sl = Q27_SLOT();
+		if(  (unsigned)q27_sl < (unsigned)Q27_SLOTS  &&  q27_in[q27_sl]  ) {
+			q27_s[q27_sl].gpu_draws++;
+		}
+	}
 }
 
 
@@ -3231,15 +3511,93 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
 	}
 }
 /*
- * Q25. Still a no-op - §32 says renderer semantics change by nothing in this
- * phase - but no longer an anonymous one. The parameters the real game arrives
- * with are what decides how big Q26 is, so they are counted here and nowhere
- * else, because this is the only place they all pass through.
+ * Q27. No longer a no-op. The reasoning for the delegation, and for forcing
+ * daynight, is on the Q27 block near the top of the file.
  */
 static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_img_aux );
 	Q26_SCOPE( CB_draw_img_aux );
+
+	const int q27_sl = Q27_SLOT();
+	q27_slot_t &q = q27_s[ (unsigned)q27_sl < (unsigned)Q27_SLOTS ? q27_sl : 0 ];
+	q.calls++;
+	{
+		const SDL_ThreadID me = SDL_GetCurrentThreadID();
+		if(  q.tid == 0  ) { q.tid = me; }
+		else if(  q.tid != me  ) { q.tid_foreign++; }
+	}
+	if(  q.who == 0  ) { q.who = gpu3_is_owner() ? 1 : 2; }
+	if(  gpu3_frame_no != q.frame_of  ) {
+		if(  q.this_frame > q.max_per_frame  ) { q.max_per_frame = q.this_frame; }
+		q.this_frame = 0; q.frame_of = gpu3_frame_no; q.frames++;
+	}
+	q.this_frame++;
+
+	const bool q27_poly = q27_poly_depth[ gpu3_clip_slot( clip_num ) ] != 0;
+	if(  q27_poly  ) { q.poly++; }
+	if(  zoom_factor != ZOOM_NEUTRAL  ) { q.zoom_other++; }
+	if(  !daynight  ) { q.daynight_false++; }
+
+	if(  n >= anz_images  ||  images == NULL  ||  images[n].base_data == NULL  ) {
+		q.bad_id++;
+	}
+	else {
+		const gimd *aim = &images[n];
+		if(  aim->h <= 0  ) { q.empty++; }
+		else {
+			if(  player_nr != 0  &&  (aim->flags & FLAG_HAS_PLAYER_COLOR)  ) { q.player_nz++; }
+			q27_note_sig( q, q27_key( aim->flags, player_nr, daynight, q27_poly ),
+			              n, aim->w, aim->h );
+
+			/*
+			 * §9/§54. Two semantics this subset does not implement. Neither is
+			 * approximated: polygon clipping is Q28 and would need trunk's
+			 * display_img_pc geometry, and a non-neutral zoom needs a rezoomed
+			 * source GPU3 never builds - drawing the unzoomed texels would be
+			 * the silent wrong output §54 puts last.
+			 */
+			bool unsupported = false;
+			if(  zoom_factor != ZOOM_NEUTRAL  ) { unsupported = true; }
+			if(  q27_poly  &&  !q27_poly_draw  ) { unsupported = true; }
+
+			if(  unsupported  ) {
+				q.unsupported++;
+			}
+			else if(  q27_enabled  ) {
+				q.supported++;
+				sint8 q27_player = player_nr;
+				image_id q27_n = n;
+				bool q27_dn = true;      // the contract, not a convenience
+				if(  q27_ctl == Q27_CTL_PASS_DAYNIGHT  ) { q27_dn = daynight; }
+				if(  q27_ctl == Q27_CTL_WRONG_PLAYER  ) { q27_player = (sint8)((player_nr + 1) & 7); }
+				if(  q27_ctl == Q27_CTL_WRONG_IMAGE  &&  n + 1 < anz_images
+				     &&  images[n + 1].base_data  &&  images[n + 1].h > 0  ) {
+					q27_n = (image_id)(n + 1);
+				}
+				const bool q27_skip = (q27_ctl == Q27_CTL_DROP)
+				                      &&  ((q.supported % q27_ctl_every) == 0);
+				if(  q27_skip  ) { q.dropped++; }
+				else {
+					const bool q27_outer = !q27_in[ (unsigned)q27_sl < (unsigned)Q27_SLOTS ? q27_sl : 0 ];
+					if(  q27_outer  ) { q27_in[q27_sl] = true; }
+					q.delegated++;
+					gpu3_draw_color_img( q27_n, xp, yp, q27_player, q27_dn, dirty  CLIP_NUM_PAR );
+					if(  q27_ctl == Q27_CTL_DUP  &&  (q.supported % q27_ctl_every) == 0  ) {
+						// Displaced on purpose: a second draw of an opaque
+						// sprite onto its own pixels is invisible, and an
+						// invisible mutation is the inert control §78 refuses
+						// to score.
+						q.duped++;
+						q.delegated++;
+						gpu3_draw_color_img( q27_n, xp + 3, yp + 3, q27_player, q27_dn, dirty  CLIP_NUM_PAR );
+					}
+					if(  q27_outer  ) { q27_in[q27_sl] = false; }
+				}
+			}
+		}
+	}
+
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_img_aux, __builtin_return_address( 0 ) );
 
@@ -4095,12 +4453,12 @@ static bool gpu3_take_screenshot(const scr_rect &, const char *)
 }
 
 #ifdef MULTI_THREAD
-static void gpu3_add_poly_clip(int, int, int, int, int  CLIP_NUM_DEF) { note( CB_add_poly_clip ); q26_note_poly( clip_num ); }
-static void gpu3_clear_all_poly_clip(const sint8 clip_num) { note( CB_clear_all_poly_clip ); q26_note_poly( clip_num ); }
+static void gpu3_add_poly_clip(int, int, int, int, int  CLIP_NUM_DEF) { note( CB_add_poly_clip ); q26_note_poly( clip_num ); q27_note_poly_set( gpu3_clip_slot( clip_num ), 1 ); }
+static void gpu3_clear_all_poly_clip(const sint8 clip_num) { note( CB_clear_all_poly_clip ); q26_note_poly( clip_num ); q27_note_poly_set( gpu3_clip_slot( clip_num ), 0 ); }
 static void gpu3_activate_ribi_clip(int  CLIP_NUM_DEF) { note( CB_activate_ribi_clip ); q26_note_poly( clip_num ); }
 #else
-static void gpu3_add_poly_clip(int, int, int, int, int) { note( CB_add_poly_clip ); }
-static void gpu3_clear_all_poly_clip() { note( CB_clear_all_poly_clip ); }
+static void gpu3_add_poly_clip(int, int, int, int, int) { note( CB_add_poly_clip ); q27_note_poly_set( 0, 1 ); }
+static void gpu3_clear_all_poly_clip() { note( CB_clear_all_poly_clip ); q27_note_poly_set( 0, 0 ); }
 static void gpu3_activate_ribi_clip(int) { note( CB_activate_ribi_clip ); }
 #endif
 
@@ -4318,6 +4676,156 @@ static void gpu3_report()
 	dbg->message( "gpu3_report", "callbacks total=%d implemented=%d minimal=%d unsupported=%d"
 	              " unsupported_reached=%d silenced=%d",
 	              CB_COUNT, n_impl, n_min, n_unsup, n_unsup_hit, (int)cb_silent );
+
+	/* ------------------------------------------------------------------ */
+	/* Q27: draw_img_aux                                                  */
+	/* ------------------------------------------------------------------ */
+	{
+		long calls = 0, sup = 0, unsup = 0, gpud = 0, deleg = 0, badid = 0, empty = 0;
+		long poly = 0, zoomo = 0, plnz = 0, dnf = 0, dropped = 0, duped = 0;
+		long maxpf = 0, frames = 0, sigov = 0, imgov = 0;
+		long noted = 0, skipped_off = 0;
+		long owner_calls = 0, worker_calls = 0;
+		int  slots_used = 0;
+		for(  int i = 0;  i < Q27_SLOTS;  i++  ) {
+			const q27_slot_t &q = q27_s[i];
+			if(  q.calls == 0  ) { continue; }
+			slots_used++;
+			calls += q.calls; sup += q.supported; unsup += q.unsupported;
+			gpud += q.gpu_draws; deleg += q.delegated;
+			badid += q.bad_id; empty += q.empty; poly += q.poly;
+			zoomo += q.zoom_other; plnz += q.player_nz; dnf += q.daynight_false;
+			dropped += q.dropped; duped += q.duped;
+			sigov += q.sig_overflow; imgov += q.img_overflow;
+			noted += q.sig_noted; skipped_off += q.sig_skipped_off;
+			if(  q.max_per_frame > maxpf  ) { maxpf = q.max_per_frame; }
+			if(  q.frames > frames  ) { frames = q.frames; }
+			if(  q.who == 1  ) { owner_calls += q.calls; }
+			else               { worker_calls += q.calls; }
+		}
+		dbg->message( "q27", "calls=%ld owner=%ld workers=%ld producer_slots=%d"
+		              " frames=%ld max_per_frame=%ld",
+		              calls, owner_calls, worker_calls, slots_used, frames, maxpf );
+		for(  int i = 0;  i < Q27_SLOTS;  i++  ) {
+			const q27_slot_t &q = q27_s[i];
+			if(  q.calls == 0  ) { continue; }
+			dbg->message( "q27_slot", "slot=%-2d %-6s calls=%-9ld noted=%-9ld"
+			              " supported=%-9ld gpu=%-9ld tid=%llu FOREIGN=%ld%s",
+			              i, q.who == 1 ? "owner" : "worker", q.calls, q.sig_noted,
+			              q.supported, q.gpu_draws, (unsigned long long)q.tid,
+			              q.tid_foreign, q.tid_foreign ? "   <== SHARED SLOT" : "" );
+		}
+		dbg->message( "q27", "supported=%ld unsupported=%ld delegated=%ld"
+		              " GPU_DRAWS=%ld bad_id=%ld empty=%ld",
+		              sup, unsup, deleg, gpud, badid, empty );
+		dbg->message( "q27", "poly_clip_active=%ld zoom_non_neutral=%ld"
+		              " player_nonzero=%ld daynight_false=%ld | dropped=%ld duped=%ld",
+		              poly, zoomo, plnz, dnf, dropped, duped );
+		if(  calls  ) {
+			dbg->message( "q27", "coverage supported/total = %ld/%ld = %.4f%%",
+			              sup, calls, 100.0 * (double)sup / (double)calls );
+		}
+
+		if(  q27_census  ) {
+			// Merge the per-producer signature tables. They are per producer so
+			// that the hot path needs no lock (§48); the merge is here, on the
+			// owner, at exit, where a lock would cost nothing and is not needed
+			// either because every worker has long since stopped.
+			q27_sig_t m[Q27_SIGS];
+			long mthreads[Q27_SIGS];
+			memset( m, 0, sizeof(m) );
+			memset( mthreads, 0, sizeof(mthreads) );
+			int nm = 0;
+			for(  int i = 0;  i < Q27_SLOTS;  i++  ) {
+				for(  int j = 0;  j < Q27_SIGS;  j++  ) {
+					const q27_sig_t &sg = q27_s[i].sig[j];
+					if(  !sg.calls  ) { continue; }
+					int f = -1;
+					for(  int k = 0;  k < nm;  k++  ) { if(  m[k].key == sg.key  ) { f = k; break; } }
+					if(  f < 0  &&  nm < Q27_SIGS  ) {
+						f = nm++;
+						m[f] = sg; mthreads[f] = 1;
+						continue;
+					}
+					if(  f < 0  ) { continue; }
+					m[f].calls += sg.calls;
+					mthreads[f]++;
+					if(  sg.first_frame < m[f].first_frame  ) { m[f].first_frame = sg.first_frame; }
+					if(  sg.last_frame  > m[f].last_frame   ) { m[f].last_frame  = sg.last_frame; }
+				}
+			}
+			for(  int a = 0;  a < nm;  a++  ) {
+				for(  int b = a + 1;  b < nm;  b++  ) {
+					if(  m[b].calls > m[a].calls  ) {
+						const q27_sig_t t = m[a]; m[a] = m[b]; m[b] = t;
+						const long tt = mthreads[a]; mthreads[a] = mthreads[b]; mthreads[b] = tt;
+					}
+				}
+			}
+			for(  int k = 0;  k < nm;  k++  ) {
+				const uint64 key = m[k].key;
+				const uint8 fl = (uint8)((key >> 12) & 0xFF);
+				char fs[32];
+				snprintf( fs, sizeof(fs), "%s%s%s%s",
+				          (fl & FLAG_HAS_PLAYER_COLOR) ? "P" : "-",
+				          (fl & FLAG_HAS_TRANSPARENT_COLOR) ? "T" : "-",
+				          (fl & FLAG_ZOOMABLE) ? "Z" : "-",
+				          (fl & 0xF8) ? "?" : "-" );
+				dbg->message( "q27_sig", "flags=%s(0x%02x) player=%d daynight=%d poly=%d"
+				              " zoom=%d | calls=%ld threads=%ld frames=%ld..%ld",
+				              fs, fl, (int)(sint8)(key & 0xFF),
+				              (int)((key >> 8) & 1), (int)((key >> 9) & 1),
+				              (int)((key >> 20) & 0xFF),
+				              m[k].calls, mthreads[k], m[k].first_frame, m[k].last_frame );
+			}
+			long sigsum = 0;
+			for(  int k = 0;  k < nm;  k++  ) { sigsum += m[k].calls; }
+			dbg->message( "q27_sig", "signatures=%d overflow=%ld | reconcile:"
+			              " noted=%ld census_off=%ld sum_of_signatures=%ld"
+			              " arrivals-badid-empty=%ld %s",
+			              nm, sigov, noted, skipped_off, sigsum,
+			              calls - badid - empty,
+			              sigsum == calls - badid - empty ? "OK" : "<== MISMATCH" );
+
+			// Unique images and the top of the distribution (§8/§60/§61).
+			static q27_img_ent_t mi[Q27_IMGS * 2];
+			memset( mi, 0, sizeof(mi) );
+			long uniq = 0;
+			for(  int i = 0;  i < Q27_SLOTS;  i++  ) {
+				for(  int j = 0;  j < Q27_IMGS;  j++  ) {
+					const q27_img_ent_t &e = q27_s[i].img[j];
+					if(  !e.calls  ) { continue; }
+					uint32 h = q25_hash( (uint64)e.id ) & (Q27_IMGS * 2 - 1);
+					for(  int k = 0;  k < 64;  k++  ) {
+						q27_img_ent_t &d = mi[(h + k) & (Q27_IMGS * 2 - 1)];
+						if(  d.calls  &&  d.id == e.id  ) { d.calls += e.calls; d.sigs |= e.sigs; break; }
+						if(  d.calls == 0  ) { d = e; uniq++; break; }
+					}
+				}
+			}
+			int top[16]; int nt = 0;
+			for(  int j = 0;  j < Q27_IMGS * 2;  j++  ) {
+				if(  !mi[j].calls  ) { continue; }
+				if(  nt < 16  ) { top[nt++] = j; }
+				else {
+					int worst = 0;
+					for(  int k = 1;  k < nt;  k++  ) { if(  mi[top[k]].calls < mi[top[worst]].calls  ) { worst = k; } }
+					if(  mi[j].calls > mi[top[worst]].calls  ) { top[worst] = j; }
+				}
+			}
+			for(  int a = 0;  a < nt;  a++  ) {
+				for(  int b = a + 1;  b < nt;  b++  ) {
+					if(  mi[top[b]].calls > mi[top[a]].calls  ) { const int t = top[a]; top[a] = top[b]; top[b] = t; }
+				}
+			}
+			for(  int k = 0;  k < nt;  k++  ) {
+				const q27_img_ent_t &e = mi[top[k]];
+				dbg->message( "q27_img", "#%-2d image=%-6d %3dx%-3d calls=%ld sigs=0x%x",
+				              k + 1, (int)e.id, (int)e.w, (int)e.h, e.calls, e.sigs );
+			}
+			dbg->message( "q27_img", "unique_images=%ld overflow=%ld", uniq, imgov );
+		}
+	}
 
 	/* ------------------------------------------------------------------ */
 	/* Q25: the census                                                    */
@@ -5008,6 +5516,184 @@ static void gpu3_q19_sprite_block(int sw, int sh, int count)
  * pictures differ only where the phase says they should, the difference is the
  * dependency structure and not the content.
  */
+/*
+ * Q27 §29-§34. The controlled scene for draw_img_aux.
+ *
+ * Everything here is drawn through `gfx->`, so the SAME function builds the
+ * software reference and the two GPU captures. That is the whole point of §32:
+ * region A and region B could share a GPU bug and still agree, so the
+ * independent side of the comparison is a different renderer drawing the same
+ * calls, not a second opinion from the same one.
+ *
+ * The images are Q19's four - ground, station, a vehicle that really carries
+ * player-colour indices, and the sprite with the most special-transparency
+ * texels in the pak. §64 is why they are these and not squares this file drew:
+ * a test for an argument is only valid if the output depends on the argument,
+ * and a synthetic block of colour depends on none of them.
+ */
+static void gpu3_q27_block(int sw, int sh)
+{
+	if(  q19_n_img <= 0  ) { return; }
+	const PIXVAL bg = gfx->palette_lookup( COL_BLUE );
+	const PIXVAL c1 = gfx->palette_lookup( COL_RED );
+	const PIXVAL c2 = gfx->palette_lookup( COL_YELLOW );
+	const PIXVAL c3 = gfx->palette_lookup( COL_GREEN );
+
+	q27_n_pairs = 0;
+
+	/*
+	 * §31. Each image twice: once through draw_color_img, once through
+	 * draw_img_aux, same arguments, same frame, 200 pixels apart. Both sit on an
+	 * identical solid rectangle, which is what makes §62 real - a transparent
+	 * texel has to show the blue underneath, and if transparency were dropped
+	 * the two regions would still MATCH each other but both would be wrong, so
+	 * the software comparison is what catches that one.
+	 */
+	for(  int k = 0;  k < q19_n_img  &&  k < Q27_MAX_PAIRS;  k++  ) {
+		const image_id im = q19_img[k];
+		const scr_rect off = gfx->get_image_offset( im );
+		if(  off.w <= 0  ||  off.h <= 0  ) { continue; }
+		const int ax = 40 + k * 170, ay = 60;
+		const int bx = 40 + k * 170, by = 260;
+		if(  ax + off.x + off.w > sw  ||  by + off.y + off.h > sh  ) { continue; }
+
+		gfx->draw_rect_clipped( ax + off.x - 4, ay + off.y - 4, off.w + 8, off.h + 8, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( bx + off.x - 4, by + off.y - 4, off.w + 8, off.h + 8, bg, false  CLIP_NUM_DEFAULT );
+
+		gfx->draw_color_img( im, ax, ay, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux(   im, bx, by, 0, true, false  CLIP_NUM_DEFAULT );
+
+		q27_pair_t &pr = q27_pair[q27_n_pairs++];
+		snprintf( pr.name, sizeof(pr.name), "equiv_img%d", k );
+		pr.ax = ax + off.x; pr.ay = ay + off.y;
+		pr.bx = bx + off.x; pr.by = by + off.y;
+		pr.w  = off.w;      pr.h  = off.h;
+	}
+
+	/*
+	 * §29. A primitive, an aux draw over it, a primitive over that, an aux draw
+	 * over that. Deliberately overlapping: with disjoint rectangles any order
+	 * produces the same picture, and an ordering test whose result cannot depend
+	 * on the order is the inert control §78 refuses to score.
+	 */
+	{
+		const image_id im = q19_img[0];
+		const int oy = 470;
+		gfx->draw_rect_clipped(  40, oy,      120, 70, c1, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( im,   60, oy + 10, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped(  80, oy + 20,  60, 40, c2, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( im,  100, oy + 6,  0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( 110, oy + 30,  30, 20, c3, false  CLIP_NUM_DEFAULT );
+	}
+
+	/*
+	 * §30. The same shape against the sprite path instead of the primitives: if
+	 * Q27 records went into a different stream, or were replayed at a different
+	 * point of the merge, this is where the two would stop interleaving.
+	 */
+	{
+		const image_id ia = q19_img[0];
+		const image_id ib = q19_img[q19_n_img > 1 ? 1 : 0];
+		const int oy = 470, ox = 340;
+		gfx->draw_rect_clipped( ox - 10, oy - 10, 200, 100, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_color_img( ia, ox,      oy,      0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux(   ib, ox + 20, oy + 8,  0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_color_img( ia, ox + 40, oy + 16, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux(   ib, ox + 60, oy + 24, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	/*
+	 * §22/§23. player_nr on an image that really has player-colour texels. The
+	 * real workload only ever passes 0, so this is not part of the supported
+	 * subset being claimed - it is here so that §71's control has somewhere to
+	 * land, and so that the report can say whether the argument is carried
+	 * rather than guessing from the code.
+	 */
+	if(  q19_n_img > 2  ) {
+		const image_id iv = q19_img[2];
+		const scr_rect vo = gfx->get_image_offset( iv );
+		const int ay = 610, by = 700;
+		gfx->draw_rect_clipped( 30, ay - 6, 320, 80, bg, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( 30, by - 6, 320, 80, bg, false  CLIP_NUM_DEFAULT );
+		for(  int pl = 0;  pl < 3;  pl++  ) {
+			const int x = 40 + pl * 100;
+			gfx->draw_color_img( iv, x, ay, (sint8)pl, true, false  CLIP_NUM_DEFAULT );
+			gfx->draw_img_aux(   iv, x, by, (sint8)pl, true, false  CLIP_NUM_DEFAULT );
+			if(  q27_n_pairs < Q27_MAX_PAIRS  &&  vo.w > 0  &&  vo.h > 0  ) {
+				q27_pair_t &pp = q27_pair[q27_n_pairs++];
+				snprintf( pp.name, sizeof(pp.name), "player%d", pl );
+				pp.ax = x + vo.x; pp.ay = ay + vo.y;
+				pp.bx = x + vo.x; pp.by = by + vo.y;
+				pp.w  = vo.w;     pp.h  = vo.h;
+			}
+		}
+	}
+
+	/*
+	 * §19/§62. The transparent sprite over three different backgrounds. If the
+	 * special-transparency indices were resolved as ordinary colour, all three
+	 * would come out the same; because they are resolved against what is behind
+	 * them, all three differ, and the software capture says which is right.
+	 */
+	if(  q19_n_img > 3  ) {
+		const image_id it = q19_img[3];
+		const int oy = 610;
+		gfx->draw_rect_clipped( 420, oy - 6, 90, 90, c1, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( 520, oy - 6, 90, 90, c2, false  CLIP_NUM_DEFAULT );
+		gfx->draw_rect_clipped( 620, oy - 6, 90, 90, c3, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( it, 430, oy, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( it, 530, oy, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( it, 630, oy, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	/*
+	 * §19/§24/§70. The claim this whole implementation rests on, drawn.
+	 *
+	 * simgraph16_draw_img_aux does not use its `daynight` argument - the
+	 * parameter is commented out in the definition - because it always draws
+	 * images[n].data[player], the copy recoded against rgbmap_day_night. So two
+	 * aux draws of one image, one passing true and one passing false, must come
+	 * out IDENTICAL. GPU3 has no recoded copy and derives the table from the
+	 * flag, which is why Q27 forces it to true; forward the caller's flag
+	 * instead and at night the two stop matching.
+	 *
+	 * At night level 0 this pair is a tautology - both tables are the day
+	 * table - so it is only evidence when the run sets a night level, which is
+	 * what §64 means by an argument test that depends on the argument.
+	 */
+	{
+		const image_id im = q19_img[0];
+		const scr_rect o = gfx->get_image_offset( im );
+		const int y = 370, x1 = 40, x2 = 200;
+		if(  o.w > 0  &&  o.h > 0  &&  q27_n_pairs < Q27_MAX_PAIRS  ) {
+			gfx->draw_rect_clipped( x1 + o.x - 4, y + o.y - 4, o.w + 8, o.h + 8, bg, false  CLIP_NUM_DEFAULT );
+			gfx->draw_rect_clipped( x2 + o.x - 4, y + o.y - 4, o.w + 8, o.h + 8, bg, false  CLIP_NUM_DEFAULT );
+			gfx->draw_img_aux( im, x1, y, 0, true,  false  CLIP_NUM_DEFAULT );
+			gfx->draw_img_aux( im, x2, y, 0, false, false  CLIP_NUM_DEFAULT );
+			q27_pair_t &dp = q27_pair[q27_n_pairs++];
+			snprintf( dp.name, sizeof(dp.name), "daynight" );
+			dp.ax = x1 + o.x; dp.ay = y + o.y;
+			dp.bx = x2 + o.x; dp.by = y + o.y;
+			dp.w  = o.w;      dp.h  = o.h;
+		}
+	}
+
+	/*
+	 * §16. Rectangular clipping, which IS in the supported subset - the clip
+	 * comes from Q26's per-thread state and the sprite shader already applies
+	 * it. One draw crossing each edge of a small clip rectangle.
+	 */
+	{
+		const image_id im = q19_img[0];
+		const int cx = 760, cy = 60;
+		gfx->set_clip_rect( cx, cy, 120, 120  CLIP_NUM_DEFAULT, false );
+		gfx->draw_img_aux( im, cx - 20, cy - 20, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_img_aux( im, cx + 60, cy + 60, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+	}
+}
+
+
 static void gpu3_q21_block(int sw, int sh, int count, int mode)
 {
 	if(  q19_n_img <= 0  ) { return; }
@@ -5802,6 +6488,42 @@ static void gpu3_write_capture(const PIXVAL *fb, int w, int h, const char *dir, 
  * 30x21 with a 22,22 offset, so a 100x30 box anchored at the draw point
  * contains exactly one generation and nothing of its neighbour.
  */
+/*
+ * §31. The equivalence oracle, and the reason it is a PAIR and not a hash.
+ *
+ * Comparing a Q27 capture against a stored hash only says "the picture changed
+ * since last time". What §31 asks is narrower and much stronger: draw the same
+ * image, with the same arguments, through the known-good path and through
+ * draw_img_aux, in two places in the SAME frame, and require the two rectangles
+ * to be identical pixel for pixel. One frame, one palette, one atlas, one
+ * scheduler - everything that could differ between two runs is held constant by
+ * construction, so a difference can only come from the path under test.
+ *
+ * §32 is why this is not the whole answer: both regions go through GPU3 and
+ * could share a bug. The software capture of the same scene is the independent
+ * side, and it is compared separately, outside the process.
+ */
+static void q27_compare_pairs(const PIXVAL *fb, int w, int h)
+{
+	for(  int i = 0;  i < q27_n_pairs;  i++  ) {
+		const q27_pair_t &p = q27_pair[i];
+		long cmp = 0, diff = 0;
+		for(  int y = 0;  y < p.h;  y++  ) {
+			const int ay = p.ay + y, by = p.by + y;
+			if(  ay < 0  ||  ay >= h  ||  by < 0  ||  by >= h  ) { continue; }
+			for(  int x = 0;  x < p.w;  x++  ) {
+				const int ax = p.ax + x, bx = p.bx + x;
+				if(  ax < 0  ||  ax >= w  ||  bx < 0  ||  bx >= w  ) { continue; }
+				cmp++;
+				if(  fb[(size_t)ay * w + ax] != fb[(size_t)by * w + bx]  ) { diff++; }
+			}
+		}
+		q27_pair_cmp[i] = cmp;
+		q27_pair_diff[i] = diff;
+	}
+}
+
+
 struct q4a1_region_t { const char *name; int x, y, w, h; };
 static const q4a1_region_t q4a1_region[] = {
 	{ "multiA_day",     555, 195, 100, 30 },   // gpu3_q21_block: 560,200 - day
@@ -5838,14 +6560,36 @@ static uint64 q4a1_region_hash(const PIXVAL *fb, int w, int h, const q4a1_region
 static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
                                         const char *dir, const char *tag, long frame)
 {
+	q27_compare_pairs( fb, w, h );
 	uint64 full = 1469598103934665603ULL;
 	for(  size_t i = 0;  i < (size_t)w * h;  i++  ) {
 		full ^= (uint8)(fb[i] & 0xFF);  full *= 1099511628211ULL;
 		full ^= (uint8)(fb[i] >> 8);    full *= 1099511628211ULL;
 	}
 
+	long q27_cmp_total = 0;
+	for(  int i = 0;  i < q27_n_pairs;  i++  ) { q27_cmp_total += q27_pair_cmp[i]; }
+
 	const char *verdict = "ORACLE_VALID";
-	if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ||  q4a1_compared_pixels <= 0  ) {
+	if(  q27_scene_on  ) {
+		/*
+		 * §34, asked of the comparison this scene actually performs. The thing
+		 * that must have happened is a draw_img_aux call inside the frame that
+		 * was CAPTURED - counting over the whole run would not do, because the
+		 * menus draw before the scene does and a run whose scene never executed
+		 * would still show a positive total.
+		 */
+		if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ) {
+			verdict = "ORACLE_INVALID";
+		}
+		else if(  q27_n_pairs <= 0  ||  q27_cmp_total <= 0  ) {
+			verdict = "ORACLE_INVALID";
+		}
+		else if(  q27_calls_at_capture <= 0  ) {
+			verdict = "SCENE_NOT_EXERCISED";
+		}
+	}
+	else if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ||  q4a1_compared_pixels <= 0  ) {
 		verdict = "ORACLE_INVALID";
 	}
 	else if(  q4a_tr_prev_frame <= 0  ) {
@@ -5873,6 +6617,12 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 			fprintf( f, "region %s %016llx\n", q4a1_region[i].name,
 			         (unsigned long long)q4a1_region_hash( fb, w, h, q4a1_region[i] ) );
 		}
+		fprintf( f, "q27_calls_captured_frame %ld\nq27_pairs %d\nq27_compared_pixels %ld\n",
+		         q27_calls_at_capture, q27_n_pairs, q27_cmp_total );
+		for(  int i = 0;  i < q27_n_pairs;  i++  ) {
+			fprintf( f, "q27_pair %s compared %ld diff %ld\n",
+			         q27_pair[i].name, q27_pair_cmp[i], q27_pair_diff[i] );
+		}
 		fclose( f );
 	}
 
@@ -5885,6 +6635,16 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 	for(  int i = 0;  i < Q4A1_REGIONS;  i++  ) {
 		dbg->message( "q4a1_region", "%-16s %016llx", q4a1_region[i].name,
 		              (unsigned long long)q4a1_region_hash( fb, w, h, q4a1_region[i] ) );
+	}
+	if(  q27_scene_on  ) {
+		dbg->message( "q27_oracle", "calls_in_captured_frame=%ld pairs=%d",
+		              q27_calls_at_capture, q27_n_pairs );
+		for(  int i = 0;  i < q27_n_pairs;  i++  ) {
+			dbg->message( "q27_pair", "%-16s compared=%-7ld diff=%-7ld %s",
+			              q27_pair[i].name, q27_pair_cmp[i], q27_pair_diff[i],
+			              q27_pair_cmp[i] <= 0 ? "NOT COMPARED"
+			                                   : (q27_pair_diff[i] ? "<== DIFFERS" : "identical") );
+		}
 	}
 }
 
@@ -6311,6 +7071,10 @@ int gpu3_scene_main()
 	// chosen for what the CONVERSION could get wrong rather than for what the
 	// engine happens to draw.
 	const bool q23_synth = q18 != NULL  &&  strcmp( q18, "synthetic" ) == 0;
+	// Q27 §33. The draw_img_aux scene, alone on the screen so nothing else can
+	// account for a difference.
+	const bool q27_scene = q18 != NULL  &&  strcmp( q18, "q27" ) == 0;
+	q27_scene_on = q27_scene;
 	const long q21_count = (e = getenv( "SIMUTRANS_Q21_COMMANDS" )) && *e ? atol( e ) : 100;
 	int q21_mode = 4;
 	if(  (e = getenv( "SIMUTRANS_Q21_MODE" )) != NULL  &&  *e  ) {
@@ -6614,6 +7378,17 @@ int gpu3_scene_main()
 		if(  q23_synth  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q23_synthetic_block( screen.w, screen.h );
+		}
+		if(  q27_scene  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			// §34: the calls this frame, taken as a before/after difference so
+			// that what is recorded is the captured frame and not the run.
+			long q27_before = 0;
+			for(  int i = 0;  i < Q27_SLOTS;  i++  ) { q27_before += q27_s[i].calls; }
+			gpu3_q27_block( screen.w, screen.h );
+			long q27_after = 0;
+			for(  int i = 0;  i < Q27_SLOTS;  i++  ) { q27_after += q27_s[i].calls; }
+			if(  f == cap_frame  ) { q27_calls_at_capture = q27_after - q27_before; }
 		}
 		q24_frame = f;
 		if(  q21_inter  ) {
