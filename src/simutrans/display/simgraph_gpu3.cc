@@ -80,6 +80,11 @@
 /// there; a rectangular texture has to say something, and this is what it says.
 #define GPU3_ABSENT 0xFFFFu
 
+// Q30.1 instrumentation. Both renderers include the same witness so the two
+// logs can be diffed line for line; the side name keeps them in separate files.
+#define Q31_SIDE "gpu3"
+#include "q31_witness.h"
+
 
 /* ======================================================================= */
 /* the callback ledger                                                     */
@@ -3033,6 +3038,39 @@ static void gpu3_set_image_procs(bool is_global)
  * The sprite texture is the SAME in both cases. That is what makes the cache
  * key (image, zoom) and nothing else, and it is the claim §14 asks to measure.
  */
+/*
+ * Q30.1 §10. Instrumentation. Every sprite whose surviving geometry covers a
+ * witness pixel, in the order the producer emits them, with the source texel
+ * and the run it came from. Called from all three sprite paths in this file so
+ * that "no candidate writer" is a finding rather than a gap.
+ */
+static void q31_note_sprite(const char *site, const gpu3_draw_params_t &p,
+                            image_id n, const gimd *im, scr_coord_val xp, scr_coord_val yp,
+                            int q28_sl)
+{
+	if(  !q31_on( gpu3_frame_no )  ) { return; }
+	// §13-C. The polygon this producer had in force, as three numbers, so that
+	// "GPU3 clipped differently" can be checked instead of assumed.
+	const q28_state_t &ps = q28_st[ q28_slot_of( q28_sl ) ];
+	int ribimask = 0;
+	for(  int i = 0;  i < ps.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) { ribimask |= ps.clip_ribi[i]; }
+	for(  int wi = 0;  wi < q31_np;  wi++  ) {
+		const int px = q31_wx[wi], py = q31_wy[wi];
+		if(  px >= p.org_x  &&  px < p.org_x + p.sprite_w
+		     &&  py >= p.org_y  &&  py < p.org_y + p.sprite_h
+		     &&  px >= p.clip_x0  &&  px < p.clip_x1
+		     &&  py >= p.clip_y0  &&  py < p.clip_y1  ) {
+			q31_note( site, px, py, (long)n, xp, yp,
+			          p.org_x, p.org_y, p.sprite_w, p.sprite_h,
+			          im->flags, p.player, p.daynight, p.recoded, p.blend, p.alpha_mask,
+			          p.clip_x0, p.clip_y0, p.clip_x1, p.clip_y1,
+			          ps.number_of_clips, ps.active_ribi, ribimask,
+			          im->base_data, im->len, -1, -1 );
+		}
+	}
+}
+
+
 static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_val yp,
                                 const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF)
 {
@@ -3161,6 +3199,8 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 	if(  x < CLIP.rect.x  ||  y < CLIP.rect.y  ||  x + w > CLIP.rect.xx  ||  y + h > CLIP.rect.yy  ) {
 		clip_rejects++;
 	}
+
+	q31_note_sprite( "color_img", p, n, im, xp, yp, Q28_SLOT() );
 
 	if(  gpu3_draw_sprite( &p )  ) {
 		sprites_drawn++;
@@ -4641,6 +4681,8 @@ static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id a
 	p.clip_x1 = CLIP.rect.xx; p.clip_y1 = CLIP.rect.yy;
 	p.background = clear_colour;
 
+	q31_note_sprite( "alpha", p, n, im, xp, yp, Q28_SLOT() );
+
 	const int sl = Q29_SLOT();
 	if(  (unsigned)sl < (unsigned)Q29_SLOTS  ) { q29_s[sl].drawn_alpha++; }
 	q29_emit( p, q29_poly_in_force( sl ), sl  CLIP_NUM_PAR );
@@ -4722,6 +4764,8 @@ static void gpu3_draw_rezoomed_img_blend_real(const image_id n, scr_coord_val xp
 	if(  q29_ctl == Q29_CTL_FORCE_OPAQUE  ) { p.blend = 0; p.outline_src = 0; }
 	if(  q29_ctl == Q29_CTL_NO_OUTLINE    ) { p.outline_src = 0; }
 	if(  q29_ctl == Q29_CTL_WRONG_FACTOR  &&  p.blend > 0  ) { p.blend = (p.blend % 3) + 1; }
+
+	q31_note_sprite( "blend", p, n, im, xp, yp, Q28_SLOT() );
 
 	const int sl = Q29_SLOT();
 	if(  (unsigned)sl < (unsigned)Q29_SLOTS  ) { q29_s[sl].drawn_blend++; }
@@ -8845,6 +8889,10 @@ static long q30_now_bd()  { long v = 0; for(  int i = 0;  i < Q29_SLOTS;  i++  )
 
 static void q30_frame_boundary(long closed_frame)
 {
+	// Q30.1. The witness is parsed here and nowhere else: this is the owner,
+	// between frames, and the workers must never race to open the log.
+	q31_setup();
+
 	if(  q30_cap_at == -2  ) {
 		const char *e = getenv( "SIMUTRANS_Q30_CAPTURE" );
 		q30_cap_at = (e && *e) ? atol( e ) : -1;
