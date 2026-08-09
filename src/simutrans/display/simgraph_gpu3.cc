@@ -1292,7 +1292,8 @@ enum q28_ctl_t {
 	Q28_CTL_DROP_EDGE,     ///< §79 refuse the last ray of a multi-ray state
 	Q28_CTL_DUP_EDGE,      ///< §80 add every ray twice
 	Q28_CTL_CLIP_ALL,      ///< §84 ignore the ribi selection, clip with every ray
-	Q28_CTL_STALE          ///< §81 use the frame's first state for every draw
+	Q28_CTL_STALE,         ///< §81 use the frame's first state for every draw
+	Q28_CTL_NO_PC_ENTRY    ///< Q30.1 §45 draw_color_img ignores the polygon again
 };
 static q28_ctl_t q28_ctl = Q28_CTL_NONE;
 
@@ -1933,6 +1934,7 @@ static void            gpu3_draw_img_aux               (const image_id, scr_coor
 static void            gpu3_draw_rezoomed_img_blend    (const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE);
 static void            gpu3_draw_rezoomed_img_alpha    (const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE);
 static void            gpu3_draw_color_img             (const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF);
+static void            gpu3_draw_color_img_pc          (const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF);
 static void            gpu3_draw_base_img              (const image_id, scr_coord_val, scr_coord_val, const sint8, const bool, const bool  CLIP_NUM_DEF_NOUSE);
 static void            gpu3_draw_base_img_blend        (const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE);
 static void            gpu3_draw_base_img_alpha        (const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, bool  CLIP_NUM_DEF_NOUSE);
@@ -2045,7 +2047,7 @@ simgraph_t g_simgraph_gpu3 = {
 	/*.draw_img_aux                =*/ gpu3_draw_img_aux,
 	/*.draw_rezoomed_img_blend     =*/ gpu3_draw_rezoomed_img_blend,
 	/*.draw_rezoomed_img_alpha     =*/ gpu3_draw_rezoomed_img_alpha,
-	/*.draw_color_img              =*/ gpu3_draw_color_img,
+	/*.draw_color_img              =*/ gpu3_draw_color_img_pc,
 	/*.draw_base_img               =*/ gpu3_draw_base_img,
 	/*.draw_base_img_blend         =*/ gpu3_draw_base_img_blend,
 	/*.draw_base_img_alpha         =*/ gpu3_draw_base_img_alpha,
@@ -2367,6 +2369,7 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 		else if(  strcmp( c, "dup_edge" )     == 0  ) { q28_ctl = Q28_CTL_DUP_EDGE; }
 		else if(  strcmp( c, "clip_all" )     == 0  ) { q28_ctl = Q28_CTL_CLIP_ALL; }
 		else if(  strcmp( c, "stale" )        == 0  ) { q28_ctl = Q28_CTL_STALE; }
+		else if(  strcmp( c, "no_pc_entry" )  == 0  ) { q28_ctl = Q28_CTL_NO_PC_ENTRY; }
 		else {
 			dbg->error( "gpu3", "SIMUTRANS_Q28_CTL=%s is not a known control", c );
 			return false;
@@ -3003,7 +3006,7 @@ static void gpu3_set_image_procs(bool is_global)
 	note( CB_set_image_procs );
 	if(  is_global  ) {
 		g_simgraph_gpu3.draw_normal = gpu3_draw_img_aux;
-		g_simgraph_gpu3.draw_color  = gpu3_draw_color_img;
+		g_simgraph_gpu3.draw_color  = gpu3_draw_color_img_pc;
 		g_simgraph_gpu3.draw_blend  = gpu3_draw_rezoomed_img_blend;
 		g_simgraph_gpu3.draw_alpha  = gpu3_draw_rezoomed_img_alpha;
 		g_simgraph_gpu3.current_tile_raster_width = g_simgraph_gpu3.tile_raster_width;
@@ -3216,6 +3219,96 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 			q27_s[q27_sl].gpu_draws++;
 		}
 	}
+}
+
+
+/*
+ * Q30.1. trunk's draw_color_img is NOT a leaf, and this renderer's was.
+ *
+ * simgraph16_draw_color_img (simgraph16.cc:2745) resolves the player number and
+ * then calls simgraph16_draw_img_aux, which routes through display_img_pc
+ * whenever CR.number_of_clips > 0. Its second branch - the one a night shift
+ * forces when the cached copy may not be used - reaches display_img_pc<colored>
+ * or <daytime> directly. Either way the POLYGON IS APPLIED.
+ *
+ * Q28 gave this renderer the row split, and gave it to draw_img_aux only. The
+ * table's draw_color_img slot kept pointing at the leaf that stages the sprite,
+ * so a sprite entering through it was drawn against the rectangle alone with
+ * the polygon simply ignored. That is not a rare path: an object needs
+ * draw_color_img exactly when it has player colours, so pedestrians, road
+ * vehicles and trains all arrive this way, while the ground tile whose edge
+ * should cut them is drawn by draw_img_aux and WAS clipped. The visible result
+ * was the 89 pixels Q30 could not name - the slivers of a moving object that
+ * overhang a tile edge, which trunk removes and this renderer drew.
+ *
+ * The split below is the one draw_img_aux performs, on the same state, read on
+ * the same producer at draw time. Nothing downstream learns that polygon
+ * clipping exists: what leaves here is ordinary sprite draws with a narrowed
+ * rectangle, which is why this needs no record field, no shader and no second
+ * code path in the renderer.
+ */
+static void gpu3_draw_color_img_pc(const image_id n, scr_coord_val xp, scr_coord_val yp,
+                                   const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF)
+{
+	const int sl = Q28_SLOT();
+	const q28_state_t &cur = q28_st[ q28_slot_of( sl ) ];
+
+	// "Active" is not "present", exactly as in draw_img_aux: a ray whose ribi
+	// the current activation does not select clips nothing.
+	bool active = false;
+	for(  int i = 0;  i < cur.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+		if(  cur.clip_ribi[i] & (cur.active_ribi & 15)  ) { active = true; break; }
+	}
+	if(  q28_ctl == Q28_CTL_CLIP_ALL  &&  cur.number_of_clips > 0  ) { active = true; }
+
+	// Q30.1 §45. The defect this entry point exists to close, put back exactly:
+	// the polygon is read, found to be in force, and then not applied. It is the
+	// only control that must reproduce a KNOWN frame - the pre-fix capture - and
+	// not merely change one.
+	if(  q28_ctl == Q28_CTL_NO_PC_ENTRY  ) {
+		gpu3_draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
+		return;
+	}
+
+	if(  !active  ||  q28_ctl == Q28_CTL_OFF  ||  n >= anz_images  ||  images == NULL
+	     ||  images[n].base_data == NULL  ||  images[n].h <= 0  ) {
+		gpu3_draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
+		return;
+	}
+
+	const gimd *im = &images[n];
+	q28_s[sl].draws_clipped++;
+	// NC-28-stale reaches this path too, or the control would only be testing
+	// half of the polygon clipping once this entry point has one.
+	if(  q28_ctl == Q28_CTL_STALE  &&  !q28_frozen_set[sl]  ) {
+		q28_frozen[sl] = cur;
+		q28_frozen_set[sl] = true;
+	}
+	const q28_state_t &use = (q28_ctl == Q28_CTL_STALE  &&  q28_frozen_set[sl])
+	                         ? q28_frozen[sl] : cur;
+
+	const uint32 sig_before = q28_signature( use );
+	q28_s[sl].produced_sig++;
+	const clip_dimension saved = CLIP.rect;
+	int emitted = 0;
+	q28_walk_rows( use, sl, im->y + yp, im->h, saved,
+	               [&](int rx0, int ry0, int rx1, int ry1) {
+		CLIP.rect.x  = max( saved.x,  (scr_coord_val)rx0 );
+		CLIP.rect.y  = max( saved.y,  (scr_coord_val)ry0 );
+		CLIP.rect.xx = min( saved.xx, (scr_coord_val)rx1 );
+		CLIP.rect.yy = min( saved.yy, (scr_coord_val)ry1 );
+		CLIP.rect.w  = max( 0, CLIP.rect.xx - CLIP.rect.x );
+		CLIP.rect.h  = max( 0, CLIP.rect.yy - CLIP.rect.y );
+		if(  CLIP.rect.w > 0  &&  CLIP.rect.h > 0  ) {
+			gpu3_draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
+			emitted++;
+		}
+	} );
+	CLIP.rect = saved;
+	if(  emitted == 0  ) { q28_s[sl].draws_fully_removed++; }
+	if(  q28_signature( q28_st[ q28_slot_of( sl ) ] ) != sig_before  ) { q28_s[sl].wrong_state++; }
+	q28_s[sl].replayed_sig++;
+	q28_note_state( sig_before );
 }
 
 
