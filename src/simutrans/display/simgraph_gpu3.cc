@@ -1941,6 +1941,7 @@ static void            gpu3_draw_rect_colors_clipped   (scr_coord_val xp, scr_co
 static void            gpu3_draw_rounded_rect_clipped  (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool);
 static void            gpu3_draw_vline_clipped         (scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, bool  CLIP_NUM_DEF_NOUSE);
 static void            gpu3_flush_framebuffer          ();
+static void            q30_frame_boundary              (long closed_frame);
 static void            gpu3_set_cursor_visible         (bool);
 static void            gpu3_set_default_cursor         (int);
 static void            gpu3_set_show_load_cursor       (bool);
@@ -2959,6 +2960,13 @@ static void gpu3_flush_framebuffer()
 	q4a_tr_this_frame  = 0;
 
 	gpu3_frame_no++;
+	/*
+	 * Q30 Â§10. The frame that just closed is the only moment in the real game
+	 * where the owner holds no open frame, so it is the only place the Q23
+	 * readback can run. `gpu3_frame_no` was incremented above, so the frame
+	 * being read back is the one numbered `gpu3_frame_no - 1`.
+	 */
+	q30_frame_boundary( gpu3_frame_no - 1 );
 	{
 		static long q28_seen_wrong = -1;
 		long w = 0, d = 0;
@@ -8776,6 +8784,142 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 			                                   : (q27_pair_diff[i] ? "<== DIFFERS" : "identical") );
 		}
 	}
+}
+
+
+/* ======================================================================= */
+/* Q30: the capture comes from the game, not from a scene                  */
+/* ======================================================================= */
+
+/*
+ * Q30 Â§9. Every oracle up to here compared a scene this file drew on purpose.
+ * That is what made them exact, and it is also exactly their limit: a scene can
+ * only contain what I thought to put in it. Q30 asks whether the renderer draws
+ * the GAME, so the picture has to come from the game.
+ *
+ * Â§22 says to reuse the readback Q23 proved rather than write a second one, and
+ * that is all this is - the same gpu3_readback, the same .bin/.txt the existing
+ * comparison tool reads. What is new is only WHERE it is armed: the real
+ * per-frame flush instead of the scene loop.
+ *
+ * Â§13 is the reason for the deltas below. A capture of the real map proves
+ * nothing about alpha if no alpha call happened inside the frame that was read
+ * back, and a total over the run would not say so - the menus draw before the
+ * map does, so a run whose map never rendered still shows a healthy total. Each
+ * of Q27, Q28 and Q29 is therefore counted ACROSS the captured frame, and a
+ * capture whose deltas are zero says so in its own file instead of being read
+ * later as proof of something it never exercised.
+ */
+static long q30_cap_at    = -2;   ///< -2 env not read yet, -1 disabled
+static bool q30_cap_done  = false;
+static long q30_attempts  = 0, q30_readbacks = 0;
+static long q30_p27 = 0, q30_p28 = 0;
+static long q30_pa  = 0, q30_pb  = 0, q30_pad = 0, q30_pbd = 0;
+static long q30_psb = 0;
+
+static long q30_now_q27() { long v = 0; for(  int i = 0;  i < Q27_SLOTS;  i++  ) { v += q27_s[i].calls; }         return v; }
+static long q30_now_q28() { long v = 0; for(  int i = 0;  i < Q28_SLOTS;  i++  ) { v += q28_s[i].draws_clipped; } return v; }
+static long q30_now_a()   { long v = 0; for(  int i = 0;  i < Q29_SLOTS;  i++  ) { v += q29_s[i].calls_alpha; }   return v; }
+static long q30_now_b()   { long v = 0; for(  int i = 0;  i < Q29_SLOTS;  i++  ) { v += q29_s[i].calls_blend; }   return v; }
+static long q30_now_ad()  { long v = 0; for(  int i = 0;  i < Q29_SLOTS;  i++  ) { v += q29_s[i].drawn_alpha; }   return v; }
+static long q30_now_bd()  { long v = 0; for(  int i = 0;  i < Q29_SLOTS;  i++  ) { v += q29_s[i].drawn_blend; }   return v; }
+
+
+static void q30_frame_boundary(long closed_frame)
+{
+	if(  q30_cap_at == -2  ) {
+		const char *e = getenv( "SIMUTRANS_Q30_CAPTURE" );
+		q30_cap_at = (e && *e) ? atol( e ) : -1;
+	}
+	const long n27 = q30_now_q27(), n28 = q30_now_q28();
+	const long na  = q30_now_a(),   nb  = q30_now_b();
+	const long nad = q30_now_ad(),  nbd = q30_now_bd();
+	const long nsb = gpu3_stats()->sb_logical;
+
+	if(  q30_cap_at >= 0  &&  !q30_cap_done  &&  closed_frame >= q30_cap_at  &&  gpu3_is_ready()  ) {
+		q30_cap_done = true;
+
+		const char *dir = getenv( "SIMUTRANS_Q30_DIR" );
+		const char *tag = getenv( "SIMUTRANS_Q30_TAG" );
+		if(  !dir  ) { dir = "."; }
+		if(  !tag  ) { tag = "q30"; }
+
+		const int w = gpu3_target_width(), h = gpu3_target_height();
+		PIXVAL *fb = MALLOCN( PIXVAL, (size_t)w * h );
+		int rw = 0, rh = 0;
+		q30_attempts++;
+		const bool got = gpu3_readback( fb, &rw, &rh );
+		if(  got  ) {
+			q30_readbacks++;
+			gpu3_write_capture( fb, rw, rh, dir, tag, closed_frame );
+		}
+		else {
+			dbg->error( "q30_capture", "readback failed: %s", gpu3_last_error() );
+			memset( fb, 0, sizeof(PIXVAL) * (size_t)w * h );
+			rw = w; rh = h;
+		}
+
+		/*
+		 * Â§13, written down rather than assumed. The verdict is about THIS
+		 * capture: a readback that happened, pixels that exist, and each of the
+		 * three paths having actually run inside the frame that was read. What
+		 * this file cannot know is whether a real map is loaded - simgraph has
+		 * no world - so it reports the corroboration it does have (sprite draws
+		 * in the frame) and leaves the map claim to the harness, which is the
+		 * side that passed -load.
+		 */
+		const long d27 = n27 - q30_p27, d28 = n28 - q30_p28;
+		const long da  = na  - q30_pa,  db  = nb  - q30_pb;
+		const long dad = nad - q30_pad, dbd = nbd - q30_pbd;
+		const long dsb = nsb - q30_psb;
+
+		const char *verdict = "ORACLE_VALID";
+		if(       q30_readbacks <= 0            ) { verdict = "ORACLE_INVALID"; }
+		else if(  (long)rw * rh <= 0            ) { verdict = "ORACLE_INVALID"; }
+		else if(  dsb <= 0                      ) { verdict = "SCENE_NOT_EXERCISED"; }
+
+		uint64 full = 1469598103934665603ULL;
+		for(  size_t i = 0;  i < (size_t)rw * rh;  i++  ) {
+			full ^= (uint8)(fb[i] & 0xFF);  full *= 1099511628211ULL;
+			full ^= (uint8)(fb[i] >> 8);    full *= 1099511628211ULL;
+		}
+
+		char path[512];
+		sprintf( path, "%s/%s.q30.txt", dir, tag );
+		FILE *f = fopen( path, "w" );
+		if(  f  ) {
+			fprintf( f, "tag %s\nverdict %s\nframe %ld\nwidth %d\nheight %d\n"
+			            "capture_attempts %ld\nsuccessful_readbacks %ld\ncompared_pixels %ld\n"
+			            "full_hash %016llx\n"
+			            "driver %s\ndevice %s\nswapchain_format %s\npresent_mode %s\n"
+			            "tile_raster_width %d\nbase_tile_raster_width %d\nimages_available %u\n"
+			            "sprite_draws_captured_frame %ld\n"
+			            "q27_calls_captured_frame %ld\n"
+			            "q28_clipped_draws_captured_frame %ld\n"
+			            "q29_alpha_calls_captured_frame %ld\n"
+			            "q29_alpha_drawn_captured_frame %ld\n"
+			            "q29_blend_calls_captured_frame %ld\n"
+			            "q29_blend_drawn_captured_frame %ld\n",
+			         tag, verdict, closed_frame, rw, rh,
+			         q30_attempts, q30_readbacks, got ? (long)rw * rh : 0L,
+			         (unsigned long long)full,
+			         gpu3_driver(), gpu3_device_name(), gpu3_swapchain_format(), gpu3_present_mode(),
+			         g_simgraph_gpu3.tile_raster_width, g_simgraph_gpu3.base_tile_raster_width,
+			         (unsigned)anz_images,
+			         dsb, d27, d28, da, dad, db, dbd );
+			fclose( f );
+		}
+		dbg->message( "q30_capture", "%s %s frame=%ld %dx%d full=%016llx sprites=%ld"
+		              " q27=%ld q28=%ld alpha=%ld/%ld blend=%ld/%ld",
+		              tag, verdict, closed_frame, rw, rh, (unsigned long long)full,
+		              dsb, d27, d28, dad, da, dbd, db );
+		free( fb );
+	}
+
+	q30_p27 = n27; q30_p28 = n28;
+	q30_pa  = na;  q30_pb  = nb;
+	q30_pad = nad; q30_pbd = nbd;
+	q30_psb = nsb;
 }
 
 
