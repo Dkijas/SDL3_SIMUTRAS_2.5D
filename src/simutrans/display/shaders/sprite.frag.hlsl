@@ -38,8 +38,8 @@ cbuffer Params : register(b0, space3)
 	int4  cfg;              // player_nr, daynight, background PIXVAL, breaks
 	int4  cfg2;             // blend_mode (0 none, 1 a25, 2 a50, 3 a75, 4 outline), sprite_w, sprite_h, outline PIXVAL
 	int4  cfg3;             // sprite origin x, y (target space), clip x0, y0
-	int4  cfg4;             // clip x1, y1, recoded path (0/1), unused
-	int4  cfg5;             // Q16b: bg patch origin x, y (target space), bg_mode (0 uniform, 1 texture), unused
+	int4  cfg4;             // clip x1, y1, recoded path (0/1), Q29 alpha_mask
+	int4  cfg5;             // Q16b: bg patch origin x, y (target space), bg_mode (0 uniform, 1 texture), Q29 outline_src
 	uint4 player_off[4];    // per player: primary | (secondary << 8)
 };
 
@@ -79,6 +79,14 @@ cbuffer Params : register(b0, space3)
 #define BRK_P7_AS_P6          (1 << 29)
 // Q16b.
 #define BRK_BG_UNIFORM        (1 << 30)   // ignore the background patch
+// Q29. The rounding controls §50 asks for. Each is one arithmetic step of
+// trunk's alpha(), broken on its own, and each has to be here rather than on
+// the host: the compositing happens in this file and nowhere else.
+#define BRK_A_NO_PLUS_ONE     (1 << 13)   // drop the alpha_value > 15 bump
+#define BRK_A_ROUND_HALF      (1 << 14)   // round the >> 5 instead of truncating
+#define BRK_A_PREMULT         (1 << 15)   // read the source as premultiplied
+#define BRK_A_SWAP_FACTORS    (1 << 17)   // src and dst factors exchanged
+#define BRK_A_OPAQUE_AT_30    (1 <<  4)   // > 30 becomes >= 30
 
 #define ONE_OUT 0x7BEFu
 #define TWO_OUT 0x39E7u
@@ -200,10 +208,39 @@ struct resolved_t
 	bool absent;
 };
 
+/*
+ * Q29. trunk's alpha() in simgraph16.cc:3075, texel for texel.
+ *
+ *   masked      = alphamap_word & get_alpha_mask(alpha_flags)
+ *   alpha_value = sum of the three 5-bit channels that survive the mask
+ *   > 30        opaque: the source word is COPIED
+ *   1..30       alpha_value += 1 above 15, then colors_blend_alpha32
+ *   0           the destination is not written at all
+ *
+ * Three things about it are not what a generic alpha blend would do, and all
+ * three are reproduced rather than tidied:
+ *
+ *   - the value is a SUM of channels, so a mask with two channels selected
+ *     reaches 62 and one with three reaches 93. Everything above 30 is opaque,
+ *     which is why the sum is not normalised anywhere;
+ *   - the +1 above 15 exists so that a half-lit mask lands on 16/32 exactly.
+ *     It makes the mapping non-linear and it is not a rounding fudge;
+ *   - alpha 0 DISCARDS. It does not blend with weight zero. The difference is
+ *     invisible against a static background and decisive inside a batch, where
+ *     writing back a snapshot value would erase whatever was drawn under it
+ *     earlier in the same pass.
+ *
+ * The source word is the RECODED word, used as a colour. For an ordinary texel
+ * that is the palette lookup; for a texel from a transparent run it is the
+ * requantised index that recode_img_src_target wrote, blended as though it were
+ * a colour. trunk does exactly that (*dest = *src, with no resolution step) and
+ * so does the blend path above, which is why both take the same branch here.
+ */
 resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
                           int sprite_w, int sprite_h,
                           int player, int daynight, int recoded, int blend,
-                          uint outline, uint bg, int brk)
+                          uint outline, uint bg, int brk,
+                          int alpha_mask, int outline_src)
 {
 	resolved_t r;
 	r.value = bg;
@@ -314,10 +351,81 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 		// Reproduced, not corrected.
 		uint src = (brk & BRK_BLEND_NEW_SEM) ? pixval : outv;
 		if (transparent && blend != 0) { src = idx; }
-		if      (blend == 1) { outv = shr1(bg) + shr2(bg) + shr2(src); }
+		// Q29: trunk's outline[] table blends the given COLOUR with the target
+		// and uses the sprite only as a shape. blend[] blends the sprite's own
+		// texel. That is the whole difference between the two tables, so it is
+		// one bit here and not three more modes.
+		if (outline_src != 0) { src = outline; }
+		/*
+		 * Q29. These three came from the Q14b probe and implemented
+		 * colors_blend25/50/75 - the COLOUR API's formulas, which Q18 checked
+		 * against display_blend_colors_alpha32 and found right. They are not
+		 * the formulas this path needs.
+		 *
+		 * trunk has TWO families and they disagree:
+		 *
+		 *   colors_blend25   shr1(b) + shr2(b) + shr2(f)     simgraph16.cc:2877
+		 *   blend25_t        3 * shr2(b) + shr2(f)           simgraph16.cc:2920
+		 *
+		 * floor(v/2) + floor(v/4) is not 3 * floor(v/4) - they differ by one
+		 * LSB whenever the channel is not a multiple of four - and it is
+		 * blend25_t that pix_blend_tpl uses, which is what draw_rezoomed_img_blend
+		 * goes through. 50 % is the same in both families, which is exactly why
+		 * this was invisible until a scene drew all three.
+		 *
+		 * Nothing older changes: p.blend was 0 on every draw this renderer made
+		 * before Q29, so these branches were unreachable code until now. The
+		 * Q18-Q27 regression hashes are re-run to say so rather than argued.
+		 */
+		if      (blend == 1) { outv = 3u * shr2(bg) + shr2(src); }
 		else if (blend == 2) { outv = shr1(bg) + shr1(src); }
-		else if (blend == 3) { outv = shr2(bg) + shr1(src) + shr2(src); }
+		else if (blend == 3) { outv = shr2(bg) + 3u * shr2(src); }
 		else if (blend == 4) { outv = outline; }          // OUTLINE_FLAG: flat colour
+	}
+
+	// ---- Q29: the mask plane, stacked directly under the sprite ----
+	if (!absent && alpha_mask != 0) {
+		const uint mword = load16(SpriteTex, atlas_x + sx, atlas_y + sy + sprite_h);
+		uint masked = 0;
+		if (alpha_mask & 1) { masked |= mword & 0x7C00u; }   // ALPHA_RED
+		if (alpha_mask & 2) { masked |= mword & 0x03E0u; }   // ALPHA_GREEN
+		if (alpha_mask & 4) { masked |= mword & 0x001Fu; }   // ALPHA_BLUE
+		uint av = (masked & 0x1Fu) + ((masked >> 5) & 0x1Fu) + ((masked >> 10) & 0x1Fu);
+
+		// The source is the recoded word used as a colour, exactly as in the
+		// blend path above - trunk's alpha() writes *src with no resolution.
+		uint asrc = transparent ? idx : outv;
+
+		const bool op = (brk & BRK_A_OPAQUE_AT_30) ? (av >= 30u) : (av > 30u);
+		if (op) {
+			outv = asrc;
+		}
+		else if (av > 0u) {
+			if (!(brk & BRK_A_NO_PLUS_ONE)) { av = (av > 15u) ? av + 1u : av; }
+			uint b32 = ((bg   << 16) | bg)   & MASK_32;
+			uint f32 = ((asrc << 16) | asrc) & MASK_32;
+			uint fa  = av, ba = 32u - av;
+			// A premultiplied reading of the very same words: the source is
+			// taken to carry its own coverage already, so only the destination
+			// is attenuated. trunk's model is a weighted average of two plain
+			// colours and is neither premultiplied nor straight-with-a-separate
+			// channel, which is why this has to be a control and not a choice.
+			if (brk & BRK_A_PREMULT)      { fa = 32u; }
+			if (brk & BRK_A_SWAP_FACTORS) { fa = 32u - av; ba = av; }
+			uint acc = f32 * fa + ba * b32;
+			// Trunk truncates. MASK_32 keeps three channels at bits 0, 11 and
+			// 21, so half of the 1/32 step is 16 at each of those positions -
+			// rounding moves a channel by one LSB on about half the texels and
+			// nothing else, which is exactly the 1-LSB control §50 asks for.
+			if (brk & BRK_A_ROUND_HALF) { acc += 0x02008010u; }
+			const uint r32 = (acc >> 5) & MASK_32;
+			outv = (r32 | (r32 >> 16)) & 0xFFFFu;
+		}
+		else {
+			// alpha 0: trunk writes nothing at all. Not a blend with weight 0 -
+			// see the note above the function.
+			absent = true;
+		}
 	}
 
 	r.value = outv & 0xFFFFu;
@@ -364,7 +472,7 @@ float4 main(PSInput input) : SV_Target0
 
 	const resolved_t r = resolve_sprite(sx, sy, 0, 0, cfg2.y, cfg2.z,
 	                                    cfg.x, cfg.y, cfg4.z, cfg2.x,
-	                                    (uint)cfg2.w, bg, brk);
+	                                    (uint)cfg2.w, bg, brk, cfg4.w, cfg5.w);
 
 	// The single path writes the background back where nothing is drawn. It has
 	// to: it rasterises a full-screen triangle and the scissor is the only thing
@@ -407,6 +515,10 @@ float4 main_batch(PSBatchInput input) : SV_Target0
 	const int daynight = (int)((packed >> 5) & 1u);
 	const int recoded  = (int)((packed >> 6) & 1u);
 	const int blend    = (int)((packed >> 7) & 7u);
+	// Q29: the six bits the packed word had spare. Zero on every draw that
+	// existed before Q29, which is why nothing older changes.
+	const int alpha_mask  = (int)((packed >> 10) & 7u);
+	const int outline_src = (int)((packed >> 13) & 1u);
 	const int brk      = cfg.w;
 
 	uint bg = load16(BgTex, X - cfg5.x, Y - cfg5.y);
@@ -424,7 +536,7 @@ float4 main_batch(PSBatchInput input) : SV_Target0
 
 	const resolved_t r = resolve_sprite(sx, sy, atlas_x, atlas_y, sprite_w, sprite_h,
 	                                    player, daynight, recoded, blend,
-	                                    outline, bg, brk);
+	                                    outline, bg, brk, alpha_mask, outline_src);
 
 	if (r.absent) { discard; }
 	return float4((float)r.value / 65535.0f, 0.0f, 0.0f, 0.0f);
