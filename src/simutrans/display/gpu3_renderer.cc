@@ -56,6 +56,11 @@ struct gpu3_sprite_t {
 	 */
 	int             page, ax, ay;
 
+	/// Q29: texel rows stored. Equal to h for every entry but an alpha pair,
+	/// where the mask plane doubles it. Kept because the re-upload controls
+	/// need the STORED extent and `h` is now only the drawn one.
+	int             rows;
+
 	/*
 	 * Q26 step 5. The entry's lifecycle, explicit. It used to be implied by a
 	 * combination of `tex` being null and the page being valid, which cannot
@@ -198,6 +203,11 @@ struct gpu3_svertex_t {
 static SDL_GPUTexture *g_atlas[GPU3_ATLAS_MAX_PAGES];
 static int  g_atlas_size = 0;
 static gpu3_sprite_path_t g_sprite_path = GPU3_SPRITE_ATLAS;
+
+/// The fragment shader's break bits, for the BATCHED path. The single path
+/// passes p->breaks in its own cbuffer; the batch had no way to carry them at
+/// all, so every shader-side negative control was silently inert there.
+static int g_sprite_breaks = 0;
 
 /*
  * Q20: the coverage atlas and the text batch.
@@ -3455,6 +3465,12 @@ bool gpu3_sprite_resident(uint32 key)
 
 bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h, const PIXVAL *idx)
 {
+	return gpu3_bind_sprite_ex( key, player, night, blend, w, h, h, idx );
+}
+
+
+bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, int h, int rows, const PIXVAL *idx)
+{
 	if(  !g_dev  ) { return false; }
 	q5_note( Q5_BIND_SPRITE );
 
@@ -3476,14 +3492,14 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 		gpu3_sprite_t *s = &g_sprites[g_n_sprites];
 		memset( s, 0, sizeof(*s) );
 		s->key = real_key ^ 0x80000000u ^ (uint32)g_n_sprites;
-		s->w = w; s->h = h;
+		s->w = w; s->h = h; s->rows = rows;
 		s->up_player = player; s->up_night = night; s->up_blend = blend;
 		if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
-			if(  !atlas_place_and_upload( s, w, h, idx )  ) { return false; }
+			if(  !atlas_place_and_upload( s, w, rows, idx )  ) { return false; }
 		}
 		else {
-			s->tex = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-			if(  !s->tex  ||  !upload_r16( s->tex, w, h, idx )  ) { return false; }
+			s->tex = make_r16( w, rows, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+			if(  !s->tex  ||  !upload_r16( s->tex, w, rows, idx )  ) { return false; }
 		}
 		g_cur_sprite = g_n_sprites;
 		g_n_sprites++;
@@ -3524,7 +3540,7 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 		q5_claimed = g_n_sprites++;
 		gpu3_sprite_t *ns = &g_sprites[q5_claimed];
 		memset( ns, 0, sizeof(*ns) );
-		ns->key = real_key; ns->w = w; ns->h = h;
+		ns->key = real_key; ns->w = w; ns->h = h; ns->rows = rows;
 		ns->up_player = player; ns->up_night = night; ns->up_blend = blend;
 		ns->state = GPU3_AT_MISSING; ns->req_id = -1;
 		q5_reservations++;
@@ -3534,7 +3550,7 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 		if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  !owner  &&  idx
 		     &&  g_cmd_path == GPU3_COMMANDS_UNIFIED
 		     &&  q5_ctl != Q5_CTL_WORKER_UPLOAD  ) {
-			q5_deferred = q5_defer_upload( ns, q5_claimed, w, h, idx );
+			q5_deferred = q5_defer_upload( ns, q5_claimed, w, rows, idx );
 		}
 	}
 	q5_unlock();
@@ -3547,18 +3563,23 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 			// The owner, the legacy path, or the control that puts the direct
 			// worker upload back: realise it now, outside the lock.
 			if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
-				if(  !atlas_place_and_upload( ns, w, h, idx )  ) { return false; }
+				if(  !atlas_place_and_upload( ns, w, rows, idx )  ) { return false; }
 			}
 			else {
-				SDL_GPUTexture *t = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-				if(  !t  ) { fail( "sprite texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
-				if(  !upload_r16( t, w, h, idx )  ) { release_texture( t ); return false; }
+				SDL_GPUTexture *t = make_r16( w, rows, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+				if(  !t  ) { fail( "sprite texture %dx%d: %s", w, rows, SDL_GetError() ); return false; }
+				if(  !upload_r16( t, w, rows, idx )  ) { release_texture( t ); return false; }
 				ns->tex = t;
 				q5_set_state( ns, GPU3_AT_RESERVED );
 				q5_set_state( ns, GPU3_AT_READY );
 			}
 		}
 		if(  idx  ) {
+			// w * h, not w * rows: the mask plane holds raw 15bpp colour words,
+			// and every one of them above 0x8020 would be counted here as a
+			// transparent INDEX. That count decides whether the sprite reads the
+			// target, so censusing the wrong plane would answer a correctness
+			// question with the mask's colours.
 			for(  int i = 0;  i < w * h;  i++  ) {
 				const PIXVAL v = idx[i];
 				if(  v >= 0xFFE2  )                       { ns->n_absent++; }
@@ -3580,8 +3601,8 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 				SDL_ReleaseGPUTexture( g_dev, s->tex );
 				g_stats.textures_destroyed++;
 				g_stats.sprite_textures_alive--;
-				s->tex = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER );
-				if(  !s->tex  ||  !upload_r16( s->tex, w, h, idx )  ) { return false; }
+				s->tex = make_r16( w, s->rows, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+				if(  !s->tex  ||  !upload_r16( s->tex, w, s->rows, idx )  ) { return false; }
 				g_stats.sprite_textures_alive++;
 				g_stats.reuploads_night++;
 				s->up_night = night;
@@ -3597,7 +3618,7 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 			if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  idx  &&
 			     ( (g_control == GPU3_CTL_A_UPLOAD_COLOUR  &&  s->up_player != player)  ||
 			       g_control == GPU3_CTL_A_UPLOAD_POS ) ) {
-				upload_r16_sub( g_atlas[s->page], s->ax, s->ay, s->w, s->h, idx );
+				upload_r16_sub( g_atlas[s->page], s->ax, s->ay, s->w, s->rows, idx );
 				g_stats.reuploads_composition++;
 				s->up_player = player;
 				g_cur_sprite = i;
@@ -3965,6 +3986,10 @@ bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 	params[16] = px;      // cfg5.x
 	params[17] = py;      // cfg5.y
 	params[18] = 1;       // cfg5.z, bg_mode: the patch
+	// cfg4.w and cfg5.w were the two words the layout had left over, so Q29
+	// costs the single path no new constant buffer either.
+	params[15] = p->alpha_mask;    // cfg4.w
+	params[19] = p->outline_src;   // cfg5.w
 
 	SDL_GPUColorTargetInfo cti;
 	SDL_zero( cti );
@@ -4232,6 +4257,7 @@ void gpu3_flush_sprites_at(gpu3_sprite_flush_t why, const char *site)
 	Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
 	memset( params, 0, sizeof(params) );
 	memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+	params[3]  = g_sprite_breaks;   // cfg.w
 	params[16] = bx0;
 	params[17] = by0;
 	params[18] = 1;
@@ -4298,7 +4324,11 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	 *                   "do not write" means. This is the whole reason a real
 	 *                   window batches at all.
 	 */
-	const bool reads = (p->blend != 0)  ||  (s->n_transparent > 0);
+	/*
+	 * Q29 adds the third reason, and it is not optional: trunk's alpha() takes
+	 * *dest as an operand for every texel whose mask value is between 1 and 30.
+	 */
+	const bool reads = (p->blend != 0)  ||  (s->n_transparent > 0)  ||  (p->alpha_mask != 0);
 
 	/*
 	 * Q21: under the unified path none of the four reasons below is evaluated
@@ -4377,12 +4407,22 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	it->h = (Uint16)(p->sprite_h + (g_control == GPU3_CTL_A_UV_HEIGHT ? 1 : 0));
 	if(  g_control == GPU3_CTL_A_UV_WIDTH   &&  it->qx + it->qw < g_tw  ) { it->qw++; }
 	if(  g_control == GPU3_CTL_A_UV_HEIGHT  &&  it->qy + it->qh < g_th  ) { it->qh++; }
+	/*
+	 * Q29 uses the six bits this word already had spare, so gpu3_sbi_t, the
+	 * vertex format and the staged record are all exactly the size they were.
+	 * Every older bit keeps its meaning and every new one is zero on an older
+	 * draw, which is why Q16b's, Q18's, Q19's and Q27's captures still hash the
+	 * same.
+	 */
 	it->packed = (Uint16)( (p->player & 0x1F)
 	                     | ((p->daynight & 1) << 5)
 	                     | ((p->recoded  & 1) << 6)
-	                     | ((p->blend  & 0x07) << 7) );
+	                     | ((p->blend  & 0x07) << 7)
+	                     | ((p->alpha_mask & 0x07) << 10)
+	                     | ((p->outline_src & 1) << 13) );
 	it->outline = p->outline;
 	it->reads_target = reads;
+	g_sprite_breaks = p->breaks;
 
 	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
 	     &&  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
@@ -6511,6 +6551,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
 			memset( params, 0, sizeof(params) );
 			memcpy( &params[20], g_player_off, sizeof(g_player_off) );
+			params[3]  = g_sprite_breaks;   // cfg.w
 			params[16] = g_snap_x0;
 			params[17] = g_snap_y0;
 			params[18] = 1;

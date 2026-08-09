@@ -49,6 +49,22 @@ struct gpu3_draw_params_t {
 	uint16 background;   ///< only used when the background patch is off
 	int breaks;          ///< negative-control bits, 0 in a normal run
 	int blend;           ///< 0 none, 1 a25, 2 a50, 3 a75, 4 outline
+	/*
+	 * Q29. Two fields, and neither of them is a new kind of draw.
+	 *
+	 * alpha_mask is trunk's alpha_flags (ALPHA_RED|GREEN|BLUE, 1..7). Non-zero
+	 * means "this entry carries a second plane of the same size, stacked
+	 * directly under the first one, and the alpha of a texel is the selected
+	 * 15bpp channels of that plane summed". Zero is every draw that existed
+	 * before Q29, which is why nothing older has to change.
+	 *
+	 * outline_src says the blend takes the flat `outline` colour instead of the
+	 * sprite's own texel - trunk's outline[] table against its blend[] table.
+	 * The two tables differ in exactly that, so this is one bit and not a new
+	 * mode: blend 1/2/3 with the bit set IS outline25/50/75.
+	 */
+	int alpha_mask;
+	int outline_src;
 	int sprite_w, sprite_h;
 	uint16 outline;
 	int org_x, org_y;    ///< where the sprite's top-left lands in the target
@@ -627,6 +643,21 @@ bool gpu3_upload_tables(const PIXVAL *img);
 /// the player, the night level or the composition - control 10 puts the player
 /// in it on purpose and the re-upload counters catch what that does.
 bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h, const PIXVAL *idx);
+
+/*
+ * Q29. The same thing with the stored extent told apart from the drawn extent.
+ * `h` is the sprite - what the quad covers and what the shader bounds against -
+ * and `rows` is how many texel rows the entry actually holds. They differ only
+ * for an alpha pair, where rows = 2h and the second half is the mask.
+ *
+ * Stacking rather than a second entry is what makes the mask reachable: a batch
+ * binds ONE atlas page, so a mask placed by an independent reservation could
+ * land on another page and be unsamplable. Inside one rectangle the question
+ * cannot arise, and the mask's coordinate is derivable - it is the sprite's own
+ * coordinate plus h - so no vertex attribute, no record field and no second
+ * texture are needed for it.
+ */
+bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, int h, int rows, const PIXVAL *idx);
 
 /// True when gpu3_bind_sprite() would hit. The caller uses it to skip decoding
 /// an RLE it is about to throw away - and because it applies the SAME key

@@ -130,12 +130,12 @@
 	GPU3_X(set_image_procs,             IMPLEMENTED) \
 	GPU3_X(draw_img_aligned,            IMPLEMENTED) \
 	GPU3_X(draw_img_aux,                IMPLEMENTED) \
-	GPU3_X(draw_rezoomed_img_blend,     UNSUPPORTED) \
-	GPU3_X(draw_rezoomed_img_alpha,     UNSUPPORTED) \
+	GPU3_X(draw_rezoomed_img_blend,     IMPLEMENTED) \
+	GPU3_X(draw_rezoomed_img_alpha,     IMPLEMENTED) \
 	GPU3_X(draw_color_img,              IMPLEMENTED) \
 	GPU3_X(draw_base_img,               IMPLEMENTED) \
-	GPU3_X(draw_base_img_blend,         UNSUPPORTED) \
-	GPU3_X(draw_base_img_alpha,         UNSUPPORTED) \
+	GPU3_X(draw_base_img_blend,         IMPLEMENTED) \
+	GPU3_X(draw_base_img_alpha,         IMPLEMENTED) \
 	GPU3_X(draw_stretch_map,            IMPLEMENTED) \
 	GPU3_X(draw_stretch_map_blend,      UNSUPPORTED) \
 	GPU3_X(blend_colors,                IMPLEMENTED) \
@@ -606,6 +606,40 @@ static long q25_last_begin_frame = -1;
 static bool  q26_diag = false;         ///< SIMUTRANS_Q26_DIAG
 static bool  q26_lock_on = false;      ///< SIMUTRANS_Q26_LOCK, D4 only
 static SDL_Mutex *q26_lock = NULL;
+/// Q29 §7: the alpha/blend census tables are written from workers. Declared
+/// here, next to the other one, because gpu3_init creates it long before the
+/// census block that uses it is reached.
+static SDL_Mutex *q29_lock = NULL;
+
+/*
+ * Q29 §50-§65. Every control is one mutation, and they are split in two by
+ * WHERE the mutation has to live: the compositing arithmetic happens in the
+ * fragment shader and nowhere else, so a control that changes rounding is a
+ * break bit; a control that changes which draw is made is a host-side branch.
+ * Calling both "the alpha control" and putting them in one place would have
+ * meant a rounding control that could not reach the rounding.
+ */
+enum q29_ctl_t {
+	Q29_CTL_NONE = 0,
+	Q29_CTL_OFF,             ///< §55 in its strongest form: no Q29 draw at all
+	Q29_CTL_NO_PLUS_ONE,     ///< §50 shader: drop the alpha_value > 15 bump
+	Q29_CTL_ROUND_HALF,      ///< §50 shader: round the >> 5 instead of truncating
+	Q29_CTL_PREMULT,         ///< §51 shader
+	Q29_CTL_SWAP_FACTORS,    ///< §52 shader
+	Q29_CTL_OPAQUE_AT_30,    ///< boundary of the opaque test
+	Q29_CTL_NO_MASK,         ///< §53/§58 host: draw the base with no mask at all
+	Q29_CTL_WRONG_MASK,      ///< §54 host: pair the base with another mask
+	Q29_CTL_WRONG_DAYNIGHT,  ///< §60 host
+	Q29_CTL_POLY_CLIP,       ///< §62 host: apply Q28's row split, which trunk does not
+	Q29_CTL_WRONG_FACTOR,    ///< §52 host, blend: rotate the blend percentage
+	Q29_CTL_FORCE_OPAQUE,    ///< §58 host, blend: draw it with no blend
+	Q29_CTL_NO_OUTLINE,      ///< blend: blend the sprite instead of the colour
+	Q29_CTL_DROP,            ///< §55 scene
+	Q29_CTL_DUP,             ///< §56 scene
+	Q29_CTL_REORDER          ///< §57 scene
+};
+static q29_ctl_t q29_ctl = Q29_CTL_NONE;
+static bool q29_enabled = true;
 
 static SDL_ThreadID q26_tid[Q26_MAX_THREADS];
 static SDL_AtomicInt q26_n_threads;
@@ -2334,6 +2368,30 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 		dbg->message( "q28", "negative control %s active - this run is"
 		              " deliberately wrong and its output is not a result", c );
 	}
+	if(  const char *c = getenv( "SIMUTRANS_Q29_CTL" )  ) {
+		if(       strcmp( c, "off" )            == 0  ) { q29_ctl = Q29_CTL_OFF; q29_enabled = false; }
+		else if(  strcmp( c, "no_plus_one" )    == 0  ) { q29_ctl = Q29_CTL_NO_PLUS_ONE; }
+		else if(  strcmp( c, "round_half" )     == 0  ) { q29_ctl = Q29_CTL_ROUND_HALF; }
+		else if(  strcmp( c, "premult" )        == 0  ) { q29_ctl = Q29_CTL_PREMULT; }
+		else if(  strcmp( c, "swap_factors" )   == 0  ) { q29_ctl = Q29_CTL_SWAP_FACTORS; }
+		else if(  strcmp( c, "opaque_at_30" )   == 0  ) { q29_ctl = Q29_CTL_OPAQUE_AT_30; }
+		else if(  strcmp( c, "no_mask" )        == 0  ) { q29_ctl = Q29_CTL_NO_MASK; }
+		else if(  strcmp( c, "wrong_mask" )     == 0  ) { q29_ctl = Q29_CTL_WRONG_MASK; }
+		else if(  strcmp( c, "wrong_daynight" ) == 0  ) { q29_ctl = Q29_CTL_WRONG_DAYNIGHT; }
+		else if(  strcmp( c, "poly_clip" )      == 0  ) { q29_ctl = Q29_CTL_POLY_CLIP; }
+		else if(  strcmp( c, "wrong_factor" )   == 0  ) { q29_ctl = Q29_CTL_WRONG_FACTOR; }
+		else if(  strcmp( c, "force_opaque" )   == 0  ) { q29_ctl = Q29_CTL_FORCE_OPAQUE; }
+		else if(  strcmp( c, "no_outline" )     == 0  ) { q29_ctl = Q29_CTL_NO_OUTLINE; }
+		else if(  strcmp( c, "drop" )           == 0  ) { q29_ctl = Q29_CTL_DROP; }
+		else if(  strcmp( c, "dup" )            == 0  ) { q29_ctl = Q29_CTL_DUP; }
+		else if(  strcmp( c, "reorder" )        == 0  ) { q29_ctl = Q29_CTL_REORDER; }
+		else {
+			dbg->error( "gpu3", "SIMUTRANS_Q29_CTL=%s is not a known control", c );
+			return false;
+		}
+		dbg->message( "q29", "negative control %s active - this run is"
+		              " deliberately wrong and its output is not a result", c );
+	}
 	q27_poly_draw = getenv( "SIMUTRANS_Q27_POLY_DRAW" ) != NULL;
 	if(  const char *e = getenv( "SIMUTRANS_Q27_EVERY" )  ) {
 		q27_ctl_every = atoi( e );
@@ -2385,6 +2443,10 @@ static bool gpu3_init(scr_size window_size, sint16 full_screen)
 	}
 	if(  getenv( "SIMUTRANS_Q26_NO_OWNER_TRACE" )  ) { gpu3_set_owner_trace( false ); }
 	if(  q26_lock_on  &&  !q26_lock  ) { q26_lock = SDL_CreateMutex(); }
+	// Q29 §7: the census tables are written from workers. The mutex is created
+	// here, on the owner, before any worker exists - a lazy create inside the
+	// callback would itself be the race it is meant to prevent.
+	if(  !q29_lock  ) { q29_lock = SDL_CreateMutex(); }
 	if(  const char *c = getenv( "SIMUTRANS_Q26_SLOT_CTL" )  ) {
 		if(       strcmp( c, "mask_clip" ) == 0    ) { q26_slot_ctl = Q26_SLOT_MASK_CLIP; }
 		else if(  strcmp( c, "mask_decode" ) == 0  ) { q26_slot_ctl = Q26_SLOT_MASK_DECODE; }
@@ -4078,10 +4140,683 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 	q25_note_mode( CB_draw_img_aux, key );
 }
 
-static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+
+/* ======================================================================= */
+/* Q29 census: what the real workload asks the alpha and blend paths for   */
+/* ======================================================================= */
+
+/*
+ * §7/§8/§11/§35. The two questions this census exists to answer are not the
+ * call counts - Q25 already had those - but:
+ *
+ *   is the alpha a second IMAGE, and if so, how is it addressed?
+ *
+ * trunk's display_img_alpha_wc walks the alphamap in LOCKSTEP with the base
+ * image's run structure: it reads the base's run lengths and applies them to
+ * both streams. So the alpha of a texel is not "the alpha image at the same
+ * (x,y)" by definition - it is "the alpha stream at the same OFFSET", and the
+ * two coincide only if the two images have the same run structure. A renderer
+ * that decodes the alpha image on its own and indexes it by (x,y) is therefore
+ * making an assumption, and this census is what turns that assumption into a
+ * measurement: q29_pair_t::structure.
+ *
+ * The second thing measured here is the alpha VALUE distribution (§48). Whether
+ * the workload uses intermediate alpha at all, or only 0 and opaque, decides
+ * whether the oracle scene needs graded regions or would be inventing them.
+ */
+
+#define Q29_SLOTS (MAX_THREADS + 1)
+#define Q29_SIGS  512
+#define Q29_PAIRS 512
+
+#ifdef MULTI_THREAD
+#	define Q29_SLOT() ( gpu3_is_owner() ? MAX_THREADS : gpu3_clip_slot( clip_num ) )
+#else
+#	define Q29_SLOT() 0
+#endif
+
+MSVC_ALIGN(64) struct q29_slot_t {
+	long calls_alpha, calls_blend;
+	long drawn_alpha, drawn_blend;    ///< reached the sprite path
+	long quads_alpha, quads_blend;    ///< §76: quads per call
+	long alpha_no_map;       ///< §11: an alpha call with no second image
+	long alpha_bad_id;
+	long poly_active;        ///< §30: the call arrived with a polygon in force
+	long clip_partial;       ///< §31
+	long player_nz;          ///< §33
+	long daynight_true;      ///< §32
+	long dirty_true;
+	long zoom_other;
+	long outline_calls;      ///< blend calls with OUTLINE_FLAG
+	long sig_overflow, pair_overflow;
+	uint8 who;               ///< 1 owner, 2 worker
+	uint32 blendmode_seen;   ///< bitmask of (colour & TRANSPARENT_FLAGS) >> 13
+	uint32 alphaflags_seen;  ///< bitmask of alpha_flags & 7
+} GCC_ALIGN(64);
+static q29_slot_t q29_s[Q29_SLOTS];
+
+struct q29_sig_t { uint64 key; int cb; long calls; };
+static q29_sig_t q29_sig[Q29_SIGS];
+static long q29_unique_alpha_sigs = 0, q29_unique_blend_sigs = 0;
+
+/// One (base, mask, channel-mask) triple, analysed once.
+struct q29_pair_t {
+	uint32 base, mask;
+	uint8  flags;            ///< alpha_flags & 7
+	uint8  structure;        ///< 1 identical runs, 2 different, 3 could not walk
+	uint8  src_kind;         ///< 1 mask read from zoom_data, 2 from base_data
+	long   calls;
+	long   tex_zero, tex_mid, tex_opaque;
+	uint16 bw, bh, mw, mh;
+	sint16 bx, by, mx, my;
+};
+static q29_pair_t q29_pair[Q29_PAIRS];
+static long q29_n_pairs = 0;
+
+struct q29_blend_img_t { uint32 img; uint16 colour; long calls; };
+static q29_blend_img_t q29_blend_img[Q29_PAIRS];
+static long q29_n_blend_imgs = 0;
+static long q29_pair_walk_failed = 0;
+
+/// The 15bpp channel selection, trunk's get_alpha_mask().
+static inline PIXVAL q29_alpha_mask(unsigned f)
+{
+	PIXVAL m = 0;
+	if(  f & ALPHA_RED    ) { m |= 0x7c00; }
+	if(  f & ALPHA_GREEN  ) { m |= 0x03e0; }
+	if(  f & ALPHA_BLUE   ) { m |= 0x001f; }
+	return m;
+}
+
+/*
+ * Walk base and mask exactly as display_img_alpha_wc does, and record whether
+ * the two run structures agree. The walk is bounded by both images' `len`,
+ * because a mask whose structure differs would otherwise run off the end of its
+ * buffer - and a census that crashes measures nothing.
+ */
+static void q29_walk_pair(image_id n, image_id a, q29_pair_t *pr)
+{
+	pr->structure = 3;
+	if(  n >= anz_images  ||  a >= anz_images  ||  !images  ) { return; }
+	const PIXVAL *sp = images[n].base_data;
+	/*
+	 * trunk picks images[alpha_n].zoom_data when it exists and base_data
+	 * otherwise. GPU3's own registry has no zoom_data at all: the renderer
+	 * refuses every zoom but 1/1 (gpu3_zoom_factor_up), so the two selections
+	 * can only ever pick the same buffer. That is an inherited precondition,
+	 * not an assumption made here - and zoom_other in the slot counters is what
+	 * would say if the run ever left ZOOM_NEUTRAL.
+	 */
+	const PIXVAL *mp = images[a].base_data;
+	if(  !sp  ||  !mp  ) { return; }
+	pr->src_kind = 2;
+	pr->bw = images[n].w; pr->bh = images[n].h;
+	pr->mw = images[a].w; pr->mh = images[a].h;
+	pr->bx = images[n].x; pr->by = images[n].y;
+	pr->mx = images[a].x; pr->my = images[a].y;
+
+	const PIXVAL *const send = sp + images[n].len;
+	const PIXVAL *const mend = mp + images[a].len;
+	const PIXVAL amask = q29_alpha_mask( pr->flags );
+	const PIXVAL *s = sp, *m = mp;
+	bool same = true;
+
+	for(  int y = 0;  y < images[n].h;  y++  ) {
+		if(  s >= send  ||  m >= mend  ) { q29_pair_walk_failed++; return; }
+		uint16 c = *s++, mc = *m++;
+		if(  c != mc  ) { same = false; }
+		for(;;) {
+			if(  s >= send  ||  m >= mend  ) { q29_pair_walk_failed++; return; }
+			const uint16 r  = (*s++) & ~TRANSPARENT_RUN;
+			const uint16 mr = (*m++) & ~TRANSPARENT_RUN;
+			if(  r != mr  ) { same = false; }
+			if(  s + r > send  ||  m + r > mend  ) { q29_pair_walk_failed++; return; }
+			for(  uint16 i = 0;  i < r;  i++  ) {
+				const uint16 masked = m[i] & amask;
+				const uint16 av = (uint16)((masked & 0x1f) + ((masked >> 5) & 0x1f) + ((masked >> 10) & 0x1f));
+				if(       av == 0  ) { pr->tex_zero++; }
+				else if(  av > 30  ) { pr->tex_opaque++; }
+				else                 { pr->tex_mid++; }
+			}
+			s += r; m += r;
+			if(  s >= send  ||  m >= mend  ) { q29_pair_walk_failed++; return; }
+			c = *s++; mc = *m++;
+			if(  c != mc  ) { same = false; }
+			if(  c == 0  ) { break; }
+		}
+	}
+	pr->structure = same ? 1 : 2;
+}
+
+static void q29_note_pair(image_id n, image_id a, unsigned flags, int sl)
+{
+	if(  !q29_lock  ) { return; }
+	SDL_LockMutex( q29_lock );
+	for(  long i = 0;  i < q29_n_pairs;  i++  ) {
+		q29_pair_t &pr = q29_pair[i];
+		if(  pr.base == n  &&  pr.mask == a  &&  pr.flags == (uint8)(flags & 7)  ) {
+			pr.calls++;
+			SDL_UnlockMutex( q29_lock );
+			return;
+		}
+	}
+	if(  q29_n_pairs >= Q29_PAIRS  ) {
+		q29_s[sl].pair_overflow++;
+		SDL_UnlockMutex( q29_lock );
+		return;
+	}
+	q29_pair_t &pr = q29_pair[q29_n_pairs++];
+	memset( &pr, 0, sizeof(pr) );
+	pr.base = n; pr.mask = a; pr.flags = (uint8)(flags & 7); pr.calls = 1;
+	q29_walk_pair( n, a, &pr );
+	SDL_UnlockMutex( q29_lock );
+}
+
+static void q29_note_sig(int cb, uint64 key, int sl)
+{
+	if(  !q29_lock  ) { return; }
+	SDL_LockMutex( q29_lock );
+	for(  int i = 0;  i < Q29_SIGS;  i++  ) {
+		q29_sig_t &g = q29_sig[i];
+		if(  g.calls  &&  g.key == key  &&  g.cb == cb  ) { g.calls++; SDL_UnlockMutex( q29_lock ); return; }
+		if(  g.calls == 0  ) {
+			g.key = key; g.cb = cb; g.calls = 1;
+			if(  cb == CB_draw_rezoomed_img_alpha  ) { q29_unique_alpha_sigs++; }
+			else                                     { q29_unique_blend_sigs++; }
+			SDL_UnlockMutex( q29_lock );
+			return;
+		}
+	}
+	q29_s[sl].sig_overflow++;
+	SDL_UnlockMutex( q29_lock );
+}
+
+
+/* ======================================================================= */
+/* Q29: the alpha pair registry and the two real draws                     */
+/* ======================================================================= */
+
+/*
+ * §11/§12/§13/§35. An alpha draw names TWO images, and the mask is not a
+ * property of either one alone: trunk reads it in LOCKSTEP with the base's run
+ * structure, so what has to be resident is the PAIR.
+ *
+ * The pair becomes one atlas entry of w x 2h - the base in the top half, the
+ * mask in the bottom - and that shape is the architectural decision Q29 makes:
+ *
+ *   - a batch binds ONE atlas page. A mask reserved separately could land on
+ *     another page and be unsamplable from the draw that needs it; inside one
+ *     rectangle the question cannot arise.
+ *   - the mask's coordinate is the sprite's own plus h, so it needs no vertex
+ *     attribute, no record field and no second texture. gpu3_sbi_t,
+ *     gpu3_svertex_t and the staged record are all exactly the size they were.
+ *   - the price is that a base used with several masks is stored once per mask.
+ *     Measured rather than assumed - see q29_pair_texels in the exit report.
+ *
+ * §9 forbids a silent approximation and there is exactly one place to hide one
+ * here. Decoding the mask on its own indexes it by (x,y); trunk indexes it by
+ * stream OFFSET. The two agree if and only if the two images have the same run
+ * structure, so that is verified once per pair, and a pair that fails is
+ * REFUSED - counted, drawn by nobody - rather than drawn nearly right.
+ */
+
+#define Q29_MAX_ENTRIES 4096
+#define Q29_HASH_SIZE   8192          /* power of two, > 2x entries */
+
+struct q29_entry_t { image_id base, mask; };
+static q29_entry_t q29_ent[Q29_MAX_ENTRIES];
+static int  q29_n_ent = 0;
+static int  q29_hash_id[Q29_HASH_SIZE];
+static bool q29_hash_ready = false;
+static long q29_refused_structure = 0;
+static long q29_refused_dims = 0;
+static long q29_refused_full = 0;
+static long q29_unsup_alpha = 0, q29_unsup_blend = 0;
+static long q29_alpha_poly_split = 0;
+static long q29_pair_texels = 0;               ///< §80, atlas texels the pairs cost
+
+/// Do base and mask decode to the same rectangle? Walked once per pair.
+static bool q29_same_structure(const gimd *bi, const gimd *mi)
+{
+	const PIXVAL *s0 = bi->base_data, *m0 = mi->base_data;
+	if(  !s0  ||  !m0  ) { return false; }
+	const PIXVAL *const send = s0 + bi->len;
+	const PIXVAL *const mend = m0 + mi->len;
+	const PIXVAL *sp = s0, *mp = m0;
+	for(  int y = 0;  y < bi->h;  y++  ) {
+		if(  sp >= send  ||  mp >= mend  ) { return false; }
+		if(  *sp++ != *mp++  ) { return false; }
+		for(;;) {
+			if(  sp >= send  ||  mp >= mend  ) { return false; }
+			const uint16 r  = (uint16)((*sp++) & ~TRANSPARENT_RUN);
+			const uint16 mr = (uint16)((*mp++) & ~TRANSPARENT_RUN);
+			if(  r != mr  ) { return false; }
+			if(  sp + r > send  ||  mp + r > mend  ) { return false; }
+			sp += r; mp += r;
+			if(  sp >= send  ||  mp >= mend  ) { return false; }
+			const uint16 c = *sp++, mc = *mp++;
+			if(  c != mc  ) { return false; }
+			if(  c == 0  ) { break; }
+		}
+	}
+	return true;
+}
+
+/// The pair's dense id, or -1 if the pair cannot be drawn exactly.
+static int q29_pair_id(image_id n, image_id a)
+{
+	if(  !q29_lock  ) { return -1; }
+	const uint64 k = ((uint64)n << 32) | (uint64)a;
+	const uint32 h = q25_hash( k ) & (Q29_HASH_SIZE - 1);
+	SDL_LockMutex( q29_lock );
+	if(  !q29_hash_ready  ) {
+		for(  int i = 0;  i < Q29_HASH_SIZE;  i++  ) { q29_hash_id[i] = -1; }
+		q29_hash_ready = true;
+	}
+	for(  int probe = 0;  probe < 64;  probe++  ) {
+		const int slot = (int)((h + (uint32)probe) & (Q29_HASH_SIZE - 1));
+		const int id = q29_hash_id[slot];
+		if(  id < 0  ) {
+			if(  q29_n_ent >= Q29_MAX_ENTRIES  ) {
+				q29_refused_full++; SDL_UnlockMutex( q29_lock ); return -1;
+			}
+			const gimd *bi = &images[n], *mi = &images[a];
+			if(  mi->w != bi->w  ||  mi->h != bi->h  ) {
+				q29_refused_dims++; SDL_UnlockMutex( q29_lock ); return -1;
+			}
+			if(  !q29_same_structure( bi, mi )  ) {
+				q29_refused_structure++; SDL_UnlockMutex( q29_lock ); return -1;
+			}
+			const int nid = q29_n_ent++;
+			q29_ent[nid].base = n; q29_ent[nid].mask = a;
+			q29_hash_id[slot] = nid;
+			q29_pair_texels += (long)bi->w * (long)bi->h * 2;
+			SDL_UnlockMutex( q29_lock );
+			return nid;
+		}
+		if(  q29_ent[id].base == n  &&  q29_ent[id].mask == a  ) {
+			SDL_UnlockMutex( q29_lock ); return id;
+		}
+	}
+	q29_refused_full++;
+	SDL_UnlockMutex( q29_lock );
+	return -1;
+}
+
+/// True when a polygon is in force for this producer right now (§30).
+static bool q29_poly_in_force(int sl)
+{
+	const q28_state_t &st = q28_st[ q28_slot_of( sl ) ];
+	for(  int i = 0;  i < st.number_of_clips  &&  i < Q28_MAX_CLIPS;  i++  ) {
+		if(  st.clip_ribi[i] & (st.active_ribi & 15)  ) { return true; }
+	}
+	return false;
+}
+
+/// The shader break bits the compositing controls set. §21's arithmetic lives
+/// in the fragment shader, so a control over it has to travel there.
+static int q29_breaks()
+{
+	switch(  q29_ctl  ) {
+		case Q29_CTL_NO_PLUS_ONE:  return 1 << 13;
+		case Q29_CTL_ROUND_HALF:   return 1 << 14;
+		case Q29_CTL_PREMULT:      return 1 << 15;
+		case Q29_CTL_SWAP_FACTORS: return 1 << 17;
+		case Q29_CTL_OPAQUE_AT_30: return 1 <<  4;
+		default:                   return 0;
+	}
+}
+
+/*
+ * The one place both Q29 callbacks end. Everything above has decided WHAT to
+ * draw; this decides where, and it is the sprite path Q16b built, the atlas
+ * Q19 built, the staging Q26 built and the row split Q28 built. Q29 adds no
+ * path of its own, which is why §15's invariants need no new argument.
+ */
+/*
+ * §30, and the answer is not the one the question expects.
+ *
+ * trunk routes an ordinary sprite through display_img_pc, which asks
+ * get_xrange_and_step_y for a per-row x interval - that is the polygon, and it
+ * is what Q28 reproduced. It routes alpha and blend through
+ * display_img_alpha_wc and display_img_blend_wc, and those two read
+ * CR.clip_rect.x and CR.clip_rect.xx DIRECTLY. The suffix says it: _pc is poly
+ * clipping, _wc is the rectangle alone.
+ *
+ * So a polygon in force does not clip an alpha or a blend draw at all. Q29's
+ * first version applied Q28's row split to them, which is the more "correct"
+ * thing to do and is wrong: it left 992 pixels of a ground tile unpainted in
+ * the shape of the tile's own left edge cut by the ray - a triangle, because
+ * the diamond's edge sloped and the ray did not. The scene keeps the cell, and
+ * what it now tests is that the polygon is IGNORED.
+ *
+ * NC-29-poly_clip applies the split anyway, which is the mistake this paragraph
+ * exists because I made.
+ */
+static void q29_emit(gpu3_draw_params_t &p, bool poly, int sl  CLIP_NUM_DEF)
+{
+	const bool alpha = p.alpha_mask != 0;
+	q29_slot_t &qs = q29_s[ (unsigned)sl < (unsigned)Q29_SLOTS ? sl : 0 ];
+	if(  !poly  ||  q29_ctl != Q29_CTL_POLY_CLIP  ) {
+		if(  gpu3_draw_sprite( &p )  ) {
+			if(  alpha  ) { qs.quads_alpha++; } else { qs.quads_blend++; }
+		}
+		return;
+	}
+	/*
+	 * §30. The polygon is read HERE, on the producer, exactly as Q28 does for
+	 * an ordinary sprite: one clipped draw becomes one draw per run of rows
+	 * sharing an x-interval. Software applies the polygon inside the same row
+	 * loop that composites, so "clip the geometry, then composite what
+	 * survives" is what a narrowed rectangle per run means - and the two orders
+	 * cannot disagree, because a removed pixel is never composited at all.
+	 */
+	const int psl = Q28_SLOT();
+	const q28_state_t &st = q28_st[ q28_slot_of( psl ) ];
+	const clip_dimension rect = CLIP.rect;
+	q29_alpha_poly_split++;
+	q28_walk_rows( st, psl, p.org_y, p.sprite_h, rect,
+	               [&](int rx0, int ry0, int rx1, int ry1) {
+		gpu3_draw_params_t q = p;
+		q.clip_x0 = max( rect.x,  (scr_coord_val)rx0 );
+		q.clip_y0 = max( rect.y,  (scr_coord_val)ry0 );
+		q.clip_x1 = min( rect.xx, (scr_coord_val)rx1 );
+		q.clip_y1 = min( rect.yy, (scr_coord_val)ry1 );
+		if(  q.clip_x1 > q.clip_x0  &&  q.clip_y1 > q.clip_y0  ) {
+			if(  gpu3_draw_sprite( &q )  ) {
+				if(  alpha  ) { qs.quads_alpha++; } else { qs.quads_blend++; }
+			}
+		}
+	} );
+}
+
+
+/*
+ * simgraph16_draw_rezoomed_img_alpha(), reproduced.
+ *
+ * ALPHA_MODEL. Two images and a channel selection:
+ *
+ *   base    images[n].data[0]      the day/night RECODED copy, player 0
+ *   mask    images[alpha_n]        the RAW image, never recoded
+ *   flags   ALPHA_RED|GREEN|BLUE   which 15bpp channels of a mask texel count
+ *
+ * and per texel, in trunk's alpha() at simgraph16.cc:3075:
+ *
+ *   alpha_value = sum of the selected 5-bit channels     (0..31, 62 or 93)
+ *   > 30   opaque, the source word is copied
+ *   1..30  += 1 above 15, then colors_blend_alpha32(dest, src, alpha_value)
+ *   0      the destination is NOT WRITTEN
+ *
+ * Neither player_nr nor daynight is consulted: trunk calls recode_img(n, 0),
+ * which uses rgbmap_day_night unconditionally. So player 0 and the day/night
+ * table are the contract, exactly as Q27 found for draw_img_aux.
+ */
+static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id alphamap,
+                                              const unsigned alpha_flags,
+                                              scr_coord_val xp, scr_coord_val yp,
+                                              const bool  CLIP_NUM_DEF)
+{
+	if(  !q29_enabled  ) { return; }
+	if(  n >= anz_images  ||  !images  ) { q29_unsup_alpha++; return; }
+	const gimd *im = &images[n];
+	if(  im->h <= 0  ||  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+
+	image_id mask = alphamap;
+	// NC-29-wrong_mask: a mask that belongs to another tile. The pair key moves
+	// with it, so the witness is an atlas entry as well as a picture.
+	if(  q29_ctl == Q29_CTL_WRONG_MASK  ) {
+		// The base image as its own mask. Picking a neighbouring id was the
+		// first version and it was INERT: nothing next to the real mask had the
+		// same dimensions, so the pair was refused and the draw came out right.
+		// The base always matches itself, so this pair is always legal and
+		// always wrong.
+		mask = n;
+	}
+
+	unsigned flags = alpha_flags & 7;
+	int pid = -1;
+	if(  q29_ctl == Q29_CTL_NO_MASK  ) {
+		// NC-29-no_mask: the base with no alpha source at all. The draw becomes
+		// an ordinary opaque sprite, which is §53 and §58 at once - and it is
+		// one mutation, because "no mask" and "ignore the mask" are the same
+		// state here rather than two.
+		flags = 0;
+	}
+	else {
+		if(  mask >= anz_images  ||  images[mask].base_data == NULL  ) { q29_unsup_alpha++; return; }
+		pid = q29_pair_id( n, mask );
+		if(  pid < 0  ) { q29_unsup_alpha++; return; }
+	}
+
+	const scr_coord_val x = im->x + xp, y = im->y + yp;
+	const scr_coord_val w = im->w,      h = im->h;
+	if(  x >= CLIP.rect.xx  ||  y >= CLIP.rect.yy  ||  x + w <= CLIP.rect.x  ||  y + h <= CLIP.rect.y  ) {
+		sprites_skipped_invisible++;
+		return;
+	}
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+
+	// A pair gets its own key space. Bit 31 is free: an image id is far below
+	// 2^27 and the plain key is (n << 4) | zoom.
+	const uint32 key = (flags != 0)
+	                   ? (0x80000000u | ((uint32)pid << 4) | (uint32)zoom_factor)
+	                   : (((uint32)n << 4) | (uint32)zoom_factor);
+	const int rows = (flags != 0) ? 2 * h : h;
+
+	if(  !gpu3_sprite_resident( key )  ) {
+		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)rows  CLIP_NUM_PAR );
+		decodes++;
+		bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
+		if(  ok  &&  flags != 0  ) {
+			ok = rle_to_rect( images[mask].base_data, images[mask].len, w, h,
+			                  rect + (size_t)w * (size_t)h );
+		}
+		if(  !ok  ) { decode_failures++; return; }
+		if(  !gpu3_bind_sprite_ex( key, 0, night_shift, 0, w, h, rows, rect )  ) { return; }
+	}
+	else if(  !gpu3_bind_sprite_ex( key, 0, night_shift, 0, w, h, rows, NULL )  ) { return; }
+
+	gpu3_draw_params_t p;
+	memset( &p, 0, sizeof(p) );
+	p.player     = 0;
+	p.daynight   = (q29_ctl == Q29_CTL_WRONG_DAYNIGHT) ? 0 : 1;
+	p.recoded    = (q29_ctl == Q29_CTL_WRONG_DAYNIGHT) ? 0 : 1;
+	p.blend      = 0;
+	p.alpha_mask = (int)flags;
+	p.breaks     = q29_breaks();
+	p.sprite_w   = w;
+	p.sprite_h   = h;
+	p.org_x      = x;
+	p.org_y      = y;
+	p.clip_x0 = CLIP.rect.x;  p.clip_y0 = CLIP.rect.y;
+	p.clip_x1 = CLIP.rect.xx; p.clip_y1 = CLIP.rect.yy;
+	p.background = clear_colour;
+
+	const int sl = Q29_SLOT();
+	if(  (unsigned)sl < (unsigned)Q29_SLOTS  ) { q29_s[sl].drawn_alpha++; }
+	q29_emit( p, q29_poly_in_force( sl ), sl  CLIP_NUM_PAR );
+}
+
+
+/*
+ * simgraph16_draw_rezoomed_img_blend(), reproduced.
+ *
+ * BLEND_MODEL. The image goes through one of SIX procedures, chosen by two
+ * fields of the FLAGGED_PIXVAL and nothing else:
+ *
+ *   blend[0..2]    dest = blend25|50|75( dest, the sprite's own texel )
+ *   outline[0..2]  dest = blend25|50|75( dest, the COLOUR in the low 16 bits )
+ *
+ * and the difference between the two families is which operand the sprite
+ * supplies: its colour, or only its shape. Everything else is the ordinary
+ * recoded day/night draw - trunk calls recode_img(n, 0) and reads data[0], so
+ * player_nr and daynight are not consulted here either.
+ *
+ * The blend25/50/75 formulas already existed in this renderer's shader from
+ * Q14b and were re-checked against trunk's four special cases in Q18. What Q29
+ * adds is the outline family, and it is one bit.
+ */
+static void gpu3_draw_rezoomed_img_blend_real(const image_id n, scr_coord_val xp, scr_coord_val yp,
+                                              const FLAGGED_PIXVAL colour, const bool  CLIP_NUM_DEF)
+{
+	if(  !q29_enabled  ) { return; }
+	if(  n >= anz_images  ||  !images  ) { q29_unsup_blend++; return; }
+	const gimd *im = &images[n];
+	if(  im->h <= 0  ||  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+
+	const int mode = (int)((colour & TRANSPARENT_FLAGS) / TRANSPARENT25_FLAG);
+	if(  mode < 1  ||  mode > 3  ) {
+		// trunk indexes blend[mode - 1] with no bounds check, so a call with no
+		// transparency flag reads before the array. Named and refused: there is
+		// no behaviour here to be faithful to.
+		q29_unsup_blend++;
+		return;
+	}
+
+	const scr_coord_val x = im->x + xp, y = im->y + yp;
+	const scr_coord_val w = im->w,      h = im->h;
+	if(  x >= CLIP.rect.xx  ||  y >= CLIP.rect.yy  ||  x + w <= CLIP.rect.x  ||  y + h <= CLIP.rect.y  ) {
+		sprites_skipped_invisible++;
+		return;
+	}
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+
+	// The SAME entry an ordinary draw of this image uses: the atlas holds raw
+	// indices and the shader resolves them, so a blend needs no copy of its own.
+	const uint32 key = ((uint32)n << 4) | (uint32)zoom_factor;
+	if(  !gpu3_sprite_resident( key )  ) {
+		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
+		decodes++;
+		if(  !rle_to_rect( im->base_data, im->len, w, h, rect )  ) { decode_failures++; return; }
+		if(  !gpu3_bind_sprite( key, 0, night_shift, 0, w, h, rect )  ) { return; }
+	}
+	else if(  !gpu3_bind_sprite( key, 0, night_shift, 0, w, h, NULL )  ) { return; }
+
+	gpu3_draw_params_t p;
+	memset( &p, 0, sizeof(p) );
+	p.player      = 0;
+	p.daynight    = 1;                    // recode_img uses rgbmap_day_night
+	p.recoded     = 1;
+	p.blend       = mode;
+	p.outline_src = (colour & OUTLINE_FLAG) ? 1 : 0;
+	p.outline     = (PIXVAL)(colour & 0xFFFFu);
+	p.breaks      = q29_breaks();
+	p.sprite_w    = w;
+	p.sprite_h    = h;
+	p.org_x       = x;
+	p.org_y       = y;
+	p.clip_x0 = CLIP.rect.x;  p.clip_y0 = CLIP.rect.y;
+	p.clip_x1 = CLIP.rect.xx; p.clip_y1 = CLIP.rect.yy;
+	p.background  = clear_colour;
+
+	if(  q29_ctl == Q29_CTL_FORCE_OPAQUE  ) { p.blend = 0; p.outline_src = 0; }
+	if(  q29_ctl == Q29_CTL_NO_OUTLINE    ) { p.outline_src = 0; }
+	if(  q29_ctl == Q29_CTL_WRONG_FACTOR  &&  p.blend > 0  ) { p.blend = (p.blend % 3) + 1; }
+
+	const int sl = Q29_SLOT();
+	if(  (unsigned)sl < (unsigned)Q29_SLOTS  ) { q29_s[sl].drawn_blend++; }
+	q29_emit( p, q29_poly_in_force( sl ), sl  CLIP_NUM_PAR );
+}
+
+static void q29_census_common(int sl, bool poly, bool partial, sint8 player_nr, bool daynight, bool dirty)
+{
+	q29_slot_t &q = q29_s[sl];
+	q.who = (sl == MAX_THREADS) ? 1 : 2;
+	if(  poly     ) { q.poly_active++; }
+	if(  partial  ) { q.clip_partial++; }
+	if(  player_nr != 0  ) { q.player_nz++; }
+	if(  daynight ) { q.daynight_true++; }
+	if(  dirty    ) { q.dirty_true++; }
+	if(  zoom_factor != ZOOM_NEUTRAL  ) { q.zoom_other++; }
+}
+
+static void q29_census_blend(image_id n, scr_coord_val, scr_coord_val, sint8 player_nr,
+                             FLAGGED_PIXVAL colour, bool daynight, bool dirty  CLIP_NUM_DEF)
+{
+	const int sl = Q29_SLOT();
+	if(  (unsigned)sl >= (unsigned)Q29_SLOTS  ) { return; }
+	q29_slot_t &q = q29_s[sl];
+	q.calls_blend++;
+	const bool poly = q29_poly_in_force( sl );
+	const bool partial = !(CLIP.rect.x <= 0 && CLIP.rect.y <= 0
+	                       && CLIP.rect.xx >= disp_actual_width && CLIP.rect.yy >= disp_height);
+	q29_census_common( sl, poly, partial, player_nr, daynight, dirty );
+	const unsigned mode = (colour & TRANSPARENT_FLAGS) / TRANSPARENT25_FLAG;
+	q.blendmode_seen |= (1u << (mode & 7));
+	if(  colour & OUTLINE_FLAG  ) { q.outline_calls++; }
+	if(  !q25_census  ) { return; }
+	uint8 flags = 0xFF;
+	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
+	const uint64 key = (uint64)(mode & 7)
+	                 | ((uint64)((colour & OUTLINE_FLAG) ? 1 : 0) <<  3)
+	                 | ((uint64)(uint8)player_nr                  <<  4)
+	                 | ((uint64)(daynight ? 1 : 0)                << 12)
+	                 | ((uint64)(dirty    ? 1 : 0)                << 13)
+	                 | ((uint64)(poly     ? 1 : 0)                << 14)
+	                 | ((uint64)(partial  ? 1 : 0)                << 15)
+	                 | ((uint64)flags                             << 16)
+	                 | ((uint64)zoom_factor                       << 24)
+	                 | ((uint64)(colour & 0xFFFFu)                << 32);
+	q29_note_sig( CB_draw_rezoomed_img_blend, key, sl );
+	if(  q29_lock  ) {
+		SDL_LockMutex( q29_lock );
+		bool seen = false;
+		for(  long i = 0;  i < q29_n_blend_imgs;  i++  ) {
+			if(  q29_blend_img[i].img == n  &&  q29_blend_img[i].colour == (uint16)(colour & 0xFFFFu)  ) {
+				q29_blend_img[i].calls++; seen = true; break;
+			}
+		}
+		if(  !seen  &&  q29_n_blend_imgs < Q29_PAIRS  ) {
+			q29_blend_img[q29_n_blend_imgs].img = n;
+			q29_blend_img[q29_n_blend_imgs].colour = (uint16)(colour & 0xFFFFu);
+			q29_blend_img[q29_n_blend_imgs].calls = 1;
+			q29_n_blend_imgs++;
+		}
+		SDL_UnlockMutex( q29_lock );
+	}
+}
+
+static void q29_census_alpha(image_id n, image_id alphamap, unsigned alpha_flags,
+                             scr_coord_val, scr_coord_val, sint8 player_nr,
+                             FLAGGED_PIXVAL colour, bool daynight, bool dirty  CLIP_NUM_DEF)
+{
+	const int sl = Q29_SLOT();
+	if(  (unsigned)sl >= (unsigned)Q29_SLOTS  ) { return; }
+	q29_slot_t &q = q29_s[sl];
+	q.calls_alpha++;
+	const bool poly = q29_poly_in_force( sl );
+	const bool partial = !(CLIP.rect.x <= 0 && CLIP.rect.y <= 0
+	                       && CLIP.rect.xx >= disp_actual_width && CLIP.rect.yy >= disp_height);
+	q29_census_common( sl, poly, partial, player_nr, daynight, dirty );
+	q.alphaflags_seen |= (1u << (alpha_flags & 7));
+	if(  alphamap == IMG_EMPTY  ) { q.alpha_no_map++; }
+	if(  n >= anz_images  ||  alphamap >= anz_images  ) { q.alpha_bad_id++; }
+	if(  !q25_census  ) { return; }
+	if(  n < anz_images  &&  alphamap < anz_images  ) { q29_note_pair( n, alphamap, alpha_flags, sl ); }
+	uint8 flags = 0xFF;
+	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
+	const uint64 key = (uint64)(alpha_flags & 7)
+	                 | ((uint64)((colour & TRANSPARENT_FLAGS) / TRANSPARENT25_FLAG) <<  3)
+	                 | ((uint64)(uint8)player_nr                  <<  6)
+	                 | ((uint64)(daynight ? 1 : 0)                << 14)
+	                 | ((uint64)(dirty    ? 1 : 0)                << 15)
+	                 | ((uint64)(poly     ? 1 : 0)                << 16)
+	                 | ((uint64)(partial  ? 1 : 0)                << 17)
+	                 | ((uint64)flags                             << 18)
+	                 | ((uint64)zoom_factor                       << 26)
+	                 | ((uint64)(colour & 0xFFFFu)                << 32);
+	q29_note_sig( CB_draw_rezoomed_img_alpha, key, sl );
+}
+
+
+static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_rezoomed_img_blend );
 	Q26_SCOPE( CB_draw_rezoomed_img_blend );
+	q29_census_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+	gpu3_draw_rezoomed_img_blend_real( n, xp, yp, colour, dirty  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_blend, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -4097,10 +4832,12 @@ static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val, scr_co
 	q25_note_mode( CB_draw_rezoomed_img_blend, key );
 }
 
-static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val, scr_coord_val, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_rezoomed_img_alpha );
 	Q26_SCOPE( CB_draw_rezoomed_img_alpha );
+	q29_census_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+	gpu3_draw_rezoomed_img_alpha_real( n, alphamap, alpha_flags, xp, yp, dirty  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_alpha, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -4132,8 +4869,42 @@ static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val
 	                                  " implemented and is refused rather than approximated",
 	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
 }
-static void gpu3_draw_base_img_blend(const image_id, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, const bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img_blend ); }
-static void gpu3_draw_base_img_alpha(const image_id, const image_id, const unsigned, scr_coord_val, scr_coord_val, const sint8, const FLAGGED_PIXVAL, const bool, bool  CLIP_NUM_DEF_NOUSE) { note( CB_draw_base_img_alpha ); }
+/*
+ * trunk's base_img variants delegate to the rezoomed ones whenever the tile
+ * raster equals the base tile raster, which is what zoom 1/1 means - and this
+ * renderer refuses every other zoom. So the delegation is the whole
+ * implementation, exactly as gpu3_draw_base_img already does it, and the other
+ * branch is refused rather than approximated.
+ *
+ * Neither is reached by the real workload (0 calls in the census). They are
+ * here because the delegation is three lines and leaving them UNSUPPORTED would
+ * have made the Q30 handoff table claim a gap that does not exist.
+ */
+static void gpu3_draw_base_img_blend(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF)
+{
+	note( CB_draw_base_img_blend );
+	Q26_SCOPE( CB_draw_base_img_blend );
+	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
+		gfx->draw_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+		return;
+	}
+	dbg->error( "gpu3_draw_base_img_blend", "tile raster %d != base %d: the unzoomed path is"
+	                                        " not implemented and is refused rather than approximated",
+	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+}
+
+static void gpu3_draw_base_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, bool dirty  CLIP_NUM_DEF)
+{
+	note( CB_draw_base_img_alpha );
+	Q26_SCOPE( CB_draw_base_img_alpha );
+	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
+		gfx->draw_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+		return;
+	}
+	dbg->error( "gpu3_draw_base_img_alpha", "tile raster %d != base %d: the unzoomed path is"
+	                                        " not implemented and is refused rather than approximated",
+	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+}
 static void gpu3_draw_stretch_map(const stretch_map_t &imag, scr_rect area)
 {
 	note( CB_draw_stretch_map );
@@ -5263,6 +6034,117 @@ static void gpu3_report()
 	}
 
 	/* ------------------------------------------------------------------ */
+	/* Q29: alpha and blend census                                        */
+	/* ------------------------------------------------------------------ */
+	{
+		long a = 0, b = 0, owner_a = 0, worker_a = 0, owner_b = 0, worker_b = 0;
+		long nomap = 0, badid = 0, poly = 0, partial = 0, plnz = 0, dn = 0;
+		long outl = 0, zoomo = 0, dirty = 0, sigov = 0, pairov = 0;
+		uint32 bmodes = 0, aflags = 0;
+		int slots = 0;
+		for(  int i = 0;  i < Q29_SLOTS;  i++  ) {
+			const q29_slot_t &q = q29_s[i];
+			if(  q.calls_alpha == 0  &&  q.calls_blend == 0  ) { continue; }
+			slots++;
+			a += q.calls_alpha; b += q.calls_blend;
+			if(  q.who == 1  ) { owner_a += q.calls_alpha; owner_b += q.calls_blend; }
+			else               { worker_a += q.calls_alpha; worker_b += q.calls_blend; }
+			nomap += q.alpha_no_map; badid += q.alpha_bad_id;
+			poly += q.poly_active; partial += q.clip_partial;
+			plnz += q.player_nz; dn += q.daynight_true; dirty += q.dirty_true;
+			outl += q.outline_calls; zoomo += q.zoom_other;
+			sigov += q.sig_overflow; pairov += q.pair_overflow;
+			bmodes |= q.blendmode_seen; aflags |= q.alphaflags_seen;
+		}
+		dbg->message( "q29", "alpha=%ld (owner=%ld worker=%ld) blend=%ld (owner=%ld worker=%ld)"
+		              " producer_slots=%d", a, owner_a, worker_a, b, owner_b, worker_b, slots );
+		dbg->message( "q29", "note() counters: alpha=%ld blend=%ld | lost_increments alpha=%ld"
+		              " blend=%ld (plain long, twelve producers)",
+		              cb_calls[CB_draw_rezoomed_img_alpha], cb_calls[CB_draw_rezoomed_img_blend],
+		              a - cb_calls[CB_draw_rezoomed_img_alpha],
+		              b - cb_calls[CB_draw_rezoomed_img_blend] );
+		dbg->message( "q29", "alpha_no_map=%ld alpha_bad_id=%ld poly_active=%ld clip_partial=%ld"
+		              " player_nz=%ld daynight_true=%ld dirty_true=%ld zoom_other=%ld",
+		              nomap, badid, poly, partial, plnz, dn, dirty, zoomo );
+		char mb[96]; int mp = 0;
+		for(  int v = 0;  v < 8  &&  mp < 80;  v++  ) {
+			if(  bmodes & (1u << v)  ) { mp += snprintf( mb + mp, sizeof(mb) - mp, "%d ", v ); }
+		}
+		mb[mp] = 0;
+		char ab[96]; int ap = 0;
+		for(  int v = 0;  v < 8  &&  ap < 80;  v++  ) {
+			if(  aflags & (1u << v)  ) { ap += snprintf( ab + ap, sizeof(ab) - ap, "%d ", v ); }
+		}
+		ab[ap] = 0;
+		dbg->message( "q29", "blend modes seen: %s| outline_calls=%ld | alpha_flags seen: %s",
+		              mb, outl, ab );
+		dbg->message( "q29", "unique_alpha_signatures=%ld unique_blend_signatures=%ld"
+		              " sig_overflow=%ld pair_overflow=%ld",
+		              q29_unique_alpha_sigs, q29_unique_blend_sigs, sigov, pairov );
+		long same = 0, diff = 0, unwalkable = 0, tz = 0, tm = 0, to = 0;
+		for(  long i = 0;  i < q29_n_pairs;  i++  ) {
+			const q29_pair_t &pr = q29_pair[i];
+			if(       pr.structure == 1  ) { same++; }
+			else if(  pr.structure == 2  ) { diff++; }
+			else                           { unwalkable++; }
+			tz += pr.tex_zero; tm += pr.tex_mid; to += pr.tex_opaque;
+		}
+		dbg->message( "q29", "unique (base,mask,flags) triples=%ld | run structure: same=%ld"
+		              " DIFFERENT=%ld unwalkable=%ld walk_failures=%ld",
+		              q29_n_pairs, same, diff, unwalkable, q29_pair_walk_failed );
+		dbg->message( "q29", "mask texels: zero=%ld intermediate=%ld opaque=%ld total=%ld",
+		              tz, tm, to, tz + tm + to );
+		for(  long i = 0;  i < q29_n_pairs  &&  i < 40;  i++  ) {
+			const q29_pair_t &pr = q29_pair[i];
+			dbg->message( "q29_pair", "base=%-5u mask=%-5u flags=%d calls=%-8ld struct=%s src=%s"
+			              " base=%dx%d@%d,%d mask=%dx%d@%d,%d a0=%ld amid=%ld aop=%ld",
+			              pr.base, pr.mask, (int)pr.flags, pr.calls,
+			              pr.structure == 1 ? "same" : (pr.structure == 2 ? "DIFF" : "n/a"),
+			              pr.src_kind == 1 ? "zoom" : "base",
+			              (int)pr.bw, (int)pr.bh, (int)pr.bx, (int)pr.by,
+			              (int)pr.mw, (int)pr.mh, (int)pr.mx, (int)pr.my,
+			              pr.tex_zero, pr.tex_mid, pr.tex_opaque );
+		}
+		long da = 0, db = 0, qa = 0, qb = 0;
+		for(  int i = 0;  i < Q29_SLOTS;  i++  ) {
+			da += q29_s[i].drawn_alpha; db += q29_s[i].drawn_blend;
+			qa += q29_s[i].quads_alpha; qb += q29_s[i].quads_blend;
+		}
+		dbg->message( "q29", "IMPLEMENTATION alpha_drawn=%ld alpha_quads=%ld blend_drawn=%ld"
+		              " blend_quads=%ld poly_splits=%ld | quads/alpha=%.4f quads/blend=%.4f",
+		              da, qa, db, qb, q29_alpha_poly_split,
+		              da ? (double)qa / (double)da : 0.0,
+		              db ? (double)qb / (double)db : 0.0 );
+		dbg->message( "q29", "unsupported alpha=%ld blend=%ld | refused dims=%ld structure=%ld"
+		              " table_full=%ld | pairs_resident=%d pair_texels=%ld",
+		              q29_unsup_alpha, q29_unsup_blend, q29_refused_dims,
+		              q29_refused_structure, q29_refused_full, q29_n_ent, q29_pair_texels );
+		/*
+		 * §67. Coverage is (calls - unsupported) / calls, and the denominator is
+		 * the per-slot count rather than note()'s: note() is a plain long shared
+		 * by twelve producers and loses increments, so using it would inflate
+		 * coverage by exactly the number of calls it failed to see.
+		 */
+		dbg->message( "q29", "COVERAGE alpha handled=%ld unsupported=%ld of %ld = %.4f %%"
+		              " | blend handled=%ld unsupported=%ld of %ld = %.4f %%",
+		              a - q29_unsup_alpha, q29_unsup_alpha, a,
+		              a ? 100.0 * (double)(a - q29_unsup_alpha) / (double)a : 0.0,
+		              b - q29_unsup_blend, q29_unsup_blend, b,
+		              b ? 100.0 * (double)(b - q29_unsup_blend) / (double)b : 0.0 );
+		for(  long i = 0;  i < q29_n_blend_imgs  &&  i < 20;  i++  ) {
+			dbg->message( "q29_blend", "image=%-6u colour=%04x calls=%ld",
+			              q29_blend_img[i].img, (unsigned)q29_blend_img[i].colour,
+			              q29_blend_img[i].calls );
+		}
+		for(  int i = 0;  i < Q29_SIGS;  i++  ) {
+			const q29_sig_t &g = q29_sig[i];
+			if(  !g.calls  ) { continue; }
+			dbg->message( "q29_sig", "%-24s key=%016llx calls=%ld",
+			              cb_name[g.cb], (unsigned long long)g.key, g.calls );
+		}
+	}
+
+	/* ------------------------------------------------------------------ */
 	/* Q27: draw_img_aux                                                  */
 	/* ------------------------------------------------------------------ */
 	{
@@ -6295,6 +7177,348 @@ static void gpu3_q27_block(int sw, int sh)
  * sequence whose whole point is that the second sprite must not be clipped by
  * the first polygon.
  */
+
+/* ======================================================================= */
+/* Q29: the alpha scene and its oracle                                     */
+/* ======================================================================= */
+
+/*
+ * §47/§48. The scene draws REAL pakset images, and the graded regions are not
+ * invented: the API takes no alpha value at all, so there is no 25/50/75 to ask
+ * for. What varies the alpha is which CHANNELS of the mask are counted, and the
+ * pak's own mask decides the rest. Forcing a ladder of levels here would have
+ * been a scene about a parameter that does not exist.
+ *
+ * The pair is found by scanning the registry, the same way every phase since
+ * Q16b has found its images, and for the same reason: a pair this file
+ * synthesised would answer a question nobody asked. The scan is O(n) rather
+ * than O(n^2) - each image gets a hash of its RUN STRUCTURE, and two images can
+ * only be a legal pair if those hashes agree, so the buckets do the pairing.
+ */
+
+#define Q29_MAX_PROBES 28
+
+struct q29_probe_t {
+	char name[28];
+	int  x, y;      ///< the pixel under test
+	int  ox, oy;    ///< the same pixel of an identical OPAQUE cell
+	int  px, py;    ///< a pixel of the bare plate
+	int  want;      ///< 0 plate untouched, 1 opaque source, 2 strictly between
+};
+static q29_probe_t q29_probe[Q29_MAX_PROBES];
+static int  q29_n_probes = 0;
+static bool q29_scene_on = false;
+static long q29_scene_draws = 0;
+static image_id q29_scene_base = IMG_EMPTY;
+static image_id q29_scene_mask = IMG_EMPTY;
+static unsigned q29_scene_flags = 0;
+static int  q29_pz_x = -1, q29_pz_y = -1;   ///< a texel whose alpha is 0
+static int  q29_pm_x = -1, q29_pm_y = -1;   ///< ... strictly between 1 and 30
+static int  q29_po_x = -1, q29_po_y = -1;   ///< ... above 30
+
+static uint64 q29_struct_hash(const gimd *im)
+{
+	const PIXVAL *sp = im->base_data;
+	if(  !sp  ||  im->h <= 0  ) { return 0; }
+	const PIXVAL *const send = sp + im->len;
+	uint64 h = 1469598103934665603ULL;
+	h ^= (uint64)(uint16)im->w; h *= 1099511628211ULL;
+	h ^= (uint64)(uint16)im->h; h *= 1099511628211ULL;
+	for(  int y = 0;  y < im->h;  y++  ) {
+		if(  sp >= send  ) { return 0; }
+		uint16 c = *sp++;
+		h ^= c; h *= 1099511628211ULL;
+		for(;;) {
+			if(  sp >= send  ) { return 0; }
+			const uint16 r = (uint16)((*sp++) & ~TRANSPARENT_RUN);
+			h ^= (uint64)r | 0x10000ULL; h *= 1099511628211ULL;
+			if(  sp + r > send  ) { return 0; }
+			sp += r;
+			if(  sp >= send  ) { return 0; }
+			c = *sp++;
+			h ^= (uint64)c | 0x20000ULL; h *= 1099511628211ULL;
+			if(  c == 0  ) { break; }
+		}
+	}
+	return h;
+}
+
+/// trunk's alpha_value for one mask word under one channel selection.
+static inline int q29_alpha_of(PIXVAL word, unsigned flags)
+{
+	PIXVAL m = 0;
+	if(  flags & ALPHA_RED    ) { m |= 0x7c00; }
+	if(  flags & ALPHA_GREEN  ) { m |= 0x03e0; }
+	if(  flags & ALPHA_BLUE   ) { m |= 0x001f; }
+	const uint16 masked = (uint16)(word & m);
+	return (masked & 0x1f) + ((masked >> 5) & 0x1f) + ((masked >> 10) & 0x1f);
+}
+
+/*
+ * Find a real (base, mask) pair, the channel selection that makes it graded,
+ * and one texel of each of the three outcomes. Every one of those is a
+ * MEASUREMENT of the pakset, so a probe can say "this texel must come out
+ * strictly between" and mean it.
+ */
+static bool gpu3_pick_alpha_pair()
+{
+	if(  anz_images <= 0  ||  !images  ) { return false; }
+	uint64 *hash = MALLOCN( uint64, anz_images );
+	for(  image_id i = 0;  i < anz_images;  i++  ) {
+		hash[i] = (images[i].h > 0  &&  images[i].base_data) ? q29_struct_hash( &images[i] ) : 0;
+	}
+
+	int best_score = 0;
+	image_id best_b = IMG_EMPTY, best_m = IMG_EMPTY;
+	unsigned best_f = 0;
+	PIXVAL *buf = NULL, *bbuf = NULL;
+	size_t buf_cap = 0, bcap = 0;
+
+	for(  image_id i = 0;  i < anz_images;  i++  ) {
+		if(  hash[i] == 0  ) { continue; }
+		for(  image_id j = i + 1;  j < anz_images  &&  j < i + 4096;  j++  ) {
+			if(  hash[j] != hash[i]  ) { continue; }
+			if(  images[j].w != images[i].w  ||  images[j].h != images[i].h  ) { continue; }
+			if(  !q29_same_structure( &images[i], &images[j] )  ) { continue; }
+			const size_t need = (size_t)images[j].w * (size_t)images[j].h;
+			if(  need > buf_cap  ) {
+				buf = (PIXVAL *)realloc( buf, sizeof(PIXVAL) * need );
+				if(  !buf  ) { free( hash ); return false; }
+				buf_cap = need;
+			}
+			if(  !rle_to_rect( images[j].base_data, images[j].len, images[j].w, images[j].h, buf )  ) { continue; }
+			/*
+			 * The two images must not be the same PICTURE. Requiring only the
+			 * same run structure let the scan pair an image with a duplicate of
+			 * itself, and everything downstream still looked right: the probes
+			 * classified correctly, the three renderers agreed - and
+			 * NC-29-wrong_mask, which swaps the mask for the base image, could
+			 * not change a pixel, because the two were the same bytes. A control
+			 * that cannot differ is not a control, and here it was the SCENE
+			 * that was too weak rather than the control that was wrong.
+			 */
+			if(  bcap < need  ) {
+				bbuf = (PIXVAL *)realloc( bbuf, sizeof(PIXVAL) * need );
+				if(  !bbuf  ) { free( hash ); free( buf ); return false; }
+				bcap = need;
+			}
+			if(  !rle_to_rect( images[i].base_data, images[i].len, images[i].w, images[i].h, bbuf )  ) { continue; }
+			if(  memcmp( bbuf, buf, sizeof(PIXVAL) * need ) == 0  ) { continue; }
+			static const unsigned cand[5] = { ALPHA_RED, ALPHA_GREEN, ALPHA_BLUE,
+			                                  ALPHA_GREEN | ALPHA_BLUE,
+			                                  ALPHA_RED | ALPHA_GREEN | ALPHA_BLUE };
+			for(  int c = 0;  c < 5;  c++  ) {
+				long z = 0, mid = 0, op = 0;
+				for(  size_t k = 0;  k < need;  k++  ) {
+					if(  buf[k] >= 0xFFE2  ) { continue; }     // a hole, never drawn
+					const int av = q29_alpha_of( buf[k], cand[c] );
+					if(       av == 0  ) { z++; }
+					else if(  av > 30  ) { op++; }
+					else                 { mid++; }
+				}
+				// All three outcomes have to be present, and among those the
+				// most graded wins: a pair with no intermediate texel would let
+				// the whole compositing formula go untested.
+				if(  z > 0  &&  op > 0  &&  mid > 0  ) {
+					const int score = (int)(mid < 100000 ? mid : 100000);
+					if(  score > best_score  ) {
+						best_score = score; best_b = i; best_m = j; best_f = cand[c];
+					}
+				}
+			}
+		}
+	}
+	free( hash );
+	free( bbuf );
+
+	if(  best_b == IMG_EMPTY  ) { free( buf ); return false; }
+	q29_scene_base = best_b; q29_scene_mask = best_m; q29_scene_flags = best_f;
+
+	// and the three representative texels
+	const int w = images[best_m].w, h = images[best_m].h;
+	if(  (size_t)w * (size_t)h > buf_cap  ) {
+		buf = (PIXVAL *)realloc( buf, sizeof(PIXVAL) * (size_t)w * (size_t)h );
+		buf_cap = (size_t)w * (size_t)h;
+	}
+	PIXVAL *base = MALLOCN( PIXVAL, (size_t)w * (size_t)h );
+	rle_to_rect( images[best_m].base_data, images[best_m].len, w, h, buf );
+	rle_to_rect( images[best_b].base_data, images[best_b].len, w, h, base );
+	for(  int y = 0;  y < h;  y++  ) {
+		for(  int x = 0;  x < w;  x++  ) {
+			const size_t k = (size_t)y * (size_t)w + (size_t)x;
+			// The BASE must paint here, or there is nothing to composite and
+			// the probe would be about a hole instead of about alpha.
+			if(  base[k] >= 0xFFE2  ||  buf[k] >= 0xFFE2  ) { continue; }
+			const int av = q29_alpha_of( buf[k], best_f );
+			if(       av == 0  &&  q29_pz_x < 0  ) { q29_pz_x = x; q29_pz_y = y; }
+			else if(  av > 30  &&  q29_po_x < 0  ) { q29_po_x = x; q29_po_y = y; }
+			else if(  av > 0  &&  av <= 30  &&  q29_pm_x < 0  ) { q29_pm_x = x; q29_pm_y = y; }
+		}
+	}
+	free( base );
+	free( buf );
+	dbg->message( "gpu3_scene", "SIMUTRANS_Q29_PAIR=%u,%u,%u  (graded texels %d)"
+	              "  zero@%d,%d mid@%d,%d opaque@%d,%d",
+	              (unsigned)best_b, (unsigned)best_m, best_f, best_score,
+	              q29_pz_x, q29_pz_y, q29_pm_x, q29_pm_y, q29_po_x, q29_po_y );
+	return true;
+}
+
+
+static void q29_add_probe(const char *name, int cx, int cy, int ox, int oy, int px, int py,
+                          int tx, int ty, int want)
+{
+	if(  q29_n_probes >= Q29_MAX_PROBES  ||  tx < 0  ||  ty < 0  ) { return; }
+	q29_probe_t &pr = q29_probe[q29_n_probes++];
+	snprintf( pr.name, sizeof(pr.name), "%s", name );
+	pr.x = cx + tx;  pr.y = cy + ty;
+	pr.ox = ox + tx; pr.oy = oy + ty;
+	pr.px = px + tx; pr.py = py + ty;
+	pr.want = want;
+}
+
+
+/*
+ * §27/§28/§30/§31/§32. One block, drawn through gfx-> so the software renderer
+ * executes the very same calls. Nothing here is GPU-specific and nothing is
+ * conditional on the renderer.
+ */
+static void gpu3_q29_block(int sw, int sh)
+{
+	if(  q29_scene_base == IMG_EMPTY  ||  q29_scene_mask == IMG_EMPTY  ) { return; }
+	const image_id b = q29_scene_base, m = q29_scene_mask;
+	const scr_rect oo = gfx->get_image_offset( b );
+	if(  oo.w <= 0  ||  oo.h <= 0  ) { return; }
+	const int cw = oo.w + 8, ch = oo.h + 8;
+	if(  sw < 6 * cw  ||  sh < 5 * ch  ) {
+		// Silence here would be captured as a clean picture of nothing, which
+		// is exactly the failure §65 is about.
+		dbg->error( "gpu3_q29", "screen %dx%d is too small for a %dx%d cell grid:"
+		                        " the scene is NOT drawn", sw, sh, cw, ch );
+		return;
+	}
+
+	q29_n_probes = 0;
+	long before = 0;
+	for(  int i = 0;  i < Q29_SLOTS;  i++  ) { before += q29_s[i].calls_alpha + q29_s[i].calls_blend; }
+
+	const PIXVAL plate = gfx->palette_lookup( COL_BLUE );
+	const PIXVAL c2    = gfx->palette_lookup( COL_RED );
+	const PIXVAL c3    = gfx->palette_lookup( COL_YELLOW );
+
+	// -------- row 1: the three references and the graded draw ---------------
+	// A cell is 'plate, then something'. The plate is the same colour in every
+	// cell, which is what makes 'untouched' a comparable answer.
+	const int r1 = 40;
+	const int xp0 = 20, xo0 = 20 + cw, xa0 = 20 + 2 * cw;
+	gfx->draw_rect_clipped( xp0, r1, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( xo0, r1, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( xa0, r1, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	// the opaque reference: the same base image, no mask
+	gfx->draw_img_aux( b, xo0 - oo.x, r1 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+	// the draw under test
+	gfx->draw_alpha( b, m, q29_scene_flags, xa0 - oo.x, r1 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+
+	q29_add_probe( "alpha_zero",   xa0, r1, xo0, r1, xp0, r1, q29_pz_x, q29_pz_y, 0 );
+	q29_add_probe( "alpha_mid",    xa0, r1, xo0, r1, xp0, r1, q29_pm_x, q29_pm_y, 2 );
+	q29_add_probe( "alpha_opaque", xa0, r1, xo0, r1, xp0, r1, q29_po_x, q29_po_y, 1 );
+
+	// -------- row 2: the same mask read through each channel ----------------
+	// §48 again: this is the only axis the API actually exposes.
+	const int r2 = r1 + ch;
+	static const unsigned chans[4] = { ALPHA_RED, ALPHA_GREEN, ALPHA_BLUE,
+	                                   ALPHA_RED | ALPHA_GREEN | ALPHA_BLUE };
+	for(  int k = 0;  k < 4;  k++  ) {
+		const int x = 20 + k * cw;
+		gfx->draw_rect_clipped( x, r2, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+		gfx->draw_alpha( b, m, chans[k], x - oo.x, r2 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	// -------- row 3: order. A then B, and B then A, overlapping -------------
+	// §28. The two cells differ only in the order of two calls, so a renderer
+	// that reorders them cannot produce the same picture twice.
+	const int r3 = r2 + ch;
+	const int ov = oo.w / 3;
+	const int xab = 20, xba = 20 + 2 * cw;
+	gfx->draw_rect_clipped( xab, r3, oo.w + ov, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( xba, r3, oo.w + ov, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	if(  q29_ctl == Q29_CTL_REORDER  ) {
+		// NC-29-reorder: the two draws of the A->B cell swapped. One mutation,
+		// and the B->A cell is left alone so the frame still contains the
+		// correct order somewhere - which is what makes the diff local.
+		gfx->draw_alpha( b, m, q29_scene_flags, xab + ov - oo.x, r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_alpha( b, m, q29_scene_flags, xab - oo.x,      r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+	else {
+		gfx->draw_alpha( b, m, q29_scene_flags, xab - oo.x,      r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+		gfx->draw_alpha( b, m, q29_scene_flags, xab + ov - oo.x, r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+		if(  q29_ctl == Q29_CTL_DUP  ) {
+			gfx->draw_alpha( b, m, q29_scene_flags, xab - oo.x, r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+		}
+	}
+	if(  q29_ctl != Q29_CTL_DROP  ) {
+		gfx->draw_alpha( b, m, q29_scene_flags, xba + ov - oo.x, r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	}
+	gfx->draw_alpha( b, m, q29_scene_flags, xba - oo.x, r3 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+
+	// -------- row 4: alpha against the other kinds of draw ------------------
+	// §26. primitive, normal sprite, alpha, normal sprite, alpha - all
+	// overlapping, so the order is observable rather than asserted.
+	const int r4 = r3 + ch;
+	gfx->draw_rect_clipped( 20, r4, 4 * cw, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( 40, r4 + 4, oo.w, oo.h - 8, c2, false  CLIP_NUM_DEFAULT );
+	gfx->draw_img_aux( b, 30 - oo.x, r4 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_alpha( b, m, q29_scene_flags, 60 - oo.x, r4 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_img_aux( b, 90 - oo.x, r4 - oo.y, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_alpha( b, m, q29_scene_flags, 120 - oo.x, r4 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->draw_rect_clipped( 150, r4 + 6, 24, oo.h - 12, c3, false  CLIP_NUM_DEFAULT );
+
+	// -------- row 5: the blend family, and alpha under both clips -----------
+	const int r5 = r4 + ch;
+	// §69: blend is a different callback and gets its own cells rather than
+	// being folded into the alpha ones because its call count is small.
+	static const struct { const char *n; FLAGGED_PIXVAL f; } bl[6] = {
+		{ "b25", TRANSPARENT25_FLAG },
+		{ "b50", TRANSPARENT50_FLAG },
+		{ "b75", TRANSPARENT75_FLAG },
+		{ "o25", TRANSPARENT25_FLAG | OUTLINE_FLAG },
+		{ "o50", TRANSPARENT50_FLAG | OUTLINE_FLAG },
+		{ "o75", TRANSPARENT75_FLAG | OUTLINE_FLAG },
+	};
+	for(  int k = 0;  k < 6;  k++  ) {
+		const int x = 20 + k * (oo.w / 2 + 6);
+		gfx->draw_rect_clipped( x, r5, oo.w / 2 + 4, oo.h, plate, false  CLIP_NUM_DEFAULT );
+		gfx->draw_blend( b, x - oo.x, r5 - oo.y, 0, bl[k].f | c3, true, false  CLIP_NUM_DEFAULT );
+	}
+
+	// §31: the rectangle clip cutting an alpha draw in half.
+	const int r6 = r5 + ch;
+	const int xr = 20;
+	gfx->draw_rect_clipped( xr, r6, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->set_clip_rect( xr, r6, oo.w / 2, oo.h  CLIP_NUM_DEFAULT, false );
+	gfx->draw_alpha( b, m, q29_scene_flags, xr - oo.x, r6 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->set_clip_rect( 0, 0, sw, sh  CLIP_NUM_DEFAULT, false );
+
+	/*
+	 * §30. Polygon clipping and alpha together. The real workload never puts
+	 * them together - poly_active was 0 in 533 200 alpha calls - so this cell is
+	 * the only place the combination is exercised at all, and it is here rather
+	 * than reported NOT_RUN because the combination costs nothing to support:
+	 * the row split already existed and the alpha draw goes through it unchanged.
+	 */
+	const int xq = 20 + 2 * cw;
+	gfx->draw_rect_clipped( xq, r6, oo.w, oo.h, plate, false  CLIP_NUM_DEFAULT );
+	gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+	gfx->add_poly_clip( xq + oo.w / 2, r6 - 4, xq + oo.w / 2, r6 + oo.h + 4, 1  CLIP_NUM_DEFAULT );
+	gfx->activate_ribi_clip( 15  CLIP_NUM_DEFAULT );
+	gfx->draw_alpha( b, m, q29_scene_flags, xq - oo.x, r6 - oo.y, 0, 0, true, false  CLIP_NUM_DEFAULT );
+	gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+
+	long after = 0;
+	for(  int i = 0;  i < Q29_SLOTS;  i++  ) { after += q29_s[i].calls_alpha + q29_s[i].calls_blend; }
+	q29_scene_draws = after - before;
+}
+
 static void gpu3_q28_block(int sw, int sh)
 {
 	if(  q19_n_img <= 0  ) { return; }
@@ -7385,7 +8609,19 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 	for(  int i = 0;  i < q27_n_pairs;  i++  ) { q27_cmp_total += q27_pair_cmp[i]; }
 
 	const char *verdict = "ORACLE_VALID";
-	if(  q28_scene_on  ) {
+	if(  q29_scene_on  ) {
+		/*
+		 * §65/§66. The scene is exercised only if an alpha or blend call
+		 * happened inside the frame that was CAPTURED. Counting over the run
+		 * would not do: the menus draw before the scene does, so a run whose
+		 * scene never executed would still show a positive total and a
+		 * perfectly clean picture of nothing.
+		 */
+		if(  q4a1_capture_attempts <= 0  ||  q4a1_readback_ok <= 0  ) { verdict = "ORACLE_INVALID"; }
+		else if(  q29_n_probes <= 0  ) { verdict = "ORACLE_INVALID"; }
+		else if(  q29_scene_draws <= 0  ) { verdict = "SCENE_NOT_EXERCISED"; }
+	}
+	else if(  q28_scene_on  ) {
 		// §86. The Q28 scene is exercised only if a polygon-clipped draw
 		// happened in the frame that was captured. A run whose polygon state
 		// never became active would otherwise capture a perfectly clean picture
@@ -7442,6 +8678,49 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 		}
 		fprintf( f, "q27_calls_captured_frame %ld\nq27_pairs %d\nq27_compared_pixels %ld\n",
 		         q27_calls_at_capture, q27_n_pairs, q27_cmp_total );
+		if(  q29_scene_on  ) {
+			fprintf( f, "q29_calls_captured %ld\nq29_probes %d\nq29_pair %u,%u,%u\n",
+			         q29_scene_draws, q29_n_probes,
+			         (unsigned)q29_scene_base, (unsigned)q29_scene_mask, q29_scene_flags );
+			/*
+			 * §49. Three answers, not two, and the third is the one that
+			 * matters: a texel whose mask value is between 1 and 30 must come
+			 * out STRICTLY BETWEEN the plate and the opaque source. Equal to
+			 * either end would be a renderer that skipped the blend or copied
+			 * the source, and a whole-frame hash would only say "different
+			 * somewhere". The reference cells are drawn from the same image at
+			 * the same offset, so none of this depends on what colour the
+			 * sprite happens to be.
+			 */
+			long bad = 0, amb = 0, oob = 0;
+			for(  int i = 0;  i < q29_n_probes;  i++  ) {
+				const q29_probe_t &pr = q29_probe[i];
+				if(  pr.x < 0  ||  pr.x >= w  ||  pr.y < 0  ||  pr.y >= h
+				     ||  pr.ox < 0  ||  pr.ox >= w  ||  pr.oy < 0  ||  pr.oy >= h
+				     ||  pr.px < 0  ||  pr.px >= w  ||  pr.py < 0  ||  pr.py >= h  ) {
+					oob++;
+					fprintf( f, "q29_probe %s OUT_OF_RANGE\n", pr.name );
+					continue;
+				}
+				const PIXVAL v  = fb[(size_t)pr.y  * w + pr.x];
+				const PIXVAL o  = fb[(size_t)pr.oy * w + pr.ox];
+				const PIXVAL pl = fb[(size_t)pr.py * w + pr.px];
+				const bool ambiguous = (o == pl);
+				int got;
+				if(       ambiguous  ) { got = -1; }
+				else if(  v == pl    ) { got = 0; }
+				else if(  v == o     ) { got = 1; }
+				else                   { got = 2; }
+				if(       ambiguous       ) { amb++; }
+				else if(  got != pr.want  ) { bad++; }
+				fprintf( f, "q29_probe %s at %d,%d want %d got %d pix %04x opaque %04x plate %04x%s\n",
+				         pr.name, pr.x, pr.y, pr.want, got,
+				         (unsigned)v, (unsigned)o, (unsigned)pl,
+				         ambiguous ? " AMBIGUOUS" : (got != pr.want ? " MISMATCH" : "") );
+			}
+			fprintf( f, "q29_probe_mismatches %ld\nq29_probe_ambiguous %ld\nq29_probe_oob %ld\n",
+			         bad, amb, oob );
+		}
 		if(  q28_scene_on  ) {
 			fprintf( f, "q28_clipped_draws_captured %ld\nq28_probes %d\n",
 			         q28_scene_draws, q28_n_probes );
@@ -7930,6 +9209,10 @@ int gpu3_scene_main()
 	// being extended and then explained away.
 	const bool q28_scene = q18 != NULL  &&  strcmp( q18, "q28" ) == 0;
 	q28_scene_on = q28_scene;
+	// Q29 §47: its own scene again, for the reason Q28 gave - extending Q27's
+	// would make the earlier capture incomparable and then need explaining.
+	const bool q29_scene = q18 != NULL  &&  strcmp( q18, "q29" ) == 0;
+	q29_scene_on = q29_scene;
 	const long q21_count = (e = getenv( "SIMUTRANS_Q21_COMMANDS" )) && *e ? atol( e ) : 100;
 	int q21_mode = 4;
 	if(  (e = getenv( "SIMUTRANS_Q21_MODE" )) != NULL  &&  *e  ) {
@@ -8043,6 +9326,60 @@ int gpu3_scene_main()
 	q19_img[q19_n_img++] = img_station;
 	q19_img[q19_n_img++] = img_vehicle;
 	if(  img_transp != IMG_EMPTY  ) { q19_img[q19_n_img++] = img_transp; }
+
+	/*
+	 * Q29 §47. The pair, the channel selection and the three probe texels, on
+	 * the same terms as SIMUTRANS_Q16B_IMAGES and for the same reason: the scan
+	 * reads simgraph_gpu3's registry, which only fills when gpu3 is the active
+	 * renderer, so the software side is GIVEN what the gpu3 side found rather
+	 * than guessing. The probe coordinates travel with the pair because they
+	 * are measurements OF that pair - a software run that recomputed them from
+	 * nothing would be comparing two different scenes.
+	 */
+	if(  q29_scene  ) {
+		const char *fixed29 = getenv( "SIMUTRANS_Q29_PAIR" );
+		if(  fixed29  &&  *fixed29  ) {
+			unsigned bi = 0, mi = 0, fl = 0;
+			int zx = -1, zy = -1, mx = -1, my = -1, ox = -1, oy = -1;
+			if(  sscanf( fixed29, "%u,%u,%u,%d,%d,%d,%d,%d,%d",
+			             &bi, &mi, &fl, &zx, &zy, &mx, &my, &ox, &oy ) != 9  ) {
+				dbg->error( "gpu3_scene", "SIMUTRANS_Q29_PAIR=%s is not"
+				            " base,mask,flags,zx,zy,mx,my,ox,oy", fixed29 );
+				return EXIT_FAILURE;
+			}
+			q29_scene_base = bi; q29_scene_mask = mi; q29_scene_flags = fl;
+			q29_pz_x = zx; q29_pz_y = zy;
+			q29_pm_x = mx; q29_pm_y = my;
+			q29_po_x = ox; q29_po_y = oy;
+			dbg->message( "gpu3_scene", "alpha pair fixed from the environment: %s", fixed29 );
+		}
+		else if(  is_gpu  ) {
+			if(  !gpu3_pick_alpha_pair()  ) {
+				dbg->error( "gpu3_scene", "no alpha pair in this pakset: no two images share"
+				                          " a run structure AND produce all three of zero,"
+				                          " intermediate and opaque alpha" );
+				return EXIT_FAILURE;
+			}
+			dbg->message( "gpu3_scene", "SIMUTRANS_Q29_PAIR=%u,%u,%u,%d,%d,%d,%d,%d,%d",
+			              (unsigned)q29_scene_base, (unsigned)q29_scene_mask, q29_scene_flags,
+			              q29_pz_x, q29_pz_y, q29_pm_x, q29_pm_y, q29_po_x, q29_po_y );
+		}
+		else {
+			dbg->error( "gpu3_scene", "the software renderer cannot choose the alpha pair:"
+			                          " the run-structure scan needs simgraph_gpu3's registry."
+			                          " Run the gpu3 side first and pass SIMUTRANS_Q29_PAIR." );
+			return EXIT_FAILURE;
+		}
+	}
+
+	/*
+	 * draw_blend and draw_alpha are NULL in the static table of BOTH renderers:
+	 * they are installed by set_image_procs, which the map drawing normally
+	 * calls and this scene route never reaches. Q28's scene did not notice
+	 * because draw_img_aux is a plain table entry. Installed here, through the
+	 * same gfx-> indirection, so both sides get the same two pointers.
+	 */
+	if(  q29_scene  ) { gfx->set_image_procs( true ); }
 
 	gfx->set_player_color_scheme( 1, 24, 40 );
 
@@ -8237,6 +9574,10 @@ int gpu3_scene_main()
 		if(  q28_scene  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
 			gpu3_q28_block( screen.w, screen.h );
+		}
+		if(  q29_scene  ) {
+			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
+			gpu3_q29_block( screen.w, screen.h );
 		}
 		if(  q27_scene  ) {
 			gfx->set_clip_rect( 0, 0, screen.w, screen.h  CLIP_NUM_DEFAULT, false );
