@@ -249,7 +249,12 @@ static gpu3_text_path_t g_text_path = GPU3_TEXT_BATCH;
 /// Q21. Declared here rather than beside the executor because the RECORDING
 /// points are all above it, and every one of them has to know which of the two
 /// schedulers it is feeding.
-static gpu3_command_path_t g_cmd_path = GPU3_COMMANDS_LEGACY;
+static gpu3_command_path_t g_cmd_path = GPU3_COMMANDS_UNIFIED;
+/// Public preview §18: whether the value above was chosen or merely inherited.
+/// Only the startup line reads it, but a log that cannot tell "asked for" from
+/// "fell to" is exactly how the unvalidated default survived thirty phases.
+static bool g_cmd_path_defaulted = true;
+static bool g_frame_path_defaulted = true;
 
 /*
  * Q22. The frame model.
@@ -261,7 +266,7 @@ static gpu3_command_path_t g_cmd_path = GPU3_COMMANDS_LEGACY;
  * last, and the swapchain is asked for once, at the point presentation actually
  * begins.
  */
-static gpu3_frame_path_t g_frame_path = GPU3_FRAME_LEGACY;
+static gpu3_frame_path_t g_frame_path = GPU3_FRAME_LATE;
 static bool   g_cmd_submitted = false;   ///< §27: this buffer is dead
 static long   g_target_gen = 1;
 static long   g_swap_gen = 1;
@@ -2209,16 +2214,39 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	 * thing with itself and report that nothing changed.
 	 */
 	{
+		/*
+		 * Public preview §18. Everything this project ever measured - Q21 through
+		 * Q30.1, every capture, every negative control - asked for the unified
+		 * scheduler and the late frame path by name, because the harness always
+		 * set both. The shipped DEFAULT was therefore the one configuration that
+		 * had never been validated, and a start that took it crashed in 7 of 12
+		 * attempts on both backends, at the first month boundary after the load.
+		 *
+		 * So the default now names the validated pair. Nothing about either path
+		 * changes: an explicit value is still honoured exactly as before, and a
+		 * value that is neither of the two still fails the start rather than
+		 * falling back. What changes is only which one is picked when nobody said.
+		 */
 		const char *cp = SDL_getenv( "GPU3_COMMAND_PATH" );
 		if(  !cp  ) { cp = SDL_getenv( "SIMUTRANS_GPU3_COMMAND_PATH" ); }
-		if(  !cp  ||  SDL_strcmp( cp, "legacy" ) == 0  ) { g_cmd_path = GPU3_COMMANDS_LEGACY; }
-		else if(  SDL_strcmp( cp, "unified" ) == 0  )    { g_cmd_path = GPU3_COMMANDS_UNIFIED; }
+		g_cmd_path_defaulted = (cp == NULL);
+		// The list schedules quads, and only the atlas sprite path and the batch
+		// text path produce any. A researcher who switched one of those off by
+		// hand must not have that turn into a failed start just because the
+		// default moved, so the DEFAULT follows them - the explicit request below
+		// still refuses, because refusing what was actually asked for is the whole
+		// point of §18's contract.
+		const bool unified_possible = (g_sprite_path == GPU3_SPRITE_ATLAS  &&  g_text_path == GPU3_TEXT_BATCH);
+		if(  g_cmd_path_defaulted  ) {
+			g_cmd_path = unified_possible ? GPU3_COMMANDS_UNIFIED : GPU3_COMMANDS_LEGACY;
+		}
+		else if(  SDL_strcmp( cp, "legacy" ) == 0  )  { g_cmd_path = GPU3_COMMANDS_LEGACY; }
+		else if(  SDL_strcmp( cp, "unified" ) == 0  ) { g_cmd_path = GPU3_COMMANDS_UNIFIED; }
 		else {
 			fail( "GPU3_COMMAND_PATH=\"%s\" is not \"legacy\" or \"unified\"", cp );
 			return false;
 		}
-		if(  g_cmd_path == GPU3_COMMANDS_UNIFIED
-		     &&  (g_sprite_path != GPU3_SPRITE_ATLAS  ||  g_text_path != GPU3_TEXT_BATCH)  ) {
+		if(  !g_cmd_path_defaulted  &&  g_cmd_path == GPU3_COMMANDS_UNIFIED  &&  !unified_possible  ) {
 			// The list schedules quads. The single paths do not produce any, and
 			// pretending otherwise would be the silent fallback §18 forbids.
 			fail( "GPU3_COMMAND_PATH=unified needs the atlas sprite path and the batch text path" );
@@ -2240,8 +2268,12 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		 */
 		const char *fp = SDL_getenv( "GPU3_FRAME_PATH" );
 		if(  !fp  ) { fp = SDL_getenv( "SIMUTRANS_GPU3_FRAME_PATH" ); }
-		if(  !fp  ||  SDL_strcmp( fp, "legacy" ) == 0  ) { g_frame_path = GPU3_FRAME_LEGACY; }
-		else if(  SDL_strcmp( fp, "late" ) == 0  )       { g_frame_path = GPU3_FRAME_LATE; }
+		g_frame_path_defaulted = (fp == NULL);
+		// Public preview §18, same reasoning as the scheduler above. This one has
+		// no dependency on any other switch, so the default is simply the
+		// validated value.
+		if(  g_frame_path_defaulted  ||  SDL_strcmp( fp, "late" ) == 0  ) { g_frame_path = GPU3_FRAME_LATE; }
+		else if(  SDL_strcmp( fp, "legacy" ) == 0  )     { g_frame_path = GPU3_FRAME_LEGACY; }
 		else {
 			fail( "GPU3_FRAME_PATH=\"%s\" is not \"legacy\" or \"late\"", fp );
 			return false;
@@ -2612,6 +2644,20 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	              " frames_in_flight=%d target=%dx%d",
 	              g_driver, g_devname, g_shader_suffix, g_swapfmt, g_presentmode,
 	              g_frames_in_flight, g_tw, g_th );
+	/*
+	 * Public preview §18/§65. One line that says which of the selectable paths is
+	 * actually running and whether anybody asked for it. A bug report that
+	 * carries this line can be classified; one that carries only "the GPU
+	 * renderer" cannot, and that is precisely how the broken default reached a
+	 * package.
+	 */
+	dbg->message( "gpu3", "paths: commands=%s(%s) frame=%s(%s) sprite=%s text=%s",
+	              g_cmd_path == GPU3_COMMANDS_UNIFIED ? "unified" : "legacy",
+	              g_cmd_path_defaulted ? "default" : "requested",
+	              g_frame_path == GPU3_FRAME_LATE ? "late" : "legacy",
+	              g_frame_path_defaulted ? "default" : "requested",
+	              g_sprite_path == GPU3_SPRITE_ATLAS ? "atlas" : "single",
+	              g_text_path == GPU3_TEXT_BATCH ? "batch" : "single" );
 	return true;
 }
 
