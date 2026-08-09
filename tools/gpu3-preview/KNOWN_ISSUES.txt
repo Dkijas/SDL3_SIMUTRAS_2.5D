@@ -1,0 +1,112 @@
+Simutrans SDL3 / SDL_GPU Technical Preview - known issues
+=========================================================
+
+This is what is already known. Reporting any of it again is not useful;
+reporting anything NOT on this list is.
+
+
+NOT YET EXERCISED
+-----------------
+
+Three drawing operations exist in Simutrans but were never reached by the
+workloads this renderer has been tested against, so they are unimplemented
+and untested rather than known-good:
+
+    move_scroll_band
+    draw_stretch_map_blend
+    draw_signal_direction
+
+If you find a situation that reaches one of them, the renderer will say so in
+the log. That is a useful report.
+
+Alpha blending combined with a non-zero player colour has also never been
+reached by a tested game. It may well work; nobody has seen it.
+
+
+ONLY ONE SCENE IS PIXEL-VERIFIED
+--------------------------------
+
+The claim "software, Direct3D 12 and Vulkan produce the same picture" has
+been measured on one deterministic scene: tutorial64 at 1024x768, zoom 1:1,
+paused. It holds there exactly, with zero differing pixels, at every thread
+count from 1 to 12 and on both backends.
+
+Everything else - other paksets, other zoom levels, other window sizes, the
+GUI in motion - is tested by you, now. Do not read the zero as a guarantee
+for the whole game.
+
+
+ZOOM
+----
+
+The GPU renderer currently runs at zoom 1:1 only. Zooming is refused rather
+than approximated, and the refusal is logged. This is a missing feature, not
+a bug: report how much it gets in your way, not that it happens.
+
+
+TUTORIAL64 GOES BANKRUPT
+------------------------
+
+The bundled save starts with the human player already in debt. If you let it
+run unpaused for long enough, the player goes bankrupt at a month boundary
+and Simutrans ends the game and returns to the main menu. That is the game
+rules, not the renderer, and it happens identically on the software renderer.
+
+Pause it, or lend yourself money, or use another save.
+
+
+THE LAUNCHERS ARE PART OF THE PACKAGE, NOT A CONVENIENCE
+--------------------------------------------------------
+
+The renderer contains two command schedulers and two frame paths, and the
+build's DEFAULT for both is the older "legacy" one. Everything that was ever
+validated ran on the newer pair, and the launchers select it by name:
+
+    GPU3_COMMAND_PATH=unified
+    GPU3_FRAME_PATH=late
+
+Starting simutrans.exe by hand, without those, runs code that no measurement
+in this project covers - and which crashed within seconds of loading a game
+when it was tried during packaging. Please use the .bat files.
+
+
+NO FALLBACK
+-----------
+
+If Direct3D 12 or Vulkan cannot be created the game stops with an error
+instead of switching to the software renderer. This is deliberate.
+
+
+DEVELOPMENT-ONLY STRESS SETTINGS
+--------------------------------
+
+The following are reachable only by setting environment variables by hand
+and are NOT reachable from the launchers in this package. They are listed so
+that the list of known limitations is honest, not because you can hit them:
+
+  - An artificially tiny sprite atlas (development setting ATLAS_SIZE=256)
+    crashes under multithreaded stress. The shipped configuration never uses
+    an atlas that small.
+
+  - Artificially tiny command-buffer capacities (development CAP32/CAP64)
+    can expose an ordering limitation. Normal operation never reaches the
+    capacity limit; it was measured at zero in every one of 107 development
+    runs.
+
+
+UNEXPLAINED
+-----------
+
+Two of 107 development runs exited with a stack overflow. Both happened long
+after the frame under test had been captured and neither was reproduced by
+directed testing. The cause is not known. If you get a crash on exit or after
+long play, that is worth reporting with the log.
+
+
+NOT SIGNED
+----------
+
+simutrans.exe is not code-signed. Windows SmartScreen and some antivirus
+products flag unsigned, freshly built executables. Nothing in this package
+disables or asks you to disable any security feature; if your antivirus
+quarantines it, that is your call to make, not ours.
