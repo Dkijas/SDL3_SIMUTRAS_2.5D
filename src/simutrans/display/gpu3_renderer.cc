@@ -563,6 +563,7 @@ static long q4b_order_violations  = 0;
 static long q4b_reentry_blocked   = 0;
 static long q4b_arena_peak_bytes  = 0;
 static long q4b_replays           = 0;
+static long q4b_owner_reseals     = 0;   ///< Q30: chunk cuts taken at the display barrier
 static long q4b_chunk_high_water  = 0;
 
 /*
@@ -767,6 +768,41 @@ static bool q4b_stage_record(int kind, int group, int flags,
 		q4b_seal( st, GPU3_CUT_CAPACITY );
 		SDL_AddAtomicInt( &q4b_capacity_seals_a, 1 );
 		if(  !q4b_open_chunk( st, slot, GPU3_CUT_CAPACITY )  ) { SDL_AddAtomicInt( &q4b_stage_failures_a, 1 ); return false; }
+	}
+
+	/*
+	 * Q30. Order lives at CHUNK granularity here - open_seq is minted once per
+	 * chunk, deliberately, and never per command - and the owner used to keep
+	 * ONE chunk for a whole frame. That made owner-versus-worker order
+	 * all-or-nothing, and the real game needs it to be neither:
+	 * main_view_t::display() draws the map on the workers, waits on the display
+	 * barrier, and then draws the station name plates and the rest of the
+	 * overlay ITSELF. Both halves landed in the owner's single chunk, which had
+	 * opened before the workers' chunks did, so on replay every worker band was
+	 * painted over the overlay that belonged on top of it.
+	 *
+	 * It showed up exactly where that says it should: at two threads every
+	 * wrong pixel was inside the worker's half and none inside the owner's, and
+	 * at four threads the differences followed the band edges.
+	 *
+	 * The cut is taken here rather than from a game-side hook, because the
+	 * condition is a fact about the records and not about who called: if some
+	 * other producer has opened a chunk since ours opened, the owner's next
+	 * record is on the far side of that, and it needs its own chunk to say so.
+	 * The barrier is the only place that happens, so this fires once or twice a
+	 * frame - not once per record. open_seq is the value BEFORE the increment,
+	 * so "someone else has opened one" is q4b_open_seq > open_seq + 1.
+	 */
+	if(  slot == Q4B_OWNER_SLOT  &&  q4b_ctl != Q4B_CTL_NO_SEAL  ) {
+		const Uint64 seen = (Uint64)SDL_GetAtomicInt( &q4b_open_seq );
+		if(  seen > st->chk[st->open_chunk].open_seq + 1  ) {
+			q4b_seal( st, GPU3_CUT_BARRIER );
+			q4b_owner_reseals++;
+			if(  !q4b_open_chunk( st, slot, GPU3_CUT_BARRIER )  ) {
+				SDL_AddAtomicInt( &q4b_stage_failures_a, 1 );
+				return false;
+			}
+		}
 	}
 
 	if(  st->n_rec >= st->cap_rec  ) {
@@ -7832,14 +7868,15 @@ void gpu3_report_thread_ownership()
 		dbg->message( "q4b_stage", "records staged=%ld replayed=%ld LOST=%ld"
 		              " chunks opened=%ld replayed=%ld high_water=%ld"
 		              " capacity_seals=%ld replays=%ld reentry_blocked=%ld"
-		              " order_violations=%ld stage_failures=%ld arena_peak=%ld ctl=%d",
+		              " order_violations=%ld stage_failures=%ld arena_peak=%ld"
+		              " owner_reseals=%ld ctl=%d",
 		              (long)SDL_GetAtomicInt( &q4b_records_staged_a ), q4b_records_replayed,
 		              (long)SDL_GetAtomicInt( &q4b_records_staged_a ) - q4b_records_replayed,
 		              (long)SDL_GetAtomicInt( &q4b_chunks_opened_a ), q4b_chunks_replayed,
 		              q4b_chunk_high_water,
 		              (long)SDL_GetAtomicInt( &q4b_capacity_seals_a ), q4b_replays, q4b_reentry_blocked,
 		              q4b_order_violations, (long)SDL_GetAtomicInt( &q4b_stage_failures_a ),
-		              q4b_arena_peak_bytes,
+		              q4b_arena_peak_bytes, q4b_owner_reseals,
 		              (int)q4b_ctl );
 		/*
 		 * §45/§23. The two questions the totals above cannot answer: did every

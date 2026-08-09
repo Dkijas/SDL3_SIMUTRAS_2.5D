@@ -1961,7 +1961,7 @@ static void            gpu3_draw_text_outlined         (scr_coord_val, scr_coord
 static void            gpu3_draw_text_shadowed         (scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, const char *, int);
 static void            gpu3_draw_box3d                 (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, PIXVAL, bool);
 static void            gpu3_draw_box3d_clipped         (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL, PIXVAL);
-static void            gpu3_draw_textbox3d_clipped     (scr_coord_val, scr_coord_val, FLAGGED_PIXVAL, FLAGGED_PIXVAL, const char *, int  CLIP_NUM_DEF_NOUSE);
+static void            gpu3_draw_textbox3d_clipped     (scr_coord_val, scr_coord_val, FLAGGED_PIXVAL, FLAGGED_PIXVAL, const char *, int  CLIP_NUM_DEF);
 static void            gpu3_draw_line                  (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL);
 static void            gpu3_draw_line_dotted           (scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val, PIXVAL);
 static void            gpu3_draw_empty_circle          (scr_coord_val, scr_coord_val, int, const PIXVAL);
@@ -2961,7 +2961,7 @@ static void gpu3_flush_framebuffer()
 
 	gpu3_frame_no++;
 	/*
-	 * Q30 Â§10. The frame that just closed is the only moment in the real game
+	 * Q30 §10. The frame that just closed is the only moment in the real game
 	 * where the owner holds no open frame, so it is the only place the Q23
 	 * readback can run. `gpu3_frame_no` was incremented above, so the frame
 	 * being read back is the one numbered `gpu3_frame_no - 1`.
@@ -4861,7 +4861,7 @@ static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alpham
 	                 | ((uint64)((colour & 0xE000u) >> 13)      << 27);
 	q25_note_mode( CB_draw_rezoomed_img_alpha, key );
 }
-static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF_NOUSE)
+static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_base_img );
 	Q26_SCOPE( CB_draw_base_img );
@@ -4870,7 +4870,7 @@ static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val
 	// - this IS draw_color_img. The other branch draws the unzoomed image at a
 	// zoomed target, and this route never reaches it.
 	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
-		gfx->draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_DEFAULT );
+		gfx->draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
 	dbg->error( "gpu3_draw_base_img", "tile raster %d != base %d: the unzoomed path is not"
@@ -5645,11 +5645,29 @@ static void gpu3_draw_box3d_clipped(scr_coord_val x1, scr_coord_val y1, scr_coor
 	gpu3_draw_rect_clipped( x1 + w - 1, y1 + 1, 1, h, rd_color, true  CLIP_NUM_DEFAULT );
 }
 static void gpu3_draw_textbox3d_clipped(scr_coord_val xpos, scr_coord_val ypos, FLAGGED_PIXVAL ddd_color,
-                                        FLAGGED_PIXVAL text_color, const char *text, int dirty  CLIP_NUM_DEF_NOUSE)
+                                        FLAGGED_PIXVAL text_color, const char *text, int dirty  CLIP_NUM_DEF)
 {
 	note( CB_draw_textbox3d_clipped );
-	// The tooltip. Four rectangles, two vertical lines and one string - and the
-	// two shades come from blend_colors at 25 %, which Q16b already implemented.
+	/*
+	 * The tooltip, and the station name plates on the map. Four rectangles, two
+	 * vertical lines and one string - the two shades come from blend_colors at
+	 * 25 %, which Q16b already implemented.
+	 *
+	 * Q30. The body rectangle takes the CALLER's clip_num and the five other
+	 * pieces take the default. That reads like an inconsistency, and it is
+	 * trunk's, verbatim - which is the point: this is the one place the two
+	 * renderers are allowed to be odd in the same way.
+	 *
+	 * gpu3 was not odd in the same way. It declared clip_num NOUSE and clipped
+	 * the body against slot 0 like everything else, so a caller that passed a
+	 * real clip number got it silently dropped. Every caller in the tree today
+	 * passes the default - grund_t::display_text_label draws the station name
+	 * plates from the OWNER, in the overlay pass after the display barrier, not
+	 * from a worker - so this fixes no pixel by itself and was measured not to.
+	 * It is here because a divergence that costs nothing to remove is not worth
+	 * keeping until a caller finds it; the thing that WAS eating the plates is
+	 * the chunk boundary in q4b_stage_record.
+	 */
 	const int vpadding = LINESPACE / 7;
 	const int hpadding = LINESPACE / 4;
 	const scr_coord_val width = gpu3_calc_text_width_n( text, 0x7FFFu );
@@ -5657,7 +5675,7 @@ static void gpu3_draw_textbox3d_clipped(scr_coord_val xpos, scr_coord_val ypos, 
 	const PIXVAL lighter = gpu3_blend_colors( ddd_color, gpu3_palette_lookup( COL_WHITE ), 25 );
 	const PIXVAL darker  = gpu3_blend_colors( ddd_color, gpu3_palette_lookup( COL_BLACK ), 25 );
 
-	gpu3_draw_rect_clipped( xpos + 1, ypos - vpadding + 1, width + 2*hpadding - 2, LINESPACE + 2*vpadding - 1, ddd_color, dirty != 0  CLIP_NUM_DEFAULT );
+	gpu3_draw_rect_clipped( xpos + 1, ypos - vpadding + 1, width + 2*hpadding - 2, LINESPACE + 2*vpadding - 1, ddd_color, dirty != 0  CLIP_NUM_PAR );
 	gpu3_draw_rect_clipped( xpos, ypos - vpadding,             width + 2*hpadding - 2, 1, lighter, dirty != 0  CLIP_NUM_DEFAULT );
 	gpu3_draw_rect_clipped( xpos, ypos + LINESPACE + vpadding, width + 2*hpadding - 2, 1, darker,  dirty != 0  CLIP_NUM_DEFAULT );
 	gpu3_draw_vline_clipped( xpos,                            ypos - vpadding, LINESPACE + vpadding * 2, lighter, dirty != 0  CLIP_NUM_DEFAULT );
@@ -8792,17 +8810,17 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
 /* ======================================================================= */
 
 /*
- * Q30 Â§9. Every oracle up to here compared a scene this file drew on purpose.
+ * Q30 §9. Every oracle up to here compared a scene this file drew on purpose.
  * That is what made them exact, and it is also exactly their limit: a scene can
  * only contain what I thought to put in it. Q30 asks whether the renderer draws
  * the GAME, so the picture has to come from the game.
  *
- * Â§22 says to reuse the readback Q23 proved rather than write a second one, and
+ * §22 says to reuse the readback Q23 proved rather than write a second one, and
  * that is all this is - the same gpu3_readback, the same .bin/.txt the existing
  * comparison tool reads. What is new is only WHERE it is armed: the real
  * per-frame flush instead of the scene loop.
  *
- * Â§13 is the reason for the deltas below. A capture of the real map proves
+ * §13 is the reason for the deltas below. A capture of the real map proves
  * nothing about alpha if no alpha call happened inside the frame that was read
  * back, and a total over the run would not say so - the menus draw before the
  * map does, so a run whose map never rendered still shows a healthy total. Each
@@ -8860,7 +8878,7 @@ static void q30_frame_boundary(long closed_frame)
 		}
 
 		/*
-		 * Â§13, written down rather than assumed. The verdict is about THIS
+		 * §13, written down rather than assumed. The verdict is about THIS
 		 * capture: a readback that happened, pixels that exist, and each of the
 		 * three paths having actually run inside the frame that was read. What
 		 * this file cannot know is whether a real map is loaded - simgraph has
