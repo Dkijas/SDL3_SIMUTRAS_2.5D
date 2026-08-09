@@ -104,6 +104,7 @@ enum gpu3_cut_t {
 	GPU3_CUT_TARGET,
 	GPU3_CUT_READBACK,
 	GPU3_CUT_FRAME,
+	GPU3_CUT_BARRIER,        ///< Q30: another producer opened a chunk since ours
 	GPU3_CUT_UNSUPPORTED,
 	GPU3_CUT_REASONS
 };

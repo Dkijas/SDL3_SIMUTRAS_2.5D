@@ -107,6 +107,7 @@ const char *gpu3_cl_cut_name(int cut)
 		case GPU3_CUT_TARGET:      return "target";
 		case GPU3_CUT_READBACK:    return "readback";
 		case GPU3_CUT_FRAME:       return "frame end";
+		case GPU3_CUT_BARRIER:     return "producer barrier";
 		case GPU3_CUT_UNSUPPORTED: return "unsupported";
 	}
 	return "?";
