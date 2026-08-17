@@ -55,19 +55,20 @@ rules, not the renderer, and it happens identically on the software renderer.
 Pause it, or lend yourself money, or use another save.
 
 
-THE LAUNCHERS ARE PART OF THE PACKAGE, NOT A CONVENIENCE
---------------------------------------------------------
+THE LAUNCHERS ARE STILL THE RECOMMENDED WAY TO START
+----------------------------------------------------
 
-The renderer contains two command schedulers and two frame paths, and the
-build's DEFAULT for both is the older "legacy" one. Everything that was ever
-validated ran on the newer pair, and the launchers select it by name:
+The renderer contains two command schedulers and two frame paths. Everything
+that was ever validated ran on the newer pair, and since preview 18 that
+pair IS the build default:
 
     GPU3_COMMAND_PATH=unified
     GPU3_FRAME_PATH=late
 
-Starting simutrans.exe by hand, without those, runs code that no measurement
-in this project covers - and which crashed within seconds of loading a game
-when it was tried during packaging. Please use the .bat files.
+The launchers still set both by name, and clear every renderer variable
+first, so a leftover development setting in the shell cannot silently select
+the unvalidated legacy paths. The legacy paths remain in the source and
+remain unvalidated; do not select them expecting measured behaviour.
 
 
 NO FALLBACK

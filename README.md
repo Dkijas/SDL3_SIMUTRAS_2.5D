@@ -1,188 +1,104 @@
-# Simutrans
+# Simutrans SDL3 / SDL_GPU demonstration
 
-- 1.0) [About](#1-about)
-	- 1.1) [Download Simutrans](#11-download-simutrans)
-	- 1.2) [Helpful links](#12-helpful-links)
-- 2.0) [Compiling Simutrans](#2-compiling-simutrans)
-	- 2.1) [Getting the Source Code](#21-getting-the-source-code)
-	- 2.2) [Getting the libraries](#22-getting-the-libraries)
-	- 2.3) [Compiling](#23-compiling)
-		- 2.3.1) [Compiling with make](#232-compiling-with-make)
-		- 2.3.2) [Compiling with MSVC](#233-compiling-with-microsoft-visual-studio)
-		- 2.3.3) [Compiling with CMake](#231-compiling-with-cmake)
-	- 2.4) [Cross-Compiling](#24-Cross-Compiling)
-- 3.0) [Contribute](#3-contribute)
-	- 3.1) [Coding](#31-coding)
-	- 3.2) [Getting the libraries](#32-translating)
-	- 3.3) [Painting](#33-painting)
-	- 3.4) [Reporting-bugs](#34-reporting-bugs)
-- 4.0) [License](#4-license)
-- 5.0) [Credits](#5-credits)
+This repository is an **experimental demonstration** of an SDL3 platform
+backend and an SDL_GPU renderer (Direct3D 12 / Vulkan) for Simutrans
+Standard.
 
-## 1) About
+It is based on official Simutrans trunk **SVN r12171** with the SDL3 work
+applied on top. It is **not** an official Simutrans release, **not** an
+upstream-approved patch, and **not** production-supported. Its purpose is to
+let a reviewer clone, build, run and inspect the work independently.
 
-Simutrans is a freeware and open-source transportation simulator. Your goal is to establish a successful transport company. Transport passengers, mail and goods by rail, road, ship, and even air. Interconnect districts, cities, public buildings, industries and tourist attractions by building a transport network you always dreamed of.
+The original Simutrans README is preserved unchanged as
+[README.upstream.md](README.upstream.md).
 
-## 1.1) Download Simutrans
+## What is demonstrated
 
-You can download Simutrans from:
+- **SDL3 platform backend** (`BACKEND=sdl3`): window, events, cursors, and
+  the existing software renderer drawing into an SDL3 texture. SDL2, GDI and
+  headless backends are untouched; SDL2 and SDL3 are never compiled into the
+  same binary.
+- **GPU renderer** (`SIMUTRANS_RENDERER=gpu3`, SDL3 builds only): the
+  simulation stays on the CPU; drawing is reimplemented on top of SDL_GPU and
+  executed by Direct3D 12 or Vulkan. On the validated scene (tutorial64,
+  1024x768, zoom 1:1) software, D3D12 and Vulkan produce the identical
+  786,432 pixels.
+- **Coexistence**: the same tree builds and passes the full automated test
+  suite (286/286) with `BACKEND=sdl2` and with `BACKEND=sdl3`.
 
-- [Simutrans Official Website](https://www.simutrans.com/en/)
-- [Steam](https://store.steampowered.com/app/434520/Simutrans/)
-- [Linux package managers](https://pkgs.org/search/?q=simutrans)
+See [TESTING.md](TESTING.md) for exactly what was verified, how, and what was
+not. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) before forming an
+opinion from a quick play session — zoom, among other things, is 1:1 only.
 
-There is a "nightly" version available, but most most people should use the last "stable" release.
+## Quick start (Windows, the tested platform)
 
-## 1.2) Helpful links
+1. Install dependencies and build — see [BUILDING.md](BUILDING.md). Short
+   version, from an MSYS2 MinGW64 shell:
 
-### Main sites
+   ```
+   cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DSIMUTRANS_BACKEND=sdl3
+   cmake --build build -j 12
+   ```
 
-- [Main website](https://www.simutrans.com/)
-- [International Forum](https://forum.simutrans.com/)
-- [German Forumurl](https://www.simutrans-forum.de/)
-- [Japanese Forum](https://forum.japanese.simutrans.com/)
+2. Install a pakset. The demonstration was validated with **pak64**; place it
+   at `simutrans/pak/` (download from https://www.simutrans.com/ or copy from
+   an existing installation). Paksets are not part of this repository.
 
-### Help
+3. Run one of the launchers in the repository root:
 
-- [Simutrans Wiki](https://wiki.simutrans.com)
-- [Starter Guide (PDF)](http://simutrans.igoreliezer.com/docs/Simutrans%20Starter%20Guide.pdf)
-- [Help Center (International Forum)](https://forum.simutrans.com/index.php/board,7.0.html)
+   | Launcher | Renderer |
+   | --- | --- |
+   | `run-software.bat` | existing software renderer (reference) |
+   | `run-d3d12.bat` | GPU renderer on Direct3D 12 |
+   | `run-vulkan.bat` | GPU renderer on Vulkan |
 
-### Additional downloads
+   Each writes a log (`simu-<backend>.log`) next to itself; the log is the
+   only place that says which device and backend were actually used. To load
+   the validated savegame directly: `run-d3d12.bat tutorial64.sve`
+   (`simutrans/save/tutorial64.sve` is included).
 
-- [Paksets](https://www.simutrans.com/en/paksets/)
-- [Addons](https://simutrans-germany.com/wiki/wiki/en_Addons)
+If a GPU backend cannot be created the game stops with a clear error instead
+of silently switching to software; this is deliberate.
 
-## 2) Compiling Simutrans
+## Renderer selection
 
-This is a short guide on compiling simutrans. If you want more detailed information, read the [Compiling Simutrans](https://simutrans-germany.com/wiki/wiki/en_CompilingSimutrans) wiki page.
+Renderer selection is currently by environment variable (a research-stage
+interface; a production cut would use a command-line flag or settings):
 
-If you are on Windows, download either [Microsoft Visual Studio](https://visualstudio.microsoft.com/) or [MSYS2](https://www.msys2.org/). MSVC is easy for debugging, MSYS2 is easy to set up (but it has to be done on the command line).
+- `SIMUTRANS_RENDERER` = `software` (default) or `gpu3`
+- `SIMUTRANS_GPU3_DRIVER` = `direct3d12` or `vulkan`
+- `SIMUTRANS_GPU3_SHADERS` = directory with the compiled shader blobs
+  (the launchers point it at `src/simutrans/display/shaders/compiled/`,
+  which is committed in this repository)
 
-### 2.1) Getting the Source Code
+## Relationship to upstream
 
-You can download the latest version with a SVN client:
-```
-svn checkout svn://servers.simutrans.org/simutrans/trunk
-```
-If you prefer to use git, there is a mirror of the svn repository available at github:
-```
-git clone http://github.com/simutrans/simutrans.git
-```
-Note that the svn repository is the main repository, and the git repository is just a mirror. If you use git instead of svn, you will need to set the game version manually to join a network game.
+This repository is a demonstration, deliberately larger than what would be
+proposed for upstream review. The suggested upstream path is progressive:
+the first cut would be the SDL3 platform backend alone (existing software
+renderer, no GPU code, SDL3 optional and never default), each further cut
+independently reviewable. Cloning or building this demo implies no acceptance
+of any of it.
 
-### 2.2) Getting the libraries
+The source code still carries research instrumentation (pixel-comparison
+witnesses, counters, negative-control hooks) and internal experiment IDs
+(`Q16`…`Q31`) in comments. These would be removed for any upstream
+submission; they are left in here because this tree is exactly the one the
+validation evidence was produced from.
 
-This is a list of libraries used by Simutrans. Not all of them are necessary, some are optional, so pick them according to your needs. Read below about how to install them.
+## Documentation
 
-| Library       | Website                             | Necessary? | Notes                                                                     |
-|---------------|-------------------------------------|------------|---------------------------------------------------------------------------|
-| zlib          | https://zlib.net/                   | Necessary  | Basic compression support                                                 |
-| bzip2         | https://www.bzip.org/downloads.html | Necessary  | Alternative compression. You can pick this or zstd                        |
-| libpng        | http://www.libpng.org/pub/png/      | Necessary  | Image manipulation                                                        |
-| libSDL2       | http://www.libsdl.org/              | Necessary* | *On Linux & Mac. Optional but recommended for Windows. Graphics back-end  |
-| libzstd       | https://github.com/facebook/zstd    | Optional   | Alternative compression (larger save files than bzip2, but faster)        |
-| libfreetype   | http://www.freetype.org/            | Necessary  | TrueType font support                                                     |
-| libminiupnpc  | http://miniupnp.free.fr/            | Optional   | Easy Server option                                                        |
-| libfluidsynth | https://www.fluidsynth.org/         | Optional   | MIDI playback recommended on Linux & temporarily on Mac                   |
-| libSDL2_mixer | http://www.libsdl.org/              | Optional   | Alternative MIDI playback and sound system                                |
-| libfontconfig | https://www.fontconfig.org/         | Optional   | Font autodetection (Linux/Mac)                                            |
+| File | Content |
+| --- | --- |
+| [BUILDING.md](BUILDING.md) | dependencies, build commands, per-platform status |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | components, boundaries, threading, shader pipeline |
+| [TESTING.md](TESTING.md) | what is verified, commands, current vs. previous evidence |
+| [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | honest list of gaps and open issues |
+| [UPSTREAM_BASELINE.md](UPSTREAM_BASELINE.md) | exact baseline, toolchain and validation record |
 
-You will also need pkgconfig (Unix) or [vcpkg](https://github.com/Microsoft/vcpkg) (Microsoft Visual C++)
+## License
 
-- MSVC: Should compile the needed libraries automatically, if VCPKG is installed. Alternative, copy install-building-libs-{architecture}.bat to the vcpkg folder and run it.
-- MSYS2: Run [setup-mingw.sh] (tools/setup-mingw.sh) to get the libraries and set up the environment.
-- Ubuntu/Debian: Run [setup-debian.sh] (tools/setup-debian.sh) to get the libraries and set up the environment.
-- Linux: Use [pkgs.org](https://pkgs.org/) to search for development libraries available in your package manager.
-- Mac: Install libraries via [Homebrew] (https://brew.sh/). Some guidance can be found in the github directory.
-
-### 2.3) Compiling
-
-Go to the source code directory of simutrans (simutrans/trunk if you downloaded from svn). You have three build systems to choose from: make, MSVC, and CMake. We recommend make or MSVC for debug builds, cmake for MacOS and Android.
-
-Compiling will give you only the executable, you still need a Simutrans installation to run the program. You can start simutrans with `-use_workdir` to point it to an existing installation.
-
-#### 2.3.1) Compiling with make
-
-The executable will be built in build/default.
-
-```
-(Linux) autoconf
-(MacOS) autoreconf -ivf
-./configure
-make -j 4
-(MacOS) make OSX/getversion
-```
-
-#### 2.3.2) Compiling with Microsoft Visual Studio
-
-Simutrans solution is a single solution file [simutrans.sln](./simutrans.sln) with 4 projects:
-
-- Simutrans-Main: The project that holds the shared, non back-end specific, files. All the followings use Main to build the specific back-end executables.
-- Simutrans SDL2: Preferred back-end for Simutrans.
-- Simutrans GDI: Windows-only back-end.
-- Simutrans Server: Server back-end with no graphical interface.
-
-Select on of them as startup project and in the configuration manager compile it.
-
-#### 2.3.3) Compiling with CMake
-
-The executable will be built in build/simutrans.
-
-##### Commandline on Linux/MinGW/MacOS ...
-```
-cmake -G "Insert Correct Makefiles Generator" -B build .
-cmake --build build -j 4
-```
-See [here](https://cmake.org/cmake/help/latest/manual/cmake-generators.7.html) for a list of generators.
-
-##### MSVC
-```
-mkdir build && cd build
-cmake.exe .. -G "Visual Studio 16 2019" -A x64 -DCMAKE_TOOLCHAIN_FILE=[vcpkg-root]/scripts/buildsystems/vcpkg.cmake
-cmake --build . --config Release
-```
-
-### 2.4) Cross-Compiling
-
-If you want to cross-compile Simutrans from Linux for Windows, see the [Cross-Compiling Simutrans](https://simutrans-germany.com/wiki/wiki/en_Cross-Compiling_Simutrans) wiki page.
-
-## 3) Contribute
-
-You cand find general information about contributing to Simutrans in the [Development Index](https://simutrans-germany.com/wiki/wiki/en_Devel_Index?structure=en_Devel_Index) of the wiki.
-
-### 3.1) Coding
-
-- If you want to contribute, read the coding guidelines in simutrans/documentation/coding_styles.txt
-- You definitely should check out the [Technical Documentation Sub-Forum](https://forum.simutrans.com/index.php/board,112.0.html) as well.
-- **Do not open Pull Requests** in GitHub. Use the [Patches & Projects](https://forum.simutrans.com/index.php/board,33.0.html) Sub-Forum instead.
-
-### 3.2) Translating
-
-Simutrans is constantly updating and adding texts so we are always in need for translators:
-
-- To help with translation use the [SimuTranslator](https://translator.simutrans.com/) web tool.
-- To request a translator account use the [Translation Sub-Forum](https://forum.simutrans.com/index.php/board,47.0.html).
-
-### 3.3) Painting
-
-Simutrans is always looking for artists! If you want to paint graphics for Simutrans, check:
-
-- The "Creating images" section of the [Development Index](https://simutrans-germany.com/wiki/wiki/en_Devel_Index).
-- The [General Resources and Tools](https://forum.simutrans.com/index.php/board,108.0.html) Sub-Forum.
-
-### 3.4) Reporting bugs
-
-For bug reports use the [Bug Reports](https://forum.simutrans.com/index.php/board,8.0.html) Sub-Forum.
-
-## 4) License
-
-Simutrans is licensed under the Artistic License version 1.0. The Artistic License 1.0 is an OSI-approved license which allows for use, distribution, modification, and distribution of modified versions, under the terms of the Artistic License 1.0. For the complete license text see [LICENSE.txt](./LICENSE.txt).
-
-Simutrans paksets (which are necessary to run the game) have their own license, but no one is included alongside this code.
-
-## 5) Credits
-
-Simutrans was originally written by Hansjörg Malthaner "Hajo" from 1997 until he retired from development around 2004. Since then a team of contributors (The Simutrans Team) lead by Markus Pristovsek "Prissi" is developing Simutrans.
-
-A list of early contributors can be found in [simutrans/thanks.txt](./simutrans/thanks.txt)
+Simutrans is licensed under the Artistic License (see
+[LICENSE.txt](LICENSE.txt)); the changes in this repository are offered under
+the same terms. All upstream copyright and attribution files are preserved
+unchanged.

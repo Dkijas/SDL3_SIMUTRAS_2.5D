@@ -42,6 +42,13 @@ UpgradeLog.htm
 src/linux/com.simutrans.Simutrans.metainfo.xml
 src/android/AndroidAppSettings.cfg
 
+# Runtime artefacts written next to the demo launchers / into the base dir.
+/simutrans/settings.xml
+/simutrans/default.sve
+/simutrans/save/
+/simutrans/screenshot/
+/simu-*.log
+
 # The compiled GPU shader blobs under src/simutrans/display/shaders/compiled/
 # ARE committed in this demonstration repository so that a fresh clone can run
 # the GPU renderer without a shader toolchain. The renderer refuses any blob
