@@ -42,8 +42,9 @@ UpgradeLog.htm
 src/linux/com.simutrans.Simutrans.metainfo.xml
 src/android/AndroidAppSettings.cfg
 
-# Q16b: compiled shader blobs are build artefacts, not sources. The manifest
-# in display/gpu3_shader_manifest.h is what is committed; regenerate the blobs
-# with display/shaders/compile-shaders.sh.
-src/simutrans/display/shaders/compiled/
+# The compiled GPU shader blobs under src/simutrans/display/shaders/compiled/
+# ARE committed in this demonstration repository so that a fresh clone can run
+# the GPU renderer without a shader toolchain. The renderer refuses any blob
+# whose SHA-256 does not match display/gpu3_shader_manifest.h. To change a
+# shader, rebuild both with display/shaders/compile-shaders.sh (needs dxc).
 /dist/
