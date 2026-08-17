@@ -42,6 +42,10 @@ UpgradeLog.htm
 src/linux/com.simutrans.Simutrans.metainfo.xml
 src/android/AndroidAppSettings.cfg
 
+# Secondary build trees used by BUILDING.md (the primary "build" is covered
+# above by the upstream pattern).
+/build-*/
+
 # Runtime artefacts written next to the demo launchers / into the base dir.
 /simutrans/settings.xml
 /simutrans/default.sve

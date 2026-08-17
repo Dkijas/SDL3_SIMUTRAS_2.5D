@@ -20,7 +20,14 @@ installed at `simutrans/pak/`.
 run-tests.bat
 ```
 
-or by hand (software renderer, any backend):
+The launcher installs the scenario from this repository's `tests/` directory
+into the pakset before running. That step matters: the tests are versioned
+with the source tree, and a stale `scenario/automated-tests` copy left inside
+a pakset from an earlier installation silently runs an older, smaller test
+list. If the header of the run does not say 286 tests, that is what happened.
+
+Or by hand (software renderer, any backend), after copying `tests/*` into
+`simutrans/pak/scenario/automated-tests/` the same way:
 
 ```
 build\simutrans\simutrans.exe -set_basedir <repo>\simutrans -objects pak ^

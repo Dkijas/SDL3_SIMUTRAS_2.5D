@@ -15,6 +15,17 @@ if not exist "simutrans\pak\" (
 	exit /b 1
 )
 
+rem The automated-tests scenario is versioned in tests\ of this repository.
+rem Install/refresh it inside the pakset before running: a stale copy left
+rem inside the pakset would silently run an older, smaller test list.
+if not exist "simutrans\pak\scenario\automated-tests\" mkdir "simutrans\pak\scenario\automated-tests"
+copy /y "tests\scenario.nut"     "simutrans\pak\scenario\automated-tests\" >nul
+copy /y "tests\all_tests.nut"    "simutrans\pak\scenario\automated-tests\" >nul
+copy /y "tests\test_helpers.nut" "simutrans\pak\scenario\automated-tests\" >nul
+copy /y "tests\*.sve"            "simutrans\pak\scenario\automated-tests\" >nul
+if exist "simutrans\pak\scenario\automated-tests\tests\" rmdir /s /q "simutrans\pak\scenario\automated-tests\tests"
+xcopy /e /i /y "tests\tests" "simutrans\pak\scenario\automated-tests\tests" >nul
+
 for /f "delims==" %%v in ('set SIMUTRANS_ 2^>nul') do set "%%v="
 for /f "delims==" %%v in ('set GPU3_ 2^>nul') do set "%%v="
 set SIMUTRANS_RENDERER=software

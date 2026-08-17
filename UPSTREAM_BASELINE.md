@@ -42,13 +42,32 @@ cmake -B build-sdl2 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DSIMUTRANS_
 cmake --build build-sdl2 -j 12
 ```
 
-## Validation record (this repository, fresh clone)
+## Validation record (this repository, fresh clone, 2026-08-18)
 
 The record below was produced from a **fresh clone** of this repository in an
 empty directory, following BUILDING.md, with pak64 installed as documented —
 not from the development tree.
 
-*(recorded in the final validation commit of this repository)*
+| Check | Result |
+| --- | --- |
+| Clone, CMake configure (sdl3, sdl2) | exit 0 |
+| Build `BACKEND=sdl3` | **exit 0** (78 compiler warnings, none new to this work's area) |
+| Build `BACKEND=sdl2`, same tree | **exit 0** (50 warnings) |
+| Automated suite, sdl3 build, software renderer | **286/286, "Tests completed successfully"** |
+| Automated suite, sdl2 build | **286/286, "Tests completed successfully"** |
+| GPU start-up, Direct3D 12 (`run-d3d12.bat tutorial64.sve`) | device `driver=direct3d12 name=AMD Radeon 780M Graphics shader=dxil`; 10/10 shader blobs verified OK; savegame loads; no FATAL |
+| GPU start-up, Vulkan (`run-vulkan.bat tutorial64.sve`) | device `driver=vulkan name=AMD Radeon 780M Graphics shader=spv`; 10/10 shader blobs verified OK; savegame loads; no FATAL |
+| Software renderer start-up (`run-software.bat tutorial64.sve`) | SDL3 streaming-texture path active (`internal_create_surfaces(SDL3)`), pakset and savegame load normally |
+
+The only ERROR line in the test logs is the pre-existing
+`roadsign_t::~roadsign_t()` message that plain upstream trunk also emits
+(see TESTING.md).
+
+A note on the test count: the suite runs the scenario **installed inside the
+pakset**. `run-tests.bat` refreshes that copy from this repository's `tests/`
+directory precisely because a stale copy from an older installation silently
+runs a smaller list (observed during this validation: an outdated copy
+reported 237 tests instead of 286).
 
 ## Renderer paths tested
 
