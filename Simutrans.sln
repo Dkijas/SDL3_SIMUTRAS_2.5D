@@ -10,6 +10,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Simutrans SDL2", "Simutrans
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Simutrans Server", "Simutrans-Server.vcxproj", "{0EE7EB1C-43C6-4548-9C60-B79F4D781B4C}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Simutrans SDL3", "Simutrans-SDL3.vcxproj", "{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -39,6 +41,12 @@ Global
 		{E74757E8-C2FD-44AD-87BD-3D55F4709484}.Stable|x64.ActiveCfg = Stable|x64
 		{E74757E8-C2FD-44AD-87BD-3D55F4709484}.Stable|x86.ActiveCfg = Stable|Win32
 		{E74757E8-C2FD-44AD-87BD-3D55F4709484}.Stable|x86.Build.0 = Stable|Win32
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Debug|x64.ActiveCfg = Debug|x64
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Debug|x86.ActiveCfg = Debug|Win32
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Release|x64.ActiveCfg = Release|x64
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Release|x86.ActiveCfg = Release|Win32
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Stable|x64.ActiveCfg = Stable|x64
+		{7B3C1F42-2E88-4D6A-9F51-6C0A5E2D9B14}.Stable|x86.ActiveCfg = Stable|Win32
 		{0EE7EB1C-43C6-4548-9C60-B79F4D781B4C}.Debug|x64.ActiveCfg = Debug|Win32
 		{0EE7EB1C-43C6-4548-9C60-B79F4D781B4C}.Debug|x86.ActiveCfg = Debug|Win32
 		{0EE7EB1C-43C6-4548-9C60-B79F4D781B4C}.Release|x64.ActiveCfg = Release|x64
@@ -58,5 +66,6 @@ Global
 		Simutrans-Main.vcxitems*{0ee7eb1c-43c6-4548-9c60-b79f4d781b4c}*SharedItemsImports = 4
 		Simutrans-Main.vcxitems*{5a9777dd-ce40-45ae-8cb4-0ff2db4abd27}*SharedItemsImports = 9
 		Simutrans-Main.vcxitems*{e74757e8-c2fd-44ad-87bd-3d55f4709484}*SharedItemsImports = 4
+		Simutrans-Main.vcxitems*{7b3c1f42-2e88-4d6a-9f51-6c0a5e2d9b14}*SharedItemsImports = 4
 	EndGlobalSection
 EndGlobal

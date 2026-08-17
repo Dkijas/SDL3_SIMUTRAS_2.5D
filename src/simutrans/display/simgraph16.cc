@@ -349,6 +349,12 @@ struct imd {
 
 #define TRANSPARENT_RUN (0x8000u)
 
+// Q30.1 instrumentation. The same witness the GPU3 adapter includes, so the two
+// logs are diffable; the side name keeps them in separate files. See
+// q31_witness.h - nothing here changes what this renderer draws.
+#define Q31_SIDE "soft"
+#include "q31_witness.h"
+
 static scr_coord_val disp_width         = 640; // pitch (in pixels) of the render target texture
 static scr_coord_val disp_actual_width  = 640; // window width
 static scr_coord_val disp_height        = 480; // window height
@@ -2409,8 +2415,98 @@ static void simgraph16_draw_img_aligned( const image_id n, scr_rect area, int al
 /**
  * Draw image with vertical clipping (quickly) and horizontal (slowly)
  */
+/*
+ * Q30.1 §9/§11. The software mirror of the GPU3 witness.
+ *
+ * This side has something the GPU side cannot have: the destination is
+ * addressable, so "who wrote this pixel" is answerable directly rather than
+ * inferred from coverage. The value is read immediately before and immediately
+ * after the call, and a line is emitted when the draw covers a witness pixel OR
+ * when the pixel moved - the second half is what catches a writer this
+ * instrumentation did not think to hook.
+ *
+ * q31_soft_frame is the flush counter, so the trace is one frame's worth and
+ * the frame is the one the capture is taken from.
+ */
+static long   q31_soft_frame = 0;
+/// [level][thread][pixel]. The levels exist because draw_color_img calls
+/// draw_img_aux: one snapshot array would let the inner call overwrite the
+/// outer one's "before" and the nesting would be reported as no change at all.
+static PIXVAL q31_soft_snap[3][MAX_THREADS + 1][Q31_MAX];
+
+static int q31_soft_slot(CLIP_NUM_DEF0)
+{
+#ifdef MULTI_THREAD
+	return (clip_num >= 0  &&  clip_num < MAX_THREADS) ? clip_num : MAX_THREADS;
+#else
+	return 0;
+#endif
+}
+
+/// The OR of every polygon ray's ribi, so one number says which of them the
+/// current activation could be selecting.
+static int q31_soft_ribis(CLIP_NUM_DEF0)
+{
+	int m = 0;
+	for(  int i = 0;  i < CR.number_of_clips  &&  i < MAX_POLY_CLIPS;  i++  ) { m |= CR.clip_ribi[i]; }
+	return m;
+}
+
+static bool q31_soft_arm(int level, int slot)
+{
+	if(  !q31_on( q31_soft_frame )  ||  textur == NULL  ) { return false; }
+	for(  int i = 0;  i < q31_np;  i++  ) {
+		const int px = q31_wx[i], py = q31_wy[i];
+		q31_soft_snap[level][slot][i] = (px >= 0  &&  px < disp_width  &&  py >= 0  &&  py < disp_height)
+		                                ? textur[(size_t)py * disp_width + px] : 0;
+	}
+	return true;
+}
+
+struct q31_guard_t {
+	const char *site;
+	int         level;
+	int         slot;
+	image_id    n;
+	scr_coord_val xp, yp;
+	int         player;
+	int         cx0, cy0, cx1, cy1;
+	int         nclips, aribi, ribimask;
+	bool        on;
+
+	// A destructor rather than a call at the end: these functions return from a
+	// dozen places and an early return is exactly the case worth recording.
+	~q31_guard_t()
+	{
+		if(  !on  ||  n >= anz_images  ||  images == NULL  ||  textur == NULL  ) { return; }
+		const imd &im = images[n];
+		const int x = im.x + xp, y = im.y + yp;
+		for(  int i = 0;  i < q31_np;  i++  ) {
+			const int px = q31_wx[i], py = q31_wy[i];
+			if(  px < 0  ||  px >= disp_width  ||  py < 0  ||  py >= disp_height  ) { continue; }
+			const PIXVAL now = textur[(size_t)py * disp_width + px];
+			const bool covered = px >= x  &&  px < x + im.w  &&  py >= y  &&  py < y + im.h;
+			if(  !covered  &&  now == q31_soft_snap[level][slot][i]  ) { continue; }
+			// The RAW image is logged, not the recoded copy, because that is what
+			// the GPU3 side uploads - comparing two logs has to compare the same
+			// word.
+			q31_note( site, px, py, (long)n, xp, yp, x, y, im.w, im.h,
+			          im.recode_flags, player, 1, 1, 0, 0, cx0, cy0, cx1, cy1,
+			          nclips, aribi, ribimask,
+			          im.base_data, im.len, q31_soft_snap[level][slot][i], now );
+		}
+	}
+};
+
+
 static void simgraph16_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr_raw, const bool /*daynight*/, const bool dirty  CLIP_NUM_DEF)
 {
+	const int q31_slot = q31_soft_slot( CLIP_NUM_VAR );
+	const q31_guard_t q31_guard = { "img_aux", 0, q31_slot, n, xp, yp, (int)player_nr_raw,
+	                                CR.clip_rect.x, CR.clip_rect.y, CR.clip_rect.xx, CR.clip_rect.yy,
+	                                CR.number_of_clips, CR.active_ribi, q31_soft_ribis( CLIP_NUM_VAR ),
+	                                q31_soft_arm( 0, q31_slot ) };
+
 	if(  n < anz_images  ) {
 		// only use player images if needed
 		const sint8 use_player = (images[n].recode_flags & FLAG_HAS_PLAYER_COLOR) * player_nr_raw;
@@ -2744,6 +2840,12 @@ static void display_color_img_wc_daytime(const PIXVAL* sp, scr_coord_val x, scr_
  */
 void simgraph16_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_val yp, sint8 player_nr_raw, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
+	const int q31_slot = q31_soft_slot( CLIP_NUM_VAR );
+	const q31_guard_t q31_guard = { "color_img", 1, q31_slot, n, xp, yp, (int)player_nr_raw,
+	                                CR.clip_rect.x, CR.clip_rect.y, CR.clip_rect.xx, CR.clip_rect.yy,
+	                                CR.number_of_clips, CR.active_ribi, q31_soft_ribis( CLIP_NUM_VAR ),
+	                                q31_soft_arm( 1, q31_slot ) };
+
 	if(  n < anz_images  ) {
 		// do we have to use a player nr?
 		const sint8 player_nr = (images[n].recode_flags & FLAG_HAS_PLAYER_COLOR) * player_nr_raw;
@@ -3168,6 +3270,11 @@ static void display_img_alpha_wc(scr_coord_val h, const scr_coord_val xp, const 
  */
 static void simgraph16_draw_rezoomed_img_blend(const image_id n, scr_coord_val xp, scr_coord_val yp, const signed char /*player_nr*/, const FLAGGED_PIXVAL color_index, const bool /*daynight*/, const bool dirty  CLIP_NUM_DEF)
 {
+	const int q31_slot = q31_soft_slot( CLIP_NUM_VAR );
+	const q31_guard_t q31_guard = { "blend", 2, q31_slot, n, xp, yp, 0,
+	                                CR.clip_rect.x, CR.clip_rect.y, CR.clip_rect.xx, CR.clip_rect.yy,
+	                                CR.number_of_clips, CR.active_ribi, q31_soft_ribis( CLIP_NUM_VAR ),
+	                                q31_soft_arm( 2, q31_slot ) };
 	if(  n < anz_images  ) {
 		// need to go to nightmode and or rezoomed?
 		if(  (images[n].recode_flags & FLAG_REZOOM)  ) {
@@ -3239,6 +3346,11 @@ static void simgraph16_draw_rezoomed_img_blend(const image_id n, scr_coord_val x
 
 static void simgraph16_draw_rezoomed_img_alpha(const image_id n, const image_id alpha_n, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 /*player_nr*/, const FLAGGED_PIXVAL color_index, const bool /*daynight*/, const bool dirty  CLIP_NUM_DEF)
 {
+	const int q31_slot = q31_soft_slot( CLIP_NUM_VAR );
+	const q31_guard_t q31_guard = { "alpha", 2, q31_slot, n, xp, yp, 0,
+	                                CR.clip_rect.x, CR.clip_rect.y, CR.clip_rect.xx, CR.clip_rect.yy,
+	                                CR.number_of_clips, CR.active_ribi, q31_soft_ribis( CLIP_NUM_VAR ),
+	                                q31_soft_arm( 2, q31_slot ) };
 	if(  n < anz_images  &&  alpha_n < anz_images  ) {
 		// need to go to nightmode and or rezoomed?
 		if(  (images[n].recode_flags & FLAG_REZOOM)  ) {
@@ -4507,8 +4619,215 @@ static inline uint32 get_lowest_set_bit(uint32 val)
  * copies only the changed areas to the screen using the "tile dirty buffer"
  * To get large changes, actually the current and the previous one is used.
  */
+#ifdef Q16A_CAPTURE
+/* ------------------------------------------------------- Q16a capture ----
+ *
+ * RESEARCH ONLY, and compiled out unless Q16A_CAPTURE is defined.
+ *
+ * Dumps the PIXVAL framebuffer just before the platform layer presents it, so
+ * two different platform backends can be compared on what the SOFTWARE
+ * renderer produced rather than on what ended up in a window. It lives here,
+ * in simgraph16, precisely so that both backends run the identical code: a
+ * capture written into simsys_s2 and another into simsys_s3 would be two
+ * implementations, and comparing them would prove nothing about the platform.
+ *
+ * The scene is drawn here too, for the same reason. The intro banner cannot be
+ * compared as it stands - its scroll text advances every 70 ms of wall clock,
+ * so two runs disagree with themselves - and masking a moving region is a
+ * weaker answer than not having one.
+ *
+ *   SIMUTRANS_Q16A_CAPTURE=<frame>   dump on this frame
+ *   SIMUTRANS_Q16A_DIR=<path>        where to write
+ *   SIMUTRANS_Q16A_TAG=<name>        file name stem
+ *   SIMUTRANS_Q16A_SCENE=1           draw the deterministic scene first
+ *   SIMUTRANS_Q16A_IMAGES=<n>        how many pakset images the scene draws
+ */
+static long q16a_frame = 0;
+
+static uint64 q16a_fnv(const PIXVAL *p, size_t n)
+{
+	// Same offset basis as the rest of the research traces, so the numbers are
+	// comparable with the other phases. It is NOT the standard FNV-1a basis.
+	uint64 h = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < n;  i++  ) {
+		h ^= (uint8)(p[i] & 0xFF);  h *= 1099511628211ULL;
+		h ^= (uint8)(p[i] >> 8);    h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+
+/* A scene with no clock in it. Everything below is a pure function of the
+ * width, the height and the pakset - no timers, no mouse, no random, no
+ * simulation state - so the same build must produce the same pixels every run,
+ * and any difference between two platform backends is the platform's. */
+static void q16a_draw_scene(int w, int h)
+{
+	gfx->set_clip_rect( 0, 0, w, h  CLIP_NUM_DEFAULT, false );
+
+	// 1. flat ground, so an untouched pixel is obvious
+	gfx->draw_rect( 0, 0, w, h, 0x18E3, true );
+
+	// 2. a ramp of rectangles: every one a different RGB565 value
+	for(  int i = 0;  i < 32;  i++  ) {
+		const PIXVAL c = (PIXVAL)((i << 11) | ((31 - i) << 6) | (i >> 1));
+		gfx->draw_rect( 4 + i * 12, 4, 10, 40, c, true );
+	}
+
+	// 3. lines at every slope the line drawer has a case for
+	for(  int i = 0;  i < 16;  i++  ) {
+		gfx->draw_line( 8, 60 + i * 4, 8 + i * 24, 60 + i * 9, (PIXVAL)(0xF800 - i * 0x0400) );
+		gfx->draw_line( w - 8, 60 + i * 4, w - 8 - i * 24, 60 + i * 9, (PIXVAL)(0x001F + i * 0x0140) );
+	}
+
+	// 4. text, which pulls in the font raster and the clipping path
+	for(  int i = 0;  i < 6;  i++  ) {
+		gfx->draw_text_clipped( 10, 220 + i * LINESPACE, "Simutrans Q16a deterministic scene 0123456789",
+		                        ALIGN_LEFT, (PIXVAL)(0xFFFF - i * 0x1084), false );
+	}
+
+	// 5. real pakset sprites, which is where the interesting code is. Drawn by
+	//    index in a grid; the same pakset loaded the same way gives the same
+	//    indices, and the count actually drawn is recorded rather than assumed.
+	const char *e = getenv( "SIMUTRANS_Q16A_IMAGES" );
+	const int want = (e && *e) ? atoi( e ) : 240;
+	int drawn = 0;
+	for(  image_id n = 0;  n < anz_images  &&  drawn < want;  n++  ) {
+		const int col = drawn % 24;
+		const int row = drawn / 24;
+		const scr_coord_val x = 8 + col * 32;
+		const scr_coord_val y = 320 + row * 40;
+		if(  y > h - 40  ) { break; }
+		gfx->draw_color_img( n, x, y, 0, false, true  CLIP_NUM_DEFAULT );
+		drawn++;
+	}
+	dbg->message("q16a_scene", "w=%d h=%d images_available=%u images_drawn=%d",
+	             w, h, (unsigned)anz_images, drawn);
+}
+
+
+/* Q16b addition to the same research-only block.
+ *
+ * Counting flushes from process start does not work for a comparison: the
+ * loading screen flushes an unknown number of times before the scene begins,
+ * and asking the two renderers to capture "flush number 72" would be asking
+ * them to capture two different moments. So the Q16b scene route ARMS the
+ * capture for the next flush instead, and both sides then capture the same
+ * logical frame. The frame-number form still works and is untouched.
+ */
+static bool q16a_armed = false;
+static long q16a_logical_frame = -1;
+
+void q16a_capture_arm(long logical_frame)
+{
+	// The LOGICAL frame is written into the metadata, not the flush count. That
+	// is what lets the comparison tool refuse two captures taken at different
+	// moments - control 20 - while still accepting two renderers that reached
+	// the same moment after a different number of flushes.
+	q16a_armed = true;
+	q16a_logical_frame = logical_frame;
+}
+
+
+static void q16a_capture_hook()
+{
+	// Q30.1. Parsed here, on the flush, which is the single-threaded moment this
+	// renderer has between frames - the same rule the GPU3 side follows.
+	q31_setup();
+	static int  at_frame = -2;
+	static bool scene = false;
+	if(  at_frame == -2  ) {
+		const char *e = getenv( "SIMUTRANS_Q16A_CAPTURE" );
+		at_frame = (e && *e) ? atoi( e ) : -1;
+		scene    = getenv( "SIMUTRANS_Q16A_SCENE" ) != NULL;
+	}
+	q16a_frame++;
+	/*
+	 * Q30.1. The frame the witness names is the one being DRAWN, not the one
+	 * just closed, so that "trace frame 600" means the same instant on both
+	 * sides: GPU3's gpu3_frame_no already counts that way and this does not.
+	 * The content that this flush turns into frame q16a_frame was drawn before
+	 * it, so the next frame's drawing is q16a_frame + 1.
+	 */
+	q31_soft_frame = q16a_frame + 1;
+	const bool armed = q16a_armed;
+	q16a_armed = false;
+	if(  (!armed  &&  (at_frame < 0  ||  q16a_frame != at_frame))  ||  !textur  ) { return; }
+	const long report_frame = armed ? q16a_logical_frame : q16a_frame;
+
+	const int vis_w = disp_actual_width;
+	const int pitch = disp_width;
+	const int hgt   = disp_height;
+
+	if(  scene  ) { q16a_draw_scene( vis_w, hgt ); }
+
+	const char *dir = getenv( "SIMUTRANS_Q16A_DIR" );
+	const char *tag = getenv( "SIMUTRANS_Q16A_TAG" );
+	if(  !dir  ) { dir = "."; }
+	if(  !tag  ) { tag = "capture"; }
+
+	// Visible pixels and alignment padding hashed SEPARATELY. If they were
+	// hashed together, a backend that scribbles in the padding would look like
+	// a backend that draws differently, and the padding is not part of the
+	// picture.
+	uint64 h_vis = 1469598103934665603ULL;
+	uint64 h_pad = 1469598103934665603ULL;
+	long   pad_nonzero = 0;
+	for(  int y = 0;  y < hgt;  y++  ) {
+		const PIXVAL *row = textur + (size_t)y * pitch;
+		h_vis ^= q16a_fnv( row, (size_t)vis_w );
+		h_vis *= 1099511628211ULL;
+		if(  pitch > vis_w  ) {
+			h_pad ^= q16a_fnv( row + vis_w, (size_t)(pitch - vis_w) );
+			h_pad *= 1099511628211ULL;
+			for(  int x = vis_w;  x < pitch;  x++  ) {
+				if(  row[x] != 0  ) { pad_nonzero++; }
+			}
+		}
+	}
+
+	char path[512];
+	sprintf( path, "%s/%s.bin", dir, tag );
+	FILE *f = fopen( path, "wb" );
+	if(  f  ) {
+		// The WHOLE framebuffer, padding included, so the comparison tool can
+		// split it itself and SHA-256 of the file is SHA-256 of the buffer.
+		fwrite( textur, sizeof(PIXVAL), (size_t)pitch * (size_t)hgt, f );
+		fclose( f );
+	}
+	else {
+		dbg->error("q16a_capture", "cannot write %s", path);
+	}
+
+	sprintf( path, "%s/%s.txt", dir, tag );
+	f = fopen( path, "w" );
+	if(  f  ) {
+		fprintf( f, "tag %s\nframe %ld\nwidth %d\nheight %d\npitch_px %d\npitch_bytes %d\n"
+		            "pixval_bytes %d\nvisible_pixels %ld\npadding_pixels %ld\n"
+		            "padding_nonzero %ld\nfnv1a_visible %016llx\nfnv1a_padding %016llx\n"
+		            "images_available %u\nscene %d\n",
+		         tag, report_frame, vis_w, hgt, pitch, (int)(pitch * sizeof(PIXVAL)),
+		         (int)sizeof(PIXVAL), (long)vis_w * hgt, (long)(pitch - vis_w) * hgt,
+		         pad_nonzero, (unsigned long long)h_vis, (unsigned long long)h_pad,
+		         (unsigned)anz_images, (int)scene );
+		fclose( f );
+	}
+
+	dbg->message("q16a_capture", "%s frame=%ld %dx%d pitch=%d visible=%016llx padding=%016llx"
+	                             " padding_nonzero=%ld",
+	             tag, report_frame, vis_w, hgt, pitch,
+	             (unsigned long long)h_vis, (unsigned long long)h_pad, pad_nonzero);
+}
+#endif
+
+
 static void simgraph16_flush_framebuffer()
 {
+#ifdef Q16A_CAPTURE
+	// Before the software pointer, if this build has one, and before anything
+	// the platform layer does.
+	q16a_capture_hook();
+#endif
 #ifdef USE_SOFTPOINTER
 	ex_ord_update_mx_my();
 

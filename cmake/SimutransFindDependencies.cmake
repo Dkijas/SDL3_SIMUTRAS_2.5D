@@ -14,6 +14,9 @@ if (NOT ANDROID)
 		find_package(PkgConfig MODULE REQUIRED)
 		pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 		pkg_check_modules(SDL2 IMPORTED_TARGET sdl2)
+		# Q16a, EXPERIMENTAL: the SDL3 platform backend. Optional - a machine
+		# without SDL3 simply does not offer the sdl3 backend.
+		pkg_check_modules(SDL3 IMPORTED_TARGET sdl3)
 		pkg_check_modules(Freetype IMPORTED_TARGET freetype2)
 		pkg_check_modules(FluidSynth IMPORTED_TARGET fluidsynth>=2.1.0)
 	endif ()

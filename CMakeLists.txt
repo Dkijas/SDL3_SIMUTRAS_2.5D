@@ -224,6 +224,35 @@ if (SIMUTRANS_BACKEND STREQUAL "sdl2")
 	endif ()
 	target_compile_definitions(simutrans PRIVATE COLOUR_DEPTH=16)
 
+elseif (SIMUTRANS_BACKEND STREQUAL "sdl3")
+	# Q16a, EXPERIMENTAL: SDL3 platform + the existing software renderer.
+	# Sound and music deliberately use the non-SDL Windows routines, so this
+	# build can be checked for SDL2 at runtime without audio muddying the answer.
+	# Q16b adds simgraph_gpu3 beside simgraph16, not instead of it: BOTH renderers
+	# are in the SDL3 binary and SIMUTRANS_RENDERER picks between them at runtime.
+	target_sources(simutrans PRIVATE src/simutrans/display/simgraph16.cc src/simutrans/sys/simsys_s3.cc
+		src/simutrans/display/simgraph_gpu3.cc src/simutrans/display/gpu3_renderer.cc
+		src/simutrans/display/gpu3_sprite_atlas.cc
+		src/simutrans/display/gpu3_command_list.cc
+		${BACKUP_SOUND} ${BACKUP_MUSIC})
+	target_compile_definitions(simutrans PRIVATE USE_SIMGRAPH_GPU3=1)
+	target_include_directories(simutrans PRIVATE ${SDL3_INCLUDE_DIRS})
+	if (MINGW)
+		# The static libSDL3.a pulls in a long tail of Windows libraries
+		# (winmm, setupapi, imm32, version, ...). pkg-config knows them; the
+		# plain imported target does not, so the static line is what links.
+		target_link_libraries(simutrans PRIVATE ${SDL3_STATIC_LIBRARIES})
+	elseif (MSVC)
+		target_link_libraries(simutrans PRIVATE SDL3::SDL3)
+	else ()
+		target_link_libraries(simutrans PRIVATE PkgConfig::SDL3)
+	endif ()
+	if (WIN32)
+		# win32_sound_xa.cc is XAudio2, exactly as the gdi backend links it.
+		target_link_libraries(simutrans PRIVATE imm32 xaudio2_8)
+	endif ()
+	target_compile_definitions(simutrans PRIVATE COLOUR_DEPTH=16)
+
 elseif (SIMUTRANS_BACKEND STREQUAL "gdi")
 	target_sources(simutrans PRIVATE src/simutrans/display/simgraph16.cc src/simutrans/sys/simsys_w.cc ${BACKUP_SOUND} )
 	target_link_libraries(simutrans PRIVATE imm32 xaudio2_8)
@@ -246,7 +275,7 @@ target_link_libraries(simutrans PRIVATE ZLIB::ZLIB)
 target_link_libraries(simutrans PRIVATE BZip2::BZip2)
 
 # Freetype is mandatory for graphical builds
-if (SIMUTRANS_BACKEND STREQUAL "sdl2" OR SIMUTRANS_BACKEND STREQUAL "gdi")
+if (SIMUTRANS_BACKEND STREQUAL "sdl2" OR SIMUTRANS_BACKEND STREQUAL "sdl3" OR SIMUTRANS_BACKEND STREQUAL "gdi")
 	target_include_directories(simutrans PRIVATE ${Freetype_INCLUDE_DIRS})
 	if (MINGW)
 		target_link_libraries(simutrans PRIVATE ${Freetype_STATIC_LIBRARIES})

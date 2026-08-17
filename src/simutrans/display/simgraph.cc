@@ -7,6 +7,9 @@
 
 #include "simgraph0.h"
 #include "simgraph16.h"
+#ifdef USE_SIMGRAPH_GPU3
+#include "simgraph_gpu3.h"
+#endif
 
 
 const simgraph_t *gfx;
@@ -24,6 +27,9 @@ const simgraph_t *simgraph_select(simgraph_type_t preferred_type)
 		case SIMGRAPH_TYPE_NULL:     return &g_simgraph0;
 #else
 		case SIMGRAPH_TYPE_SOFTWARE: return &g_simgraph16;
+#ifdef USE_SIMGRAPH_GPU3
+		case SIMGRAPH_TYPE_GPU3:     return &g_simgraph_gpu3;
+#endif
 #endif
 
 		default: return NULL;
