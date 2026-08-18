@@ -661,6 +661,14 @@ enum q29_ctl_t {
 static q29_ctl_t q29_ctl = Q29_CTL_NONE;
 static bool q29_enabled = true;
 
+// Q31 alpha-path tracer: names every exit of the rezoomed alpha leaf.
+static int q31_at_trace = -2;
+#define Q31_AT(step) do { \
+	if(  q31_at_trace == -2  ) { q31_at_trace = getenv("SIMUTRANS_Q31_DUMPPAIR") ? 40 : -1; } \
+	if(  q31_at_trace > 0  ) { q31_at_trace--; \
+		fprintf( stderr, "Q31-AT: %s\n", step ); fflush( stderr ); } \
+} while(0)
+
 static SDL_ThreadID q26_tid[Q26_MAX_THREADS];
 static SDL_AtomicInt q26_n_threads;
 static SDL_ThreadID  q26_main_thread = 0;
@@ -3711,6 +3719,20 @@ static bool gpu3_clip_lr(scr_coord_val *x, scr_coord_val *w, const scr_coord_val
 static void gpu3_fb_internal(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h,
                              PIXVAL colval, scr_coord_val cL, scr_coord_val cR, scr_coord_val cT, scr_coord_val cB)
 {
+	// Q31 fill witness (gpu3 side): planned solid rects covering witnessed pixels.
+	if(  q31_f  &&  q31_on( gpu3_frame_no )  ) {
+		for(  int q31_i = 0;  q31_i < q31_np;  q31_i++  ) {
+			const int q31_px = q31_wx[q31_i], q31_py = q31_wy[q31_i];
+			if(  q31_px >= xp  &&  q31_px < xp + w  &&  q31_py >= yp  &&  q31_py < yp + h
+			     &&  q31_px >= cL  &&  q31_px < cR  &&  q31_py >= cT  &&  q31_py < cB  ) {
+				fprintf( q31_f, "%6ld FILL           %4d %4d  color=0x%04X rect=%d,%d,%d,%d clip=%d,%d..%d,%d\n",
+				         q31_seq++, q31_px, q31_py, (unsigned)colval, (int)xp, (int)yp, (int)w, (int)h,
+				         (int)cL, (int)cT, (int)cR, (int)cB );
+				fflush( q31_f );
+			}
+		}
+	}
+
 	const gpu3_control_t ctl = gpu3_control();
 	// Control 1 and 2: read w and h as inclusive end coordinates. It is the
 	// single most plausible mistake in the whole phase and it is off by exactly
@@ -4987,7 +5009,7 @@ static bool q29_same_structure(const gimd *bi, const gimd *mi)
 /// The pair's dense id, or -1 if the pair cannot be drawn exactly.
 static int q29_pair_id(image_id n, image_id a)
 {
-	if(  !q29_lock  ) { return -1; }
+	if(  !q29_lock  ) { Q31_AT("pid: NO LOCK"); return -1; }
 	const uint64 k = ((uint64)n << 32) | (uint64)a;
 	const uint32 h = q25_hash( k ) & (Q29_HASH_SIZE - 1);
 	SDL_LockMutex( q29_lock );
@@ -5000,14 +5022,14 @@ static int q29_pair_id(image_id n, image_id a)
 		const int id = q29_hash_id[slot];
 		if(  id < 0  ) {
 			if(  q29_n_ent >= Q29_MAX_ENTRIES  ) {
-				q29_refused_full++; SDL_UnlockMutex( q29_lock ); return -1;
+				q29_refused_full++; SDL_UnlockMutex( q29_lock ); Q31_AT("pid: TABLE FULL"); return -1;
 			}
 			const gimd *bi = &images[n], *mi = &images[a];
 			if(  mi->w != bi->w  ||  mi->h != bi->h  ) {
-				q29_refused_dims++; SDL_UnlockMutex( q29_lock ); return -1;
+				q29_refused_dims++; SDL_UnlockMutex( q29_lock ); Q31_AT("pid: DIMS"); return -1;
 			}
 			if(  !q29_same_structure( bi, mi )  ) {
-				q29_refused_structure++; SDL_UnlockMutex( q29_lock ); return -1;
+				q29_refused_structure++; SDL_UnlockMutex( q29_lock ); Q31_AT("pid: STRUCTURE"); return -1;
 			}
 			const int nid = q29_n_ent++;
 			q29_ent[nid].base = n; q29_ent[nid].mask = a;
@@ -5022,6 +5044,7 @@ static int q29_pair_id(image_id n, image_id a)
 	}
 	q29_refused_full++;
 	SDL_UnlockMutex( q29_lock );
+	Q31_AT("pid: HASH EXHAUSTED");
 	return -1;
 }
 
@@ -5139,8 +5162,9 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
                                             const bool dirty, const uint32 zl  CLIP_NUM_DEF)
 {
 	(void)dirty;
-	if(  !q29_enabled  ) { return; }
-	if(  n >= anz_images  ||  !images  ) { q29_unsup_alpha++; return; }
+	Q31_AT("enter");
+	if(  !q29_enabled  ) { Q31_AT("exit: q29 disabled"); return; }
+	if(  n >= anz_images  ||  !images  ) { q29_unsup_alpha++; Q31_AT("exit: unsup guard"); return; }
 	const gimd *im = &images[n];
 	if(  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
 	const bool zoomed = (zl != ZOOM_NEUTRAL) && (im->flags & FLAG_ZOOMABLE) != 0;
@@ -5167,9 +5191,9 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 		flags = 0;
 	}
 	else {
-		if(  mask >= anz_images  ||  images[mask].base_data == NULL  ) { q29_unsup_alpha++; return; }
+		if(  mask >= anz_images  ||  images[mask].base_data == NULL  ) { q29_unsup_alpha++; Q31_AT("exit: unsup guard"); return; }
 		pid = q29_pair_id( n, mask );
-		if(  pid < 0  ) { q29_unsup_alpha++; return; }
+		if(  pid < 0  ) { q29_unsup_alpha++; Q31_AT("exit: unsup guard"); return; }
 	}
 
 	const scr_coord_val w = (zl == zoom_factor  ||  zoomed) ? im->w : im->base_w;
@@ -5182,7 +5206,7 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 		return;
 	}
 	ensure_frame();
-	if(  !frame_open  ) { return; }
+	if(  !frame_open  ) { Q31_AT("exit: frame closed"); return; }
 
 	// The mask is a sprite of its own and zooms by its own base geometry; the
 	// pair layout requires both halves to agree, so a mask whose zoomed box
@@ -5194,7 +5218,17 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 		const sint32 mnum = g_simgraph_gpu3.zoom_num[zl], mden = g_simgraph_gpu3.zoom_den[zl];
 		const sint32 mw = ((((sint32)mim->base_w + mden - 1) / mden) * mden * mnum) / mden;
 		const sint32 mh = ((((sint32)mim->base_h + mden - 1) / mden) * mden * mnum) / mden;
-		if(  mw != (sint32)w  ||  mh != (sint32)h  ) { q29_unsup_alpha++; return; }
+		if(  mw != (sint32)w  ||  mh != (sint32)h  ) {
+			q29_unsup_alpha++;
+			if(  q29_unsup_alpha <= 20  ) {
+				fprintf( stderr, "Q29-ALPHA-REFUSED #%ld: n=%u mask=%u zl=%u img=%dx%d(base %dx%d) mask_zoomed=%dx%d(base %dx%d)\n",
+				         q29_unsup_alpha, (unsigned)n, (unsigned)mask, (unsigned)zl,
+				         (int)w, (int)h, (int)im->base_w, (int)im->base_h,
+				         (int)mw, (int)mh, (int)mim->base_w, (int)mim->base_h );
+				fflush( stderr );
+			}
+			return;
+		}
 	}
 
 	// A pair gets its own key space. Bit 31 is free: an image id is far below
@@ -5205,6 +5239,16 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 	                   : (((uint32)n << 4) | zl_eff);
 	const int rows = (flags != 0) ? 2 * h : h;
 
+	if(  getenv("SIMUTRANS_Q31_DUMPPAIR")  ) {
+		static int q31_rc = 0;
+		if(  q31_rc < 12  ) {
+			q31_rc++;
+			fprintf( stderr, "Q31-ALPHA-CALL #%d: n=%u mask=%u zl_eff=%u key=%08x resident=%d zoomed=%d\n",
+			         q31_rc, (unsigned)n, (unsigned)mask, (unsigned)zl_eff, key,
+			         gpu3_sprite_resident( key ) ? 1 : 0, zoomed ? 1 : 0 );
+			fflush( stderr );
+		}
+	}
 	if(  !gpu3_sprite_resident( key )  ) {
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)rows  CLIP_NUM_PAR );
 		decodes++;
@@ -5218,6 +5262,20 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 				               rect + (size_t)w * (size_t)h );
 		}
 		if(  !ok  ) { decode_failures++; return; }
+		// Q31: dump the pair exactly as uploaded, once.
+		if(  getenv("SIMUTRANS_Q31_DUMPPAIR")  ) {
+			static int q31_dp = 0;
+			if(  !q31_dp  ) {
+				q31_dp = 1;
+				char fn[256];
+				sprintf( fn, "q31pair-%u-%u-zl%u.bin", (unsigned)n, (unsigned)mask, (unsigned)zl_eff );
+				FILE *f = fopen( fn, "wb" );
+				if(  f  ) { fwrite( rect, 2, (size_t)w * rows, f ); fclose( f ); }
+				fprintf( stderr, "Q31-DUMPPAIR: n=%u mask=%u zl=%u w=%d h=%d rows=%d\n",
+				         (unsigned)n, (unsigned)mask, (unsigned)zl_eff, w, h, rows );
+				fflush( stderr );
+			}
+		}
 		if(  !gpu3_bind_sprite_ex( key, 0, night_shift, 0, w, h, rows, rect )  ) { return; }
 	}
 	else if(  !gpu3_bind_sprite_ex( key, 0, night_shift, 0, w, h, rows, NULL )  ) { return; }
@@ -5452,6 +5510,20 @@ static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val xp, scr
 
 static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, const bool dirty  CLIP_NUM_DEF)
 {
+	// Q31: name the real alpha pairs (image, mask, anchors) once.
+	{
+		static int q31_la = -2;
+		if(  q31_la == -2  ) { q31_la = getenv("SIMUTRANS_Q31_LOGALPHA") ? 12 : -1; }
+		if(  q31_la > 0  &&  n < anz_images  &&  alphamap < anz_images  ) {
+			q31_la--;
+			fprintf( stderr, "Q31-ALPHAPAIR: n=%u(bx=%d by=%d bw=%d bh=%d) mask=%u(bx=%d by=%d bw=%d bh=%d) flags=%u xp=%d yp=%d\n",
+			         (unsigned)n, (int)images[n].base_x, (int)images[n].base_y, (int)images[n].base_w, (int)images[n].base_h,
+			         (unsigned)alphamap, (int)images[alphamap].base_x, (int)images[alphamap].base_y, (int)images[alphamap].base_w, (int)images[alphamap].base_h,
+			         (unsigned)alpha_flags, (int)xp, (int)yp );
+			fflush( stderr );
+		}
+	}
+
 	note( CB_draw_rezoomed_img_alpha );
 	Q26_SCOPE( CB_draw_rezoomed_img_alpha );
 	q29_census_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
@@ -5483,6 +5555,10 @@ static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val
 		gfx->draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
+	// Q31 suppression control: prove/disprove base_img as the wedge painter.
+	static int q31_no_baseimg = -1;
+	if(  q31_no_baseimg < 0  ) { q31_no_baseimg = getenv("SIMUTRANS_Q31_NO_BASEIMG") ? 1 : 0; }
+	if(  q31_no_baseimg  ) { return; }
 	// trunk draws the UNZOOMED image at its base geometry here
 	// (simgraph16_draw_base_img); the neutral-level cache entry is exactly
 	// that. GUI draws have no polygon clip in force, so the leaf is enough.
@@ -9481,6 +9557,38 @@ static void q30_frame_boundary(long closed_frame)
 	// Q30.1. The witness is parsed here and nowhere else: this is the owner,
 	// between frames, and the workers must never race to open the log.
 	q31_setup();
+	// Q31 zoom dump: same contract as the software side, built fresh through
+	// the production kernel at the CURRENT zoom level.
+	{
+		static int q31_dz = -2;
+		if(  q31_dz == -2  ) {
+			const char *e = getenv( "SIMUTRANS_Q31_DUMPZOOM" );
+			q31_dz = (e && *e) ? atoi( e ) : -1;
+		}
+		if(  q31_dz >= 0  &&  (image_id)q31_dz < anz_images  &&  images  &&  zoom_factor != ZOOM_NEUTRAL  ) {
+			const gimd *im = &images[q31_dz];
+			if(  im->base_data  &&  im->w > 0  &&  im->h > 0  ) {
+				const int dw = im->w, dh = im->h;
+				PIXVAL *rect = (PIXVAL *)malloc( (size_t)dw * dh * 2 );
+				const bool ok = gpu3_build_zoomed_rect( im, zoom_factor, dw, dh, rect  CLIP_NUM_DEFAULT );
+				char fn[256];
+				sprintf( fn, "q31zoom-gpu3-%d.bin", q31_dz );
+				FILE *f = fopen( fn, "wb" );
+				if(  f  ) { fwrite( rect, 2, (size_t)dw * dh, f ); fclose( f ); }
+				sprintf( fn, "q31zoom-gpu3-%d.txt", q31_dz );
+				f = fopen( fn, "w" );
+				if(  f  ) {
+					fprintf( f, "n %d w %d h %d x %d y %d base_w %d base_h %d ok %d zl %u\n",
+					         q31_dz, dw, dh, im->x, im->y, im->base_w, im->base_h, ok ? 1 : 0, (unsigned)zoom_factor );
+					fclose( f );
+				}
+				free( rect );
+				fprintf( stderr, "Q31-DUMPZOOM gpu3: n=%d %dx%d ok=%d written\n", q31_dz, dw, dh, ok ? 1 : 0 );
+				fflush( stderr );
+				q31_dz = -1;   // once
+			}
+		}
+	}
 
 	if(  q30_cap_at == -2  ) {
 		const char *e = getenv( "SIMUTRANS_Q30_CAPTURE" );

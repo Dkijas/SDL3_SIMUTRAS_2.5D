@@ -3559,6 +3559,10 @@ static void simgraph16_draw_base_img(const image_id n, scr_coord_val xp, scr_coo
 		simgraph16_draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR);
 	}
 	else if(  n < anz_images  ) {
+		// Q31 suppression control: prove/disprove base_img as the wedge painter.
+		static int q31_no_baseimg = -1;
+		if(  q31_no_baseimg < 0  ) { q31_no_baseimg = getenv("SIMUTRANS_Q31_NO_BASEIMG") ? 1 : 0; }
+		if(  q31_no_baseimg  ) { return; }
 		// now test if visible and clipping needed
 		const scr_coord_val x = images[n].base_x + xp;
 		      scr_coord_val y = images[n].base_y + yp;
@@ -3983,6 +3987,20 @@ static void simgraph16_draw_rezoomed_img_blend(const image_id n, scr_coord_val x
 
 static void simgraph16_draw_rezoomed_img_alpha(const image_id n, const image_id alpha_n, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 /*player_nr*/, const FLAGGED_PIXVAL color_index, const bool /*daynight*/, const bool dirty  CLIP_NUM_DEF)
 {
+	// Q31: name the real alpha pairs (image, mask, anchors) once.
+	{
+		static int q31_la = -2;
+		if(  q31_la == -2  ) { q31_la = getenv("SIMUTRANS_Q31_LOGALPHA") ? 12 : -1; }
+		if(  q31_la > 0  &&  n < anz_images  &&  alpha_n < anz_images  ) {
+			q31_la--;
+			fprintf( stderr, "Q31-ALPHAPAIR: n=%u(bx=%d by=%d bw=%d bh=%d) mask=%u(bx=%d by=%d bw=%d bh=%d) flags=%u xp=%d yp=%d\n",
+			         (unsigned)n, (int)images[n].base_x, (int)images[n].base_y, (int)images[n].base_w, (int)images[n].base_h,
+			         (unsigned)alpha_n, (int)images[alpha_n].base_x, (int)images[alpha_n].base_y, (int)images[alpha_n].base_w, (int)images[alpha_n].base_h,
+			         (unsigned)alpha_flags, (int)xp, (int)yp );
+			fflush( stderr );
+		}
+	}
+
 	const int q31_slot = q31_soft_slot( CLIP_NUM_VAR );
 	const q31_guard_t q31_guard = { "alpha", 2, q31_slot, n, xp, yp, 0,
 	                                CR.clip_rect.x, CR.clip_rect.y, CR.clip_rect.xx, CR.clip_rect.yy,
@@ -4260,6 +4278,22 @@ static void display_pixel(scr_coord_val x, scr_coord_val y, PIXVAL color)
  */
 static void display_fb_internal(scr_coord_val xp, scr_coord_val yp, scr_coord_val w, scr_coord_val h, PIXVAL colval, bool dirty, scr_coord_val cL, scr_coord_val cR, scr_coord_val cT, scr_coord_val cB)
 {
+	// Q31 fill witness: name every solid fill that covers a witnessed pixel.
+	if(  q31_f  &&  q31_on( q31_soft_frame )  &&  textur != NULL  ) {
+		for(  int q31_i = 0;  q31_i < q31_np;  q31_i++  ) {
+			const int q31_px = q31_wx[q31_i], q31_py = q31_wy[q31_i];
+			if(  q31_px >= xp  &&  q31_px < xp + w  &&  q31_py >= yp  &&  q31_py < yp + h
+			     &&  q31_px >= cL  &&  q31_px < cR  &&  q31_py >= cT  &&  q31_py < cB  ) {
+				const PIXVAL q31_b = (q31_px >= 0 && q31_px < disp_width && q31_py >= 0 && q31_py < disp_height)
+				                     ? textur[(size_t)q31_py * disp_width + q31_px] : 0;
+				fprintf( q31_f, "%6ld FILL           %4d %4d  color=0x%04X rect=%d,%d,%d,%d clip=%d,%d..%d,%d before=0x%04X\n",
+				         q31_seq++, q31_px, q31_py, (unsigned)colval, (int)xp, (int)yp, (int)w, (int)h,
+				         (int)cL, (int)cT, (int)cR, (int)cB, (unsigned)q31_b );
+				fflush( q31_f );
+			}
+		}
+	}
+
 	if (clip_lr(&xp, &w, cL, cR) && clip_lr(&yp, &h, cT, cB)) {
 		PIXVAL *p = textur + xp + yp * disp_width;
 		const int dx = disp_width - w;
@@ -5371,6 +5405,54 @@ static void q16a_capture_hook()
 	// Q30.1. Parsed here, on the flush, which is the single-threaded moment this
 	// renderer has between frames - the same rule the GPU3 side follows.
 	q31_setup();
+	// Q31 zoom dump: SIMUTRANS_Q31_DUMPZOOM=<n> writes the CURRENT zoomed,
+	// pre-recode rect of image n (zoom_data walked like display would) once.
+	{
+		static int q31_dz = -2;
+		if(  q31_dz == -2  ) {
+			const char *e = getenv( "SIMUTRANS_Q31_DUMPZOOM" );
+			q31_dz = (e && *e) ? atoi( e ) : -1;
+		}
+		if(  q31_dz >= 0  &&  (image_id)q31_dz < anz_images  &&  images
+		     &&  g_simgraph16.tile_raster_width != g_simgraph16.base_tile_raster_width  ) {
+			const imd &im = images[q31_dz];
+			const PIXVAL *sp = im.zoom_data ? im.zoom_data : im.base_data;
+			if(  sp  &&  im.w > 0  &&  im.h > 0  ) {
+				const int dw = im.w, dh = im.h;
+				PIXVAL *rect = (PIXVAL *)malloc( (size_t)dw * dh * 2 );
+				for(  long i = 0;  i < (long)dw * dh;  i++  ) { rect[i] = 0xFFFF; }
+				for(  int y = 0;  y < dh;  y++  ) {
+					int x = 0;
+					while(  1  ) {
+						x += *sp++;                          // clear run
+						uint16 rl = *sp++;
+						const int t = (rl & TRANSPARENT_RUN) ? 1 : 0;
+						rl &= ~TRANSPARENT_RUN;
+						for(  uint16 k = 0;  k < rl;  k++  ) {
+							if(  x + k < dw  ) { rect[(long)y * dw + x + k] = t ? (PIXVAL)(0x8000u | sp[k]) : sp[k]; }
+						}
+						sp += rl; x += rl;
+						if(  *sp == 0  ) { sp++; break; }
+					}
+				}
+				char fn[256];
+				sprintf( fn, "q31zoom-soft-%d.bin", q31_dz );
+				FILE *f = fopen( fn, "wb" );
+				if(  f  ) { fwrite( rect, 2, (size_t)dw * dh, f ); fclose( f ); }
+				sprintf( fn, "q31zoom-soft-%d.txt", q31_dz );
+				f = fopen( fn, "w" );
+				if(  f  ) {
+					fprintf( f, "n %d w %d h %d x %d y %d base_w %d base_h %d zoomed %d\n",
+					         q31_dz, dw, dh, im.x, im.y, im.base_w, im.base_h, im.zoom_data ? 1 : 0 );
+					fclose( f );
+				}
+				free( rect );
+				fprintf( stderr, "Q31-DUMPZOOM soft: n=%d %dx%d written\n", q31_dz, dw, dh );
+				fflush( stderr );
+				q31_dz = -1;   // once
+			}
+		}
+	}
 	static int  at_frame = -2;
 	static bool scene = false;
 	if(  at_frame == -2  ) {

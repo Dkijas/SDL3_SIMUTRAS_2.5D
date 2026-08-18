@@ -1768,6 +1768,43 @@ int simu_main(int argc, char** argv)
 
 #ifdef Q12_ZOOM_TRACE
 		// TEMPORARY research instrumentation (branch research/zoom-*). With
+		// Q12_ALPHA_PROBE="n,mask,flags,x,y": isolated composition test. Pin the
+		// level (Q12_REDRAW_LEVEL), clear to a constant, draw ONE alpha pair,
+		// capture the frame, exit. Removes ordering and snapshots from R1.
+		{
+			const char *q12_ap = getenv("Q12_ALPHA_PROBE");
+			if(  q12_ap  &&  *q12_ap  ) {
+				unsigned ap_n = 0, ap_m = 0, ap_f = 0; int ap_x = 100, ap_y = 100;
+				sscanf(q12_ap, "%u,%u,%u,%d,%d", &ap_n, &ap_m, &ap_f, &ap_x, &ap_y);
+				if(  const char *q12_lv = getenv("Q12_REDRAW_LEVEL")  ) {
+					const int q12_z = atoi(q12_lv);
+					for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
+					for(  int i = 0;  i < q12_z;  i++  ) { win_change_zoom_factor(false); }
+					welt->set_dirty();
+					intr_refresh_display(true);
+				}
+				// two probe frames: the first warms the cache, the SECOND is captured
+				for(  int pass = 0;  pass < 2;  pass++  ) {
+					if(  pass == 1  ) {
+#ifdef Q16A_CAPTURE
+						q16a_capture_arm(99);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+						gpu3_capture_arm(99);
+#endif
+					}
+					const scr_size q12_ss = gfx->get_screen_size();
+					gfx->clear_all_poly_clip(CLIP_NUM_DEFAULT_VALUE);
+					gfx->set_clip_rect(0, 0, q12_ss.w, q12_ss.h  CLIP_NUM_DEFAULT, false);
+					gfx->draw_rect(0, 0, q12_ss.w, q12_ss.h, 0xAD55 /* opaque mid grey RGB565 */, true);
+					gfx->draw_rezoomed_img_alpha(ap_n, ap_m, ap_f, ap_x, ap_y, 0, 0, true, true  CLIP_NUM_DEFAULT);
+					gfx->flush_framebuffer();
+				}
+				fprintf(stderr, "Q12: alpha probe done n=%u mask=%u flags=%u at %d,%d\n", ap_n, ap_m, ap_f, ap_x, ap_y);
+				exit(0);
+			}
+		}
+
 		// Q12_REDRAWS=<n>: R4 minimal reproducer. No zoom switching, no input,
 		// no scene change: n consecutive full redraws of the loaded scene at the
 		// current zoom level, then exit. Isolates the sustained-full-redraw
