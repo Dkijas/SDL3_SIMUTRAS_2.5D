@@ -112,6 +112,12 @@ using std::string;
 // Branch research/q12-zoom-trace only. Never merged.
 void q12_zoom_trace_after_pakset();
 void q12_report_working_set(void *file);
+#ifdef Q16A_CAPTURE
+void q16a_capture_arm(long logical_frame);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+void gpu3_capture_arm(long logical);
+#endif
 #endif
 
 #ifdef DEBUG
@@ -1764,9 +1770,46 @@ int simu_main(int argc, char** argv)
 		{
 			const char *q12_zs = getenv("Q12_ZOOMSHOT");
 			if(  q12_zs  &&  *q12_zs  ) {
+				const bool q12_cap = getenv("Q12_CAPTURE") != NULL;
+				int q12_cycles = 1;
+				if(  const char *cy = getenv("Q12_ZOOM_CYCLES")  ) { q12_cycles = atoi(cy); if(q12_cycles < 1) q12_cycles = 1; }
+				// stress cycles first: walk the whole ladder repeatedly so the
+				// per-level caches fill, refill and (under pressure) flush
+				for(  int cyc = 1;  cyc < q12_cycles;  cyc++  ) {
+					for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
+					for(  int z = 0;  z < MAX_ZOOM_FACTOR;  z++  ) {
+						welt->set_dirty();
+						intr_refresh_display(true);
+						win_change_zoom_factor(false);
+					}
+					welt->set_dirty();
+					intr_refresh_display(true);
+				}
 				// walk to the most magnified level first
 				for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
 				for(  int z = 0;  ;  z++  ) {
+					// the FIRST refresh after the level change carries the cold
+					// cost: kernel runs and uploads for everything visible
+					{
+						welt->set_dirty();
+						const uint32 q12_c0 = dr_time();
+						intr_refresh_display(true);
+						const uint32 q12_c1 = dr_time();
+						char q12_cf[1024];
+						sprintf(q12_cf, "%s/cold-times.txt", q12_zs);
+						FILE *q12_cw = fopen(q12_cf, z == 0 ? "w" : "a");
+						if(  q12_cw  ) { fprintf(q12_cw, "COLD level=%d first_frame_ms=%lu\n", z, (unsigned long)(q12_c1 - q12_c0)); fclose(q12_cw); }
+					}
+					if(  q12_cap  ) {
+						// warm frame drawn above; arm and capture the NEXT one
+						// on whichever renderer is active
+#ifdef Q16A_CAPTURE
+						q16a_capture_arm(z);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+						gpu3_capture_arm(z);
+#endif
+					}
 					welt->set_dirty();
 					intr_refresh_display(true);
 					char q12_fn[1024];

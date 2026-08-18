@@ -5399,9 +5399,17 @@ static void q16a_capture_hook()
 	if(  scene  ) { q16a_draw_scene( vis_w, hgt ); }
 
 	const char *dir = getenv( "SIMUTRANS_Q16A_DIR" );
-	const char *tag = getenv( "SIMUTRANS_Q16A_TAG" );
+	const char *tag0 = getenv( "SIMUTRANS_Q16A_TAG" );
 	if(  !dir  ) { dir = "."; }
-	if(  !tag  ) { tag = "capture"; }
+	if(  !tag0  ) { tag0 = "capture"; }
+	// VALIDATION (valid/gpu3-zoom): armed captures carry the level in the tag,
+	// so ten of them can come out of one run without overwriting each other.
+	char q16a_tagbuf[256];
+	const char *tag = tag0;
+	if(  armed  ) {
+		sprintf( q16a_tagbuf, "%s-L%ld", tag0, report_frame );
+		tag = q16a_tagbuf;
+	}
 
 	// Visible pixels and alignment padding hashed SEPARATELY. If they were
 	// hashed together, a backend that scribbles in the padding would look like

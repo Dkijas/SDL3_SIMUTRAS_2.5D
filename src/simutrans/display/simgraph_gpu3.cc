@@ -2343,6 +2343,29 @@ static PIXVAL *zoom_src_scratch(size_t need  CLIP_NUM_DEF)
 #endif
 }
 
+/*
+ * VALIDATION ONLY (branch valid/gpu3-zoom): deliberate faults, each of which
+ * the per-level pixel comparison must catch, or the comparison proves
+ * nothing. SIMUTRANS_ZOOM_CTL = nearest | wrongkey | noanchor | nosnap.
+ */
+enum { ZOOMCTL_OFF = 0, ZOOMCTL_NEAREST, ZOOMCTL_WRONGKEY, ZOOMCTL_NOANCHOR, ZOOMCTL_NOSNAP };
+static int zoom_ctl = -1;
+static int gpu3_zoom_ctl()
+{
+	if(  zoom_ctl < 0  ) {
+		const char *e = getenv( "SIMUTRANS_ZOOM_CTL" );
+		zoom_ctl = ZOOMCTL_OFF;
+		if(  e  ) {
+			if(       !strcmp( e, "nearest"  )  ) { zoom_ctl = ZOOMCTL_NEAREST; }
+			else if(  !strcmp( e, "wrongkey" )  ) { zoom_ctl = ZOOMCTL_WRONGKEY; }
+			else if(  !strcmp( e, "noanchor" )  ) { zoom_ctl = ZOOMCTL_NOANCHOR; }
+			else if(  !strcmp( e, "nosnap"   )  ) { zoom_ctl = ZOOMCTL_NOSNAP; }
+			if(  zoom_ctl != ZOOMCTL_OFF  ) { dbg->warning( "gpu3_zoom", "VALIDATION FAULT ACTIVE: %s", e ); }
+		}
+	}
+	return zoom_ctl;
+}
+
 static long zoom_builds        = 0;  ///< kernel runs (one per sprite x level, first use)
 static long zoom_build_failures = 0;
 
@@ -2392,7 +2415,7 @@ static void gpu3_apply_zoom_geometry()
 static inline void gpu3_zoom_tap(PIXVAL v, int &valid, int &r, int &g, int &b)
 {
 	if(  v == GPU3_ABSENT  ||  valid == 255  ) { return; }
-	if(  v >= 0x8000u  ) { valid = 255; r = g = b = 0; }
+	if(  v >= 0x8000u  &&  gpu3_zoom_ctl() != ZOOMCTL_NOSNAP  ) { valid = 255; r = g = b = 0; }
 	else                 { valid++; }
 	r += v & 31;  g += (v >> 5) & 31;  b += (v >> 10) & 31;
 }
@@ -2450,8 +2473,9 @@ static bool gpu3_build_zoomed_rect(const gimd *im, uint32 zl, int out_w, int out
 	// C's truncating division and dividend-signed modulo, exactly as trunk
 	// spells them; the sub-pixel phase keeps sprites from drifting when their
 	// anchor is not a multiple of den.
-	const sint32 x_rem = ((sint32)im->base_x * num) % den;
-	const sint32 y_rem = ((sint32)im->base_y * num) % den;
+	sint32 x_rem = ((sint32)im->base_x * num) % den;
+	sint32 y_rem = ((sint32)im->base_y * num) % den;
+	if(  gpu3_zoom_ctl() == ZOOMCTL_NOANCHOR  ) { x_rem = 0; y_rem = 0; }
 
 #define GPU3_ZSRC(sx, sy) \
 	( ((sx) < 0  ||  (sx) >= bw  ||  (sy) < 0  ||  (sy) >= bh) ? (PIXVAL)GPU3_ABSENT : bsrc[(size_t)(sy) * (size_t)bw + (size_t)(sx)] )
@@ -2509,14 +2533,15 @@ static bool gpu3_build_zoomed_rect(const gimd *im, uint32 zl, int out_w, int out
 		// duplicates and so does this). Tap order is row-major like trunk's
 		// unrolled bodies, which matters because the first special tap wins.
 		sint32 sy[8];
+		const sint32 taps = (gpu3_zoom_ctl() == ZOOMCTL_NEAREST) ? 1 : den;
 		for(  sint32 y = 0;  y < out_h;  y++  ) {
 			for(  sint32 k = 0;  k < den;  k++  ) { sy[k] = (y * den + k - y_rem) / num; }
 			PIXVAL *row = out + (size_t)y * (size_t)out_w;
 			for(  sint32 x = 0;  x < out_w;  x++  ) {
 				int valid = 0, r = 0, g = 0, b = 0;
-				for(  sint32 j = 0;  j < den;  j++  ) {
+				for(  sint32 j = 0;  j < taps;  j++  ) {
 					const sint32 syy = sy[j];
-					for(  sint32 k = 0;  k < den;  k++  ) {
+					for(  sint32 k = 0;  k < taps;  k++  ) {
 						const sint32 sxx = (x * den + k - x_rem) / num;
 						gpu3_zoom_tap( GPU3_ZSRC( sxx, syy ), valid, r, g, b );
 					}
@@ -3425,7 +3450,8 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 	const int recoded = (daynight || night_shift == 0) ? 1 : 0;
 	// A non-zoomable image has the same pixels at every level, so it keeps its
 	// neutral entry instead of duplicating it per level.
-	const uint32 zl_eff = zoomed ? zl : (uint32)ZOOM_NEUTRAL;
+	uint32 zl_eff = zoomed ? zl : (uint32)ZOOM_NEUTRAL;
+	if(  zoomed  &&  gpu3_zoom_ctl() == ZOOMCTL_WRONGKEY  ) { zl_eff ^= 1u; }
 	const uint32 key = ((uint32)n << 4) | zl_eff;
 
 	if(  !gpu3_sprite_resident( key )  ) {
@@ -9419,6 +9445,16 @@ static void gpu3_write_oracle_signature(const PIXVAL *fb, int w, int h,
  */
 static long q30_cap_at    = -2;   ///< -2 env not read yet, -1 disabled
 static bool q30_cap_done  = false;
+// VALIDATION (valid/gpu3-zoom): armed one-shot, so the zoom harness can take
+// TEN captures in one run - one per level - with the level in the tag.
+static bool q30_armed = false;
+static long q30_armed_logical = -1;
+
+void gpu3_capture_arm(long logical)
+{
+	q30_armed = true;
+	q30_armed_logical = logical;
+}
 static long q30_attempts  = 0, q30_readbacks = 0;
 static long q30_p27 = 0, q30_p28 = 0;
 static long q30_pa  = 0, q30_pb  = 0, q30_pad = 0, q30_pbd = 0;
@@ -9447,13 +9483,22 @@ static void q30_frame_boundary(long closed_frame)
 	const long nad = q30_now_ad(),  nbd = q30_now_bd();
 	const long nsb = gpu3_stats()->sb_logical;
 
-	if(  q30_cap_at >= 0  &&  !q30_cap_done  &&  closed_frame >= q30_cap_at  &&  gpu3_is_ready()  ) {
-		q30_cap_done = true;
+	const bool armed_now = q30_armed;
+	if(  ((q30_cap_at >= 0  &&  !q30_cap_done  &&  closed_frame >= q30_cap_at)  ||  armed_now)
+	     &&  gpu3_is_ready()  ) {
+		if(  !armed_now  ) { q30_cap_done = true; }
+		q30_armed = false;
 
 		const char *dir = getenv( "SIMUTRANS_Q30_DIR" );
-		const char *tag = getenv( "SIMUTRANS_Q30_TAG" );
+		const char *tag0 = getenv( "SIMUTRANS_Q30_TAG" );
 		if(  !dir  ) { dir = "."; }
-		if(  !tag  ) { tag = "q30"; }
+		if(  !tag0  ) { tag0 = "q30"; }
+		char tagbuf[256];
+		const char *tag = tag0;
+		if(  armed_now  ) {
+			sprintf( tagbuf, "%s-L%ld", tag0, q30_armed_logical );
+			tag = tagbuf;
+		}
 
 		const int w = gpu3_target_width(), h = gpu3_target_height();
 		PIXVAL *fb = MALLOCN( PIXVAL, (size_t)w * h );
