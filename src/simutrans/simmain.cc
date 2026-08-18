@@ -1770,7 +1770,8 @@ int simu_main(int argc, char** argv)
 					intr_refresh_display(true);
 					char q12_fn[1024];
 					sprintf(q12_fn, "%s/zoom-%d.png", q12_zs, z);
-					gfx->take_screenshot(scr_rect(0, 0, display_get_width(), display_get_height()), q12_fn);
+					const scr_size q12_ss = gfx->get_screen_size();
+					gfx->take_screenshot(scr_rect(0, 0, q12_ss.w, q12_ss.h), q12_fn);
 					fprintf(stderr, "Q12: zoomshot level %d -> %s\n", z, q12_fn);
 					if(  z == MAX_ZOOM_FACTOR  ) { break; }
 					win_change_zoom_factor(false);
