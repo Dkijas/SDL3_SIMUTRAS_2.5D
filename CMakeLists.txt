@@ -241,6 +241,13 @@ elseif (SIMUTRANS_BACKEND STREQUAL "sdl3")
 		# The static libSDL3.a pulls in a long tail of Windows libraries
 		# (winmm, setupapi, imm32, version, ...). pkg-config knows them; the
 		# plain imported target does not, so the static line is what links.
+		# ${SDL3_STATIC_LIBRARIES} carries bare names (-lSDL3 ...). Without the
+		# matching -L, the linker falls back to the toolchain's default dirs and
+		# can silently pick a DIFFERENT installed SDL3 than the one pkg-config
+		# resolved - measured on this tree: the system 3.4.12 instead of the
+		# configured prefix. Feed pkg-config's own directories to the link so
+		# the resolved SDL3 always wins.
+		target_link_directories(simutrans PRIVATE ${SDL3_STATIC_LIBRARY_DIRS})
 		target_link_libraries(simutrans PRIVATE ${SDL3_STATIC_LIBRARIES})
 	elseif (MSVC)
 		target_link_libraries(simutrans PRIVATE SDL3::SDL3)
