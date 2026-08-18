@@ -1851,6 +1851,10 @@ int simu_main(int argc, char** argv)
 					fprintf(stderr, "Q12-CENSUS: pr flush reasons: clip=%ld sprite=%ld text=%ld tint=%ld full=%ld frame=%ld submit=%ld target=%ld\n",
 					        Q12_D(pr_flush_clip), Q12_D(pr_flush_sprite), Q12_D(pr_flush_text), Q12_D(pr_flush_tint),
 					        Q12_D(pr_flush_full), Q12_D(pr_flush_frame), Q12_D(pr_flush_submit), Q12_D(pr_flush_target));
+					fprintf(stderr, "Q12-CENSUS-ATLAS: pages=%ld entries=%ld uploads=%ld used_texels=%ld page_bytes=%lld flushes=%ld hits=%ld misses=%ld table_alive=%ld\n",
+					        post.at_pages, post.at_entries, post.at_uploads, post.at_used_texels,
+					        (long long)post.at_page_bytes, post.at_flushes, post.cache_hits, post.cache_misses,
+					        post.sprite_textures_alive);
 #undef Q12_D
 					fflush(stderr);
 					fprintf(stderr, "Q12-CENSUS: === command-list report AFTER censused frame ===\n"); fflush(stderr);
