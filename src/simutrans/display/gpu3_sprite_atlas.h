@@ -57,7 +57,14 @@
 #define GPU3_ATLAS_COVERAGE  1
 #define GPU3_ATLAS_COUNT     2
 
-#define GPU3_ATLAS_MAX_PAGES  16
+/*
+ * Raised from 16 for the zoom cache: pages are realised lazily, so unused
+ * slots cost a NULL pointer. 32 pages of 1024x1024 R16 bound the sprite
+ * atlas at 64 MB; the measured all-levels working set of the densest tested
+ * pakset (pak128, city, 1080p) is ~45 MB, and the renderer flushes the cache
+ * under pressure long before the ceiling can be hit silently.
+ */
+#define GPU3_ATLAS_MAX_PAGES  32
 #define GPU3_ATLAS_MAX_SHELVES 512
 
 

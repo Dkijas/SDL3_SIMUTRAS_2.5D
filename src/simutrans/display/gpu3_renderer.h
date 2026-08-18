@@ -143,6 +143,7 @@ struct gpu3_stats_t {
 	uint64 at_page_bytes;            ///< bytes the pages occupy, allocated
 	long at_used_texels;             ///< texels actually handed out
 	long at_rebuilds;                ///< whole-atlas rebuilds. Must stay 0.
+	long at_flushes;                 ///< zoom-cache pressure flushes: legitimate, counted, logged
 	long at_page_recreations;
 	long at_place_failures;
 	long at_metadata_bytes;
