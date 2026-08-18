@@ -2062,6 +2062,619 @@ static image_id simgraph16_register_image(const image_t *image_in)
 }
 
 
+#ifdef Q12_ZOOM_TRACE
+/* =========================================================================
+ * Q12 ZOOM TRACE - TEMPORARY RESEARCH INSTRUMENTATION. NOT FOR MERGE.
+ *
+ * Lives only on branch research/q12-zoom-trace. Compiled only when
+ * Q12_ZOOM_TRACE is defined, and inert even then unless the matching
+ * environment variable is set. Produces the ground truth that the SDL3
+ * renderer lab validates its independent zoom oracle against.
+ *
+ *   Q12_SELFTEST=<path>   register synthetic fixtures, sweep all zoom
+ *                         levels, dump full index matrices, exit(0).
+ *   Q12_SWEEP=<path>      after the pakset is loaded, sweep a stratified
+ *                         sample of real images over all levels, dump
+ *                         summary records only, exit(0).
+ * ========================================================================= */
+
+#include <chrono>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* No pixel here. The documented index range tops out at 0xFFE1
+ * (simgraph16.cc:274-282), so 0xFFFF cannot collide with a real index. */
+#define Q12_ABSENT 0xFFFFu
+#define Q12_TRUNK_REV "4dbd8ba69 = SVN r12130"
+
+/* FNV-1a 64. Same function as the lab's q67_hash, so hashes compare directly. */
+static uint64 q12_hash(const void *data, size_t len)
+{
+	const uint8 *p = (const uint8 *)data;
+	uint64 h = 1469598103934665603ULL;
+	for(  size_t i = 0;  i < len;  i++  ) { h ^= p[i]; h *= 1099511628211ULL; }
+	return h;
+}
+
+
+/* Decode Simutrans RLE into a rectangular index matrix. Cells not covered by
+ * any coloured run stay Q12_ABSENT - that is the question §12 asks about. */
+static void q12_decode(const PIXVAL *src, sint16 w, sint16 h, uint16 *out)
+{
+	for(  sint32 i = 0;  i < (sint32)w * h;  i++  ) { out[i] = Q12_ABSENT; }
+
+	for(  sint16 y = 0;  y < h;  y++  ) {
+		uint16 *row = out + (sint32)y * w;
+		sint32 x = 0;
+		uint16 runlen = *src++;
+		do {
+			x += runlen & ~TRANSPARENT_RUN;
+			runlen = (*src++) & ~TRANSPARENT_RUN;
+			while(  runlen--  ) {
+				if(  x >= 0  &&  x < w  ) { row[x] = *src; }
+				src++;
+				x++;
+			}
+			runlen = *src++;
+		} while(  runlen != 0  );
+	}
+}
+
+
+/* Encode a rectangular index matrix back into Simutrans RLE, so a synthetic
+ * fixture can be handed to the real register_image()/rezoom_img() path.
+ * This mirrors the container format, not the zoom algorithm. It exists only
+ * to feed trunk; it is never copied to the lab. */
+static size_t q12_encode(const uint16 *m, sint16 w, sint16 h, PIXVAL *dest)
+{
+	PIXVAL *const start = dest;
+
+	for(  sint16 y = 0;  y < h;  y++  ) {
+		const uint16 *row = m + (sint32)y * w;
+		sint16 x = 0;
+		uint16 pairs = 0;
+
+		do {
+			uint16 count = 0;
+			while(  x < w  &&  row[x] == Q12_ABSENT  ) { count++; x++; }
+			*dest++ = count;
+
+			uint16 has_alpha = 0;
+			count = 0;
+			while(  x < w  &&  row[x] != Q12_ABSENT  ) {
+				const PIXVAL v = row[x++];
+				if(  v >= 0x8020  &&  !has_alpha  ) {
+					if(  count  ) { *dest++ = count; dest += count; count = 0; *dest++ = TRANSPARENT_RUN; }
+					has_alpha = TRANSPARENT_RUN;
+				}
+				else if(  v < 0x8020  &&  has_alpha  ) {
+					if(  count  ) { *dest++ = count + TRANSPARENT_RUN; dest += count; count = 0; *dest++ = TRANSPARENT_RUN; }
+					has_alpha = 0;
+				}
+				count++;
+				dest[count] = v;
+			}
+
+			if(  pairs > 0  &&  count == 0  ) { dest--; }
+			else { *dest++ = count + has_alpha; dest += count; pairs++; }
+		} while(  x < w  );
+
+		*dest++ = 0;
+	}
+	return (size_t)(dest - start);
+}
+
+
+static void q12_classify(const uint16 *m, sint32 n, sint32 *normal, sint32 *special, sint32 *absent)
+{
+	*normal = *special = *absent = 0;
+	for(  sint32 i = 0;  i < n;  i++  ) {
+		if(      m[i] == Q12_ABSENT ) { (*absent)++;  }
+		else if( m[i] >= 0x8000u    ) { (*special)++; }
+		else                          { (*normal)++;  }
+	}
+}
+
+
+static void q12_dump_matrix(FILE *f, const char *tag, const uint16 *m, sint16 w, sint16 h)
+{
+	fprintf(f, "%s %d %d\n", tag, (int)w, (int)h);
+	for(  sint16 y = 0;  y < h;  y++  ) {
+		for(  sint16 x = 0;  x < w;  x++  ) {
+			fprintf(f, "%04X%c", m[(sint32)y * w + x], x + 1 == w ? '\n' : ' ');
+		}
+		if(  w == 0  ) { fprintf(f, "\n"); }
+	}
+}
+
+
+/* Force image n to zoom level z through the real rezoom_img(), and report.
+ * Mirrors what fit_img_to_width() (simgraph16.cc:1823) already does. */
+static double q12_force_zoom(image_id n, int z)
+{
+	zoom_factor = z;
+	images[n].recode_flags |= FLAG_REZOOM;
+	const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+	rezoom_img(n);
+	const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+	return std::chrono::duration<double, std::nano>(t1 - t0).count();
+}
+
+
+static void q12_record(FILE *f, const char *name, image_id n, int z,
+                       const uint16 *base_m, double ns)
+{
+	const sint16 rw = images[n].w;
+	const sint16 rh = images[n].h;
+	const PIXVAL *src = images[n].zoom_data != NULL ? images[n].zoom_data : images[n].base_data;
+
+	uint16 *res = MALLOCN(uint16, (size_t)max(1, (sint32)rw * rh));
+	if(  rw > 0  &&  rh > 0  ) { q12_decode(src, rw, rh, res); }
+
+	sint32 nn, ns_, na;
+	q12_classify(res, (sint32)rw * rh, &nn, &ns_, &na);
+
+	sint32 bn, bs, ba;
+	q12_classify(base_m, (sint32)images[n].base_w * images[n].base_h, &bn, &bs, &ba);
+
+	fprintf(f, "REC name=%s image_id=%u level=%d num=%d den=%d"
+	           " base_w=%d base_h=%d base_x=%d base_y=%d"
+	           " result_w=%d result_h=%d result_x=%d result_y=%d"
+	           " base_index_hash=%016llx result_index_hash=%016llx"
+	           " base_normal=%d base_special=%d base_absent=%d"
+	           " normal_index_count=%d special_index_count=%d transparent_count=%d"
+	           " result_rle_words=%u rezoom_time_ns=%.0f\n",
+	        name, (unsigned)n, z,
+	        (int)g_simgraph16.zoom_num[z], (int)g_simgraph16.zoom_den[z],
+	        (int)images[n].base_w, (int)images[n].base_h, (int)images[n].base_x, (int)images[n].base_y,
+	        (int)rw, (int)rh, (int)images[n].x, (int)images[n].y,
+	        (unsigned long long)q12_hash(base_m, sizeof(uint16) * (size_t)images[n].base_w * images[n].base_h),
+	        (unsigned long long)q12_hash(res, sizeof(uint16) * (size_t)max(0, (sint32)rw * rh)),
+	        (int)bn, (int)bs, (int)ba,
+	        (int)nn, (int)ns_, (int)na,
+	        (unsigned)images[n].len, ns);
+
+	free(res);
+}
+
+
+/* ---------------------------------------------------------------- fixtures */
+
+struct q12_fixture {
+	const char *name;
+	const char *purpose;
+	sint16 w, h, x, y;
+	uint8  zoomable;
+	uint16 *m;
+};
+
+#define Q12_N_FIXTURES 23
+
+static uint16 q12_px(int kind, int i)
+{
+	switch(  kind  ) {
+		case 0:  return (uint16)(0x0421u + i * 0x0111u);   /* ordinary RGB555 */
+		case 1:  return (uint16)(0x8000u + (i & 0x0F));    /* player colour   */
+		case 2:  return (uint16)(0x8010u + (i % 15));      /* light           */
+		case 3:  return (uint16)(0x8020u + i * 37u);       /* transparent     */
+		default: return Q12_ABSENT;
+	}
+}
+
+static void q12_fill(uint16 *m, sint32 n, uint16 v) { for(  sint32 i = 0;  i < n;  i++  ) { m[i] = v; } }
+
+static void q12_build_fixtures(q12_fixture *fx)
+{
+	int k = 0;
+	#define Q12_NEW(NAME, PURPOSE, W, H, X, Y) \
+		fx[k].name = NAME; fx[k].purpose = PURPOSE; \
+		fx[k].w = (W); fx[k].h = (H); fx[k].x = (X); fx[k].y = (Y); fx[k].zoomable = 1; \
+		fx[k].m = MALLOCN(uint16, (size_t)(W) * (H)); \
+		q12_fill(fx[k].m, (sint32)(W) * (H), Q12_ABSENT)
+
+	/* 1 */ Q12_NEW("01-single-normal", "one ordinary pixel", 1, 1, 0, 0);
+	fx[k].m[0] = 0x1234; k++;
+
+	/* 2 */ Q12_NEW("02-single-special", "one player-colour pixel", 1, 1, 0, 0);
+	fx[k].m[0] = 0x8003; k++;
+
+	/* 3 */ Q12_NEW("03-all-transparent", "sprite with no pixels at all", 4, 4, 0, 0);
+	k++;
+
+	/* 4 */ Q12_NEW("04-hline", "1px horizontal line - reduction may drop it", 8, 1, 0, 0);
+	for(  int i = 0;  i < 8;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 5 */ Q12_NEW("05-vline", "1px vertical line", 1, 8, 0, 0);
+	for(  int i = 0;  i < 8;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 6 */ Q12_NEW("06-diagonal", "1px diagonal - the classic aliasing case", 8, 8, 0, 0);
+	for(  int i = 0;  i < 8;  i++  ) { fx[k].m[i * 8 + i] = 0x7C00; } k++;
+
+	/* 7 */ Q12_NEW("07-checker", "alternating board - worst case for averaging", 8, 8, 0, 0);
+	for(  int y = 0;  y < 8;  y++  ) for(  int x = 0;  x < 8;  x++  ) {
+		fx[k].m[y * 8 + x] = ((x + y) & 1) ? 0x7FFF : 0x0000;
+	} k++;
+
+	/* 8 */ Q12_NEW("08-gradient", "RGB555 gradient - averaging must be exact", 16, 16, 0, 0);
+	for(  int y = 0;  y < 16;  y++  ) for(  int x = 0;  x < 16;  x++  ) {
+		fx[k].m[y * 16 + x] = (uint16)((y << 10) | (x << 5) | ((x + y) & 31));
+	} k++;
+
+	/* 9 */ Q12_NEW("09-first-special-wins", "one special among normals", 4, 4, 0, 0);
+	for(  int i = 0;  i < 16;  i++  ) { fx[k].m[i] = q12_px(0, i); }
+	fx[k].m[5] = 0x8007; k++;
+
+	/* 10 */ Q12_NEW("10-many-specials", "player, light and transparent specials mixed", 8, 8, 0, 0);
+	for(  int y = 0;  y < 8;  y++  ) for(  int x = 0;  x < 8;  x++  ) {
+		fx[k].m[y * 8 + x] = q12_px((x + y) & 3, x * 8 + y);
+	} k++;
+
+	/* 11 */ Q12_NEW("11-transparent-border", "1px absent border around content", 8, 8, 0, 0);
+	for(  int y = 1;  y < 7;  y++  ) for(  int x = 1;  x < 7;  x++  ) {
+		fx[k].m[y * 8 + x] = q12_px(0, x * 7 + y);
+	} k++;
+
+	/* 12 */ Q12_NEW("12-interior-hole", "absent 2x2 hole inside solid content", 8, 8, 0, 0);
+	for(  int i = 0;  i < 64;  i++  ) { fx[k].m[i] = q12_px(0, i); }
+	fx[k].m[3 * 8 + 3] = fx[k].m[3 * 8 + 4] = fx[k].m[4 * 8 + 3] = fx[k].m[4 * 8 + 4] = Q12_ABSENT; k++;
+
+	/* 13 */ Q12_NEW("13-odd-width", "width not a multiple of any den", 7, 8, 0, 0);
+	for(  int i = 0;  i < 56;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 14 */ Q12_NEW("14-odd-height", "height not a multiple of any den", 8, 7, 0, 0);
+	for(  int i = 0;  i < 56;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 15 */ Q12_NEW("15-even-dims", "both dimensions divisible by 8", 8, 8, 0, 0);
+	for(  int i = 0;  i < 64;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 16 */ Q12_NEW("16-negative-offset", "negative x and y offsets", 8, 8, -5, -3);
+	for(  int i = 0;  i < 64;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 17 */ Q12_NEW("17-positive-offset", "positive x and y offsets", 8, 8, 7, 11);
+	for(  int i = 0;  i < 64;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 18 */ Q12_NEW("18-vanishing", "3x3 - w*num/den truncates to 0 at deep reduction", 3, 3, 0, 0);
+	for(  int i = 0;  i < 9;  i++  ) { fx[k].m[i] = q12_px(0, i); } k++;
+
+	/* 19 */ Q12_NEW("19-diagonal-vehicle", "thick diagonal band, vehicle-like", 16, 16, -8, 4);
+	for(  int y = 0;  y < 16;  y++  ) for(  int x = 0;  x < 16;  x++  ) {
+		const int d = x - y;
+		if(  d >= -2  &&  d <= 2  ) { fx[k].m[y * 16 + x] = (d == 0) ? 0x8001 : q12_px(0, x + y); }
+	} k++;
+
+	/* 20 */ Q12_NEW("20-marker-0x73FE", "the transparency marker used as a real colour", 4, 4, 0, 0);
+	for(  int i = 0;  i < 16;  i++  ) { fx[k].m[i] = q12_px(0, i); }
+	fx[k].m[0] = 0x73FE; fx[k].m[5] = 0x73FE; fx[k].m[10] = 0x73FE; k++;
+
+	/* 21-23 exist because a negative control said so: with fixtures 1-20 the
+	 * 2x path's "rescue a lone pixel" rule never fired, so disabling that rule
+	 * changed nothing and the rule was untested. These have isolated pixels. */
+
+	/* 21 */ Q12_NEW("21-lone-dot", "one pixel alone in empty space - exercises the 2x rescue rule", 5, 5, 0, 0);
+	fx[k].m[2 * 5 + 2] = 0x1234; k++;
+
+	/* 22 */ Q12_NEW("22-sparse-dots", "isolated pixels on a grid", 8, 8, 0, 0);
+	for(  int y = 1;  y < 8;  y += 3  ) for(  int x = 1;  x < 8;  x += 3  ) {
+		fx[k].m[y * 8 + x] = q12_px(0, x * 8 + y);
+	} k++;
+
+	/* 23 */ Q12_NEW("23-cross", "plus shape - each arm tip has three absent neighbours", 5, 5, 0, 0);
+	for(  int i = 0;  i < 5;  i++  ) { fx[k].m[2 * 5 + i] = 0x2468; fx[k].m[i * 5 + 2] = 0x2468; } k++;
+
+	#undef Q12_NEW
+	assert(k == Q12_N_FIXTURES);
+}
+
+
+static void q12_selftest(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	if(  !f  ) { fprintf(stderr, "Q12: cannot open %s\n", path); exit(2); }
+
+	if(  env_t::num_threads < 1  ) { env_t::num_threads = 1; }
+	g_simgraph16.base_tile_raster_width = 64;
+
+	fprintf(f, "# Q12 zoom ground truth - synthetic fixtures\n");
+	fprintf(f, "# trunk %s\n", Q12_TRUNK_REV);
+	fprintf(f, "# absent_sentinel=%04X\n", Q12_ABSENT);
+	fprintf(f, "# levels");
+	for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+		fprintf(f, " %d:%d/%d", z, (int)g_simgraph16.zoom_num[z], (int)g_simgraph16.zoom_den[z]);
+	}
+	fprintf(f, "\n# zoom_neutral=%d max_zoom_factor=%d\n", ZOOM_NEUTRAL, MAX_ZOOM_FACTOR);
+
+	q12_fixture fx[Q12_N_FIXTURES];
+	q12_build_fixtures(fx);
+
+	for(  int i = 0;  i < Q12_N_FIXTURES;  i++  ) {
+		/* Worst-case RLE size: per row, one clear+len pair every 2 px plus EOL. */
+		const size_t cap = (size_t)fx[i].h * (3 * (size_t)fx[i].w + 8) + 16;
+		image_t *img = new image_t(cap);
+		const size_t used = q12_encode(fx[i].m, fx[i].w, fx[i].h, img->data);
+		img->len = used;
+		img->w = fx[i].w; img->h = fx[i].h;
+		img->x = fx[i].x; img->y = fx[i].y;
+		img->zoomable = fx[i].zoomable;
+
+		const image_id n = simgraph16_register_image(img);
+		fprintf(f, "\nFIXTURE name=%s purpose=\"%s\" w=%d h=%d x=%d y=%d zoomable=%d"
+		           " base_rle_words=%u image_id=%u synthetic=yes license=lab-original\n",
+		        fx[i].name, fx[i].purpose, (int)fx[i].w, (int)fx[i].h, (int)fx[i].x, (int)fx[i].y,
+		        (int)fx[i].zoomable, (unsigned)used, (unsigned)n);
+
+		if(  n == IMG_EMPTY  ) { fprintf(f, "SKIPPED registration refused\n"); continue; }
+
+		q12_dump_matrix(f, "BASE", fx[i].m, fx[i].w, fx[i].h);
+
+		for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+			const double ns = q12_force_zoom(n, z);
+			q12_record(f, fx[i].name, n, z, fx[i].m, ns);
+
+			const sint16 rw = images[n].w, rh = images[n].h;
+			if(  rw > 0  &&  rh > 0  ) {
+				uint16 *res = MALLOCN(uint16, (size_t)rw * rh);
+				q12_decode(images[n].zoom_data != NULL ? images[n].zoom_data : images[n].base_data, rw, rh, res);
+				char tag[64];
+				sprintf(tag, "RESULT level=%d", z);
+				q12_dump_matrix(f, tag, res, rw, rh);
+				free(res);
+			}
+			else {
+				fprintf(f, "RESULT level=%d EMPTY\n", z);
+			}
+		}
+	}
+
+	fprintf(f, "\n# end\n");
+	fclose(f);
+	fprintf(stderr, "Q12: selftest written to %s\n", path);
+	exit(0);
+}
+
+
+/* Stratified sweep over real pakset images. Note: the pakset CATEGORY of an
+ * image (terrain / building / vehicle / signal) is not visible at this layer -
+ * simgraph16 only sees geometry and recode flags. Strata are therefore
+ * structural, and the categories are covered indirectly by size/offset/colour
+ * class. No pixel data of any pakset image is written out. */
+static void q12_sweep_real_images(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	if(  !f  ) { fprintf(stderr, "Q12: cannot open %s\n", path); exit(2); }
+
+	if(  env_t::num_threads < 1  ) { env_t::num_threads = 1; }
+
+	fprintf(f, "# Q12 zoom ground truth - real pakset images (metadata and hashes only)\n");
+	fprintf(f, "# trunk %s\n", Q12_TRUNK_REV);
+	fprintf(f, "# pakset %s\n", env_t::pak_name.c_str());
+	fprintf(f, "# total_registered_images %u\n", (unsigned)anz_images);
+
+	static const char *strata[] = {
+		"player-colour", "transparent", "negative-offset", "positive-offset",
+		"odd-dims", "even-dims", "small", "large", "wide", "tall"
+	};
+	const int n_strata = 10;
+	const int per_stratum = 4;
+	int taken[10] = { 0 };
+
+	for(  image_id n = 0;  n < anz_images;  n++  ) {
+		if(  images[n].base_h <= 0  ||  images[n].base_w <= 0  ) { continue; }
+		if(  (images[n].recode_flags & FLAG_ZOOMABLE) == 0  ) { continue; }
+
+		const sint16 bw = images[n].base_w, bh = images[n].base_h;
+		int s = -1;
+		if(       (images[n].recode_flags & FLAG_HAS_PLAYER_COLOR)      && taken[0] < per_stratum ) { s = 0; }
+		else if(  (images[n].recode_flags & FLAG_HAS_TRANSPARENT_COLOR) && taken[1] < per_stratum ) { s = 1; }
+		else if(  (images[n].base_x < 0 || images[n].base_y < 0)        && taken[2] < per_stratum ) { s = 2; }
+		else if(  (images[n].base_x > 0 && images[n].base_y > 0)        && taken[3] < per_stratum ) { s = 3; }
+		else if(  ((bw & 1) || (bh & 1))                                && taken[4] < per_stratum ) { s = 4; }
+		else if(  (!(bw & 1) && !(bh & 1))                              && taken[5] < per_stratum ) { s = 5; }
+		else if(  (bw <= 8 && bh <= 8)                                  && taken[6] < per_stratum ) { s = 6; }
+		else if(  (bw >= 96 || bh >= 96)                                && taken[7] < per_stratum ) { s = 7; }
+		else if(  (bw > bh * 2)                                         && taken[8] < per_stratum ) { s = 8; }
+		else if(  (bh > bw * 2)                                         && taken[9] < per_stratum ) { s = 9; }
+		if(  s < 0  ) { continue; }
+		taken[s]++;
+
+		/* Snapshot the base image as a matrix so the record can hash it.
+		 * base_data is never modified by rezoom_img(). */
+		uint16 *base_m = MALLOCN(uint16, (size_t)bw * bh);
+		q12_decode(images[n].base_data, bw, bh, base_m);
+
+		char name[64];
+		sprintf(name, "%s#%u", strata[s], (unsigned)n);
+		fprintf(f, "\nREAL name=%s stratum=%s image_id=%u flags=%u base_w=%d base_h=%d"
+		           " base_x=%d base_y=%d base_rle_words=%u synthetic=no stored_pixels=no\n",
+		        name, strata[s], (unsigned)n, (unsigned)images[n].recode_flags,
+		        (int)bw, (int)bh, (int)images[n].base_x, (int)images[n].base_y,
+		        (unsigned)images[n].len);
+
+		for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+			const double ns = q12_force_zoom(n, z);
+			q12_record(f, name, n, z, base_m, ns);
+		}
+		free(base_m);
+	}
+
+	int total = 0;
+	for(  int i = 0;  i < n_strata;  i++  ) {
+		fprintf(f, "# stratum %-16s taken=%d\n", strata[i], taken[i]);
+		total += taken[i];
+	}
+	fprintf(f, "# sampled_images %d\n# end\n", total);
+	fclose(f);
+	fprintf(stderr, "Q12: real sweep written to %s (%d images)\n", path, total);
+	exit(0);
+}
+
+
+
+/* Whole-pakset census: force every zoomable image through rezoom_img() at
+ * every level, and total the cost, the cache bytes and the texel demand.
+ * This is the number a zoom-change actually costs (trunk pays it lazily,
+ * spread over the frames where each image is first drawn), and the texel
+ * column is what a per-level GPU atlas would have to hold. */
+static void q12_bench(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	if(  !f  ) { fprintf(stderr, "Q12: cannot open %s\n", path); exit(2); }
+	if(  env_t::num_threads < 1  ) { env_t::num_threads = 1; }
+
+	fprintf(f, "# Q12 whole-pakset zoom bench\n");
+	fprintf(f, "# pakset %s\n", env_t::pak_name.c_str());
+	fprintf(f, "# total_registered_images %u\n", (unsigned)anz_images);
+	fprintf(f, "level,num,den,images,vanished,total_ms,max_single_ms,max_image_id,texels,zoom_rle_bytes,base_texels\n");
+
+	for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+		zoom_factor = z;
+		double total_ns = 0, max_ns = 0;
+		long count = 0, vanished = 0;
+		unsigned long long texels = 0, zbytes = 0, base_texels = 0;
+		image_id max_id = 0;
+
+		for(  image_id n = 0;  n < anz_images;  n++  ) {
+			if(  images[n].base_h <= 0  ||  images[n].base_w <= 0  ) { continue; }
+			if(  (images[n].recode_flags & FLAG_ZOOMABLE) == 0  ) { continue; }
+
+			images[n].recode_flags |= FLAG_REZOOM;
+			const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+			rezoom_img(n);
+			const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+			const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+			total_ns += ns;
+			if(  ns > max_ns  ) { max_ns = ns; max_id = n; }
+			count++;
+			base_texels += (unsigned long long)images[n].base_w * images[n].base_h;
+			if(  images[n].w > 0  &&  images[n].h > 0  ) {
+				texels += (unsigned long long)images[n].w * images[n].h;
+			}
+			else { vanished++; }
+			if(  images[n].zoom_data != NULL  ) { zbytes += (unsigned long long)images[n].len * sizeof(PIXVAL); }
+		}
+		fprintf(f, "%d,%d,%d,%ld,%ld,%.3f,%.3f,%u,%llu,%llu,%llu\n",
+		        z, (int)g_simgraph16.zoom_num[z], (int)g_simgraph16.zoom_den[z],
+		        count, vanished, total_ns / 1e6, max_ns / 1e6, (unsigned)max_id,
+		        texels, zbytes, base_texels);
+		fflush(f);
+	}
+	fclose(f);
+	fprintf(stderr, "Q12: bench written to %s\n", path);
+	exit(0);
+}
+
+
+/* Like the sweep, but WITH the pixel matrices, so the filter output of real
+ * sprites can be rendered and compared offline against a simulated GPU
+ * nearest resample. Same strata, six per stratum, plus any explicit ids in
+ * Q12_PIXIDS (comma separated). Oversized images are skipped. */
+static void q12_pixdump(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	if(  !f  ) { fprintf(stderr, "Q12: cannot open %s\n", path); exit(2); }
+	if(  env_t::num_threads < 1  ) { env_t::num_threads = 1; }
+
+	fprintf(f, "# Q12 pixel dump - stratified real images, base + all levels\n");
+	fprintf(f, "# pakset %s\n", env_t::pak_name.c_str());
+	fprintf(f, "# levels");
+	for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+		fprintf(f, " %d:%d/%d", z, (int)g_simgraph16.zoom_num[z], (int)g_simgraph16.zoom_den[z]);
+	}
+	fprintf(f, "\n");
+
+	static const char *strata2[] = {
+		"player-colour", "transparent", "negative-offset", "positive-offset",
+		"odd-dims", "even-dims", "small", "large", "wide", "tall"
+	};
+	const int n_strata = 10;
+	const int per_stratum = 6;
+	int taken[10] = { 0 };
+
+	/* explicit picks first */
+	bool *extra = MALLOCN(bool, anz_images);
+	for(  image_id n = 0;  n < anz_images;  n++  ) { extra[n] = false; }
+	const char *ids = getenv("Q12_PIXIDS");
+	if(  ids  ) {
+		const char *s = ids;
+		while(  *s  ) {
+			char *next = NULL;
+			unsigned long v = strtoul(s, &next, 10);
+			if(  next == s  ) { break; }
+			s = next;
+			if(  v < anz_images  ) { extra[v] = true; }
+			while(  *s == ','  ||  *s == ' '  ) { s++; }
+		}
+	}
+
+	for(  image_id n = 0;  n < anz_images;  n++  ) {
+		if(  images[n].base_h <= 0  ||  images[n].base_w <= 0  ) { continue; }
+		if(  (images[n].recode_flags & FLAG_ZOOMABLE) == 0  &&  !extra[n]  ) { continue; }
+		if(  (sint32)images[n].base_w * images[n].base_h > 256 * 256  ) { continue; }
+
+		const sint16 bw = images[n].base_w, bh = images[n].base_h;
+		int s = -1;
+		if(  extra[n]  ) { s = 99; }
+		else if(  (images[n].recode_flags & FLAG_HAS_PLAYER_COLOR)      && taken[0] < per_stratum ) { s = 0; }
+		else if(  (images[n].recode_flags & FLAG_HAS_TRANSPARENT_COLOR) && taken[1] < per_stratum ) { s = 1; }
+		else if(  (images[n].base_x < 0 || images[n].base_y < 0)        && taken[2] < per_stratum ) { s = 2; }
+		else if(  (images[n].base_x > 0 && images[n].base_y > 0)        && taken[3] < per_stratum ) { s = 3; }
+		else if(  ((bw & 1) || (bh & 1))                                && taken[4] < per_stratum ) { s = 4; }
+		else if(  (!(bw & 1) && !(bh & 1))                              && taken[5] < per_stratum ) { s = 5; }
+		else if(  (bw <= 8 && bh <= 8)                                  && taken[6] < per_stratum ) { s = 6; }
+		else if(  (bw >= 96 || bh >= 96)                                && taken[7] < per_stratum ) { s = 7; }
+		else if(  (bw > bh * 2)                                         && taken[8] < per_stratum ) { s = 8; }
+		else if(  (bh > bw * 2)                                         && taken[9] < per_stratum ) { s = 9; }
+		if(  s < 0  ) { continue; }
+		if(  s < n_strata  ) { taken[s]++; }
+
+		uint16 *base_m = MALLOCN(uint16, (size_t)bw * bh);
+		q12_decode(images[n].base_data, bw, bh, base_m);
+
+		fprintf(f, "\nIMAGE id=%u stratum=%s flags=%u base_w=%d base_h=%d base_x=%d base_y=%d zoomable=%d\n",
+		        (unsigned)n, s < n_strata ? strata2[s] : "explicit", (unsigned)images[n].recode_flags,
+		        (int)bw, (int)bh, (int)images[n].base_x, (int)images[n].base_y,
+		        (images[n].recode_flags & FLAG_ZOOMABLE) ? 1 : 0);
+		q12_dump_matrix(f, "BASE", base_m, bw, bh);
+
+		for(  int z = 0;  z <= MAX_ZOOM_FACTOR;  z++  ) {
+			const double ns = q12_force_zoom(n, z);
+			q12_record(f, "pixdump", n, z, base_m, ns);
+			const sint16 rw = images[n].w, rh = images[n].h;
+			if(  rw > 0  &&  rh > 0  ) {
+				uint16 *res = MALLOCN(uint16, (size_t)rw * rh);
+				q12_decode(images[n].zoom_data != NULL ? images[n].zoom_data : images[n].base_data, rw, rh, res);
+				char tag[64];
+				sprintf(tag, "RESULT level=%d x=%d y=%d", z, (int)images[n].x, (int)images[n].y);
+				q12_dump_matrix(f, tag, res, rw, rh);
+				free(res);
+			}
+			else {
+				fprintf(f, "RESULT level=%d EMPTY\n", z);
+			}
+		}
+		free(base_m);
+	}
+	free(extra);
+	fprintf(f, "# end\n");
+	fclose(f);
+	fprintf(stderr, "Q12: pixel dump written to %s\n", path);
+	exit(0);
+}
+
+
+void q12_zoom_trace_after_pakset()
+{
+	const char *p = getenv("Q12_SWEEP");
+	if(  p  &&  *p  ) { q12_sweep_real_images(p); }
+	p = getenv("Q12_BENCH");
+	if(  p  &&  *p  ) { q12_bench(p); }
+	p = getenv("Q12_PIXDUMP");
+	if(  p  &&  *p  ) { q12_pixdump(p); }
+}
+#endif /* Q12_ZOOM_TRACE */
+
+
 // delete all images above a certain number ...
 // (mostly needed when changing climate zones)
 static void simgraph16_free_all_images_above( image_id above )
@@ -5078,6 +5691,13 @@ static bool simgraph16_init(scr_size window_size, sint16 full_screen)
 #endif
 		}
 	}
+
+#ifdef Q12_ZOOM_TRACE
+	{
+		const char *q12 = getenv("Q12_SELFTEST");
+		if(  q12  &&  *q12  ) { q12_selftest(q12); }
+	}
+#endif
 
 	return true;
 }

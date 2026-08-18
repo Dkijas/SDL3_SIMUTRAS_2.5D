@@ -107,6 +107,12 @@
 using std::string;
 
 
+#ifdef Q12_ZOOM_TRACE
+// TEMPORARY research instrumentation, defined in display/simgraph16.cc.
+// Branch research/q12-zoom-trace only. Never merged.
+void q12_zoom_trace_after_pakset();
+#endif
+
 #ifdef DEBUG
 /* diagnostic routine:
  * show the size of several internal structures
@@ -1242,6 +1248,10 @@ int simu_main(int argc, char** argv)
 	pakload_time = dr_time() - pakload_time;
 	DBG_DEBUG("simmain", "Loading paksets took %u ms", pakload_time);
 #endif
+#ifdef Q12_ZOOM_TRACE
+	// TEMPORARY research instrumentation, branch research/q12-zoom-trace only.
+	q12_zoom_trace_after_pakset();
+#endif
 	skinverwaltung_t::save_all_skins(); // save pakset default
 
 #ifdef USE_SIMGRAPH_GPU3
@@ -1744,6 +1754,31 @@ int simu_main(int argc, char** argv)
 
 		dbg->message("simu_main()", "Running world, pause=%i, fast forward=%i ... ", welt->is_paused(), welt->is_fast_forward() );
 		loadgame = ""; // only first time
+
+#ifdef Q12_ZOOM_TRACE
+		// TEMPORARY research instrumentation (branch research/zoom-*). With
+		// Q12_ZOOMSHOT=<dir> the loaded scene is captured once per zoom level
+		// through the real zoom path (win_change_zoom_factor, the wheel's own
+		// entry point), then the process exits instead of going interactive.
+		{
+			const char *q12_zs = getenv("Q12_ZOOMSHOT");
+			if(  q12_zs  &&  *q12_zs  ) {
+				// walk to the most magnified level first
+				for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
+				for(  int z = 0;  ;  z++  ) {
+					welt->set_dirty();
+					intr_refresh_display(true);
+					char q12_fn[1024];
+					sprintf(q12_fn, "%s/zoom-%d.png", q12_zs, z);
+					gfx->take_screenshot(scr_rect(0, 0, display_get_width(), display_get_height()), q12_fn);
+					fprintf(stderr, "Q12: zoomshot level %d -> %s\n", z, q12_fn);
+					if(  z == MAX_ZOOM_FACTOR  ) { break; }
+					win_change_zoom_factor(false);
+				}
+				exit(0);
+			}
+		}
+#endif
 
 		// run the loop
 		welt->interactive(quit_month);
