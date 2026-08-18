@@ -1864,6 +1864,24 @@ int simu_main(int argc, char** argv)
 				for(  int i = 0;  i < q12_n;  i++  ) {
 					welt->set_dirty();
 					intr_refresh_display(true);
+					// R5: drain the OS event queue every frame. Without this the
+					// window answers no messages, Windows flags it hung within
+					// seconds (IsHungAppWindow), and any desktop interaction can
+					// then legally end the run from outside as "not responding" -
+					// a silent TerminateProcess with no crash record, which is
+					// exactly what ended the historical ~4,000-frame runs
+					// (Application Hang 1002 events at the death timestamps).
+					// Input stays out by design: everything is discarded except
+					// a system quit, which now ends the run attributably.
+					event_t q12_ev;
+					do {
+						display_poll_event(&q12_ev);
+						if(  q12_ev.ev_class == EVENT_SYSTEM  &&  q12_ev.ev_code == SYSTEM_QUIT  ) {
+							fprintf(stderr, "Q12: redraw run got SYSTEM_QUIT at frame %d, exiting cleanly\n", i + 1);
+							fflush(stderr);
+							exit(0);
+						}
+					} while(  q12_ev.ev_class != EVENT_NONE  );
 					if(  (i + 1) % 10 == 0  ) { fprintf(stderr, "Q12: redraw %d/%d\n", i + 1, q12_n); fflush(stderr); }
 				}
 				fprintf(stderr, "Q12: redraw run SURVIVED %d frames\n", q12_n);
