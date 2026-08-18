@@ -48,6 +48,10 @@
 #include "sys/simsys.h"
 #include "display/simgraph.h"
 #ifdef USE_SIMGRAPH_GPU3
+#include "display/gpu3_renderer.h"
+#include "display/gpu3_command_list.h"
+#endif
+#ifdef USE_SIMGRAPH_GPU3
 #include "display/simgraph_gpu3.h"
 #endif
 #include "simevent.h"
@@ -1782,6 +1786,40 @@ int simu_main(int argc, char** argv)
 					intr_refresh_display(true);
 					fprintf(stderr, "Q12: redraw run pinned at logical level %d\n", q12_z);
 				}
+#ifdef USE_SIMGRAPH_GPU3
+				// Q12_CENSUS: per-frame draw census for the R3 batching question.
+				// Snapshot the renderer's cumulative counters around ONE full
+				// redraw at the pinned level and print the deltas.
+				if(  getenv("Q12_CENSUS")  ) {
+					fprintf(stderr, "Q12-CENSUS: === command-list report BEFORE censused frame ===\n"); fflush(stderr);
+					gpu3_cl_report();
+					const gpu3_stats_t pre = *gpu3_stats();
+					welt->set_dirty();
+					intr_refresh_display(true);
+					const gpu3_stats_t post = *gpu3_stats();
+#define Q12_D(f) (long)(post.f - pre.f)
+					fprintf(stderr, "Q12-CENSUS: frame draws=%ld render_passes=%ld copy_passes=%ld submits=%ld\n",
+					        Q12_D(draws), Q12_D(render_passes), Q12_D(copy_passes), Q12_D(submits));
+					fprintf(stderr, "Q12-CENSUS: snapshots created=%ld reused=%ld texels=%lld pipeline_switches=%ld runs=%ld\n",
+					        Q12_D(u_snap_created), Q12_D(u_snap_reused), (long long)(post.u_snap_texels - pre.u_snap_texels), Q12_D(u_pipeline_switches), Q12_D(u_runs));
+					fprintf(stderr, "Q12-CENSUS: sprite logical=%ld batched_draws=%ld sb_passes=%ld sb_flushes=%ld vertices=%ld page_switches=%ld pipeline_binds=%ld\n",
+					        Q12_D(sb_logical), Q12_D(sb_draws), Q12_D(sb_render_passes), Q12_D(sb_flushes), Q12_D(sb_vertices), Q12_D(sb_page_switches), Q12_D(sb_pipeline_binds));
+					fprintf(stderr, "Q12-CENSUS: sb flush reasons: page=%ld clip=%ld text=%ld prim=%ld tint=%ld overlap=%ld full=%ld frame=%ld submit=%ld target=%ld blend=%ld unsupported=%ld\n",
+					        Q12_D(sb_flush_page), Q12_D(sb_flush_clip), Q12_D(sb_flush_text), Q12_D(sb_flush_prim),
+					        Q12_D(sb_flush_tint), Q12_D(sb_flush_overlap), Q12_D(sb_flush_full), Q12_D(sb_flush_frame),
+					        Q12_D(sb_flush_submit), Q12_D(sb_flush_target), Q12_D(sb_flush_blend), Q12_D(sb_flush_unsupported));
+					fprintf(stderr, "Q12-CENSUS: text logical=%ld draws=%ld passes=%ld flushes=%ld  prim logical=%ld batched=%ld draws=%ld flushes=%ld rejected=%ld\n",
+					        Q12_D(tb_logical), Q12_D(tb_draws), Q12_D(tb_render_passes), Q12_D(tb_flushes),
+					        Q12_D(pr_logical), Q12_D(pr_batched), Q12_D(pr_draws), Q12_D(pr_flushes));
+					fprintf(stderr, "Q12-CENSUS: pr flush reasons: clip=%ld sprite=%ld text=%ld tint=%ld full=%ld frame=%ld submit=%ld target=%ld\n",
+					        Q12_D(pr_flush_clip), Q12_D(pr_flush_sprite), Q12_D(pr_flush_text), Q12_D(pr_flush_tint),
+					        Q12_D(pr_flush_full), Q12_D(pr_flush_frame), Q12_D(pr_flush_submit), Q12_D(pr_flush_target));
+#undef Q12_D
+					fflush(stderr);
+					fprintf(stderr, "Q12-CENSUS: === command-list report AFTER censused frame ===\n"); fflush(stderr);
+					gpu3_cl_report();
+				}
+#endif
 				for(  int i = 0;  i < q12_n;  i++  ) {
 					welt->set_dirty();
 					intr_refresh_display(true);
