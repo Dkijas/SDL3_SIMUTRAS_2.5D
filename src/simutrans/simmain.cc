@@ -111,6 +111,7 @@ using std::string;
 // TEMPORARY research instrumentation, defined in display/simgraph16.cc.
 // Branch research/q12-zoom-trace only. Never merged.
 void q12_zoom_trace_after_pakset();
+void q12_report_working_set(void *file);
 #endif
 
 #ifdef DEBUG
@@ -1773,6 +1774,12 @@ int simu_main(int argc, char** argv)
 					const scr_size q12_ss = gfx->get_screen_size();
 					gfx->take_screenshot(scr_rect(0, 0, q12_ss.w, q12_ss.h), q12_fn);
 					fprintf(stderr, "Q12: zoomshot level %d -> %s\n", z, q12_fn);
+					{
+						char q12_wf[1024];
+						sprintf(q12_wf, "%s/working-set.txt", q12_zs);
+						FILE *q12_w = fopen(q12_wf, z == 0 ? "w" : "a");
+						if(  q12_w  ) { q12_report_working_set(q12_w); fclose(q12_w); }
+					}
 					if(  z == MAX_ZOOM_FACTOR  ) { break; }
 					win_change_zoom_factor(false);
 				}

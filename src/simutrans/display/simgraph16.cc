@@ -2663,6 +2663,30 @@ static void q12_pixdump(const char *path)
 }
 
 
+/* Working-set census for the zoomshot: how many images the frame(s) just
+ * drawn actually forced through rezoom_img() at the current level, and what
+ * they cost. An image is in the set when its FLAG_REZOOM has been consumed
+ * (it was drawn since the level change); zoom_data tells the cache bytes and
+ * w*h the texels a demand-filled GPU atlas would hold for it. */
+void q12_report_working_set(void *file)
+{
+	FILE *f = (FILE *)file;
+	long done = 0, cached = 0;
+	unsigned long long texels = 0, zbytes = 0;
+	for(  image_id n = 0;  n < anz_images;  n++  ) {
+		if(  images[n].base_h <= 0  ||  images[n].base_w <= 0  ) { continue; }
+		if(  (images[n].recode_flags & FLAG_ZOOMABLE) == 0  ) { continue; }
+		if(  (images[n].recode_flags & FLAG_REZOOM) != 0  ) { continue; }
+		done++;
+		if(  images[n].w > 0  &&  images[n].h > 0  ) { texels += (unsigned long long)images[n].w * images[n].h; }
+		if(  images[n].zoom_data != NULL  ) { cached++; zbytes += (unsigned long long)images[n].len * sizeof(PIXVAL); }
+	}
+	fprintf(f, "WORKING-SET zoom=%u drawn_rezoomed=%ld with_zoom_data=%ld texels=%llu zoom_rle_bytes=%llu\n",
+	        (unsigned)zoom_factor, done, cached, texels, zbytes);
+	fflush(f);
+}
+
+
 void q12_zoom_trace_after_pakset()
 {
 	const char *p = getenv("Q12_SWEEP");
