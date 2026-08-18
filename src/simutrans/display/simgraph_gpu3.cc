@@ -3,6 +3,12 @@
  * (see LICENSE.txt)
  */
 
+#ifdef _MSC_VER
+#define RETURN_ADDRESS() _ReturnAddress()
+#else
+#define RETURN_ADDRESS() __builtin_return_address(0)
+#endif
+
 /*
  * Q16b - EXPERIMENTAL. A real GPU backend inside Simutrans, doing exactly one
  * drawing job and admitting to everything else.
@@ -2741,12 +2747,12 @@ static scr_rect gpu3_get_base_image_offset(image_id id)
 	// caller does with the answer is the question, so the caller is recorded and
 	// every answer is logged rather than summarised: 88 lines is not a flood.
 	if(  q25_census  ) {
-		q25_note_site( CB_get_base_image_offset, __builtin_return_address( 0 ) );
+		q25_note_site( CB_get_base_image_offset, RETURN_ADDRESS() );
 		dbg->message( "q25_gbio", "id=%u -> x=%d y=%d w=%d h=%d (img x=%d y=%d w=%d h=%d) ret=%p",
 		              id, (int)images[id].base_x, (int)images[id].base_y,
 		              (int)images[id].base_w, (int)images[id].base_h,
 		              (int)images[id].x, (int)images[id].y, (int)images[id].w, (int)images[id].h,
-		              __builtin_return_address( 0 ) );
+		              RETURN_ADDRESS() );
 	}
 	return scr_rect( images[id].base_x, images[id].base_y, images[id].base_w, images[id].base_h );
 }
@@ -2891,12 +2897,12 @@ static void ensure_frame()
 		q25_reentrant++;
 		if(  q25_reentrant_first < 0  ) {
 			q25_reentrant_first = gpu3_frame_no;
-			q25_reentrant_ret = __builtin_return_address( 0 );
+			q25_reentrant_ret = RETURN_ADDRESS();
 		}
 		dbg->message( "q25_reentrant", "#%ld frame=%ld frame_open=0 in_frame=1"
 		              " last_begin=%ld last_end=%ld begins=%ld ends=%ld caller=%p",
 		              q25_reentrant, gpu3_frame_no, q25_last_begin_frame, q25_last_end_frame,
-		              q25_begin_ok, q25_end_calls, __builtin_return_address( 0 ) );
+		              q25_begin_ok, q25_end_calls, RETURN_ADDRESS() );
 	}
 	if(  !gpu3_begin_frame()  ) { q25_begin_refused++; return; }
 	q25_begin_ok++;
@@ -4246,7 +4252,7 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 	}
 
 	if(  !q25_census  ) { return; }
-	q25_note_site( CB_draw_img_aux, __builtin_return_address( 0 ) );
+	q25_note_site( CB_draw_img_aux, RETURN_ADDRESS() );
 
 	q25_aux_calls++;
 	if(  xp < q25_aux_xmin  ) { q25_aux_xmin = xp; }
@@ -4963,7 +4969,7 @@ static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val xp, scr
 	q29_census_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 	gpu3_draw_rezoomed_img_blend_real( n, xp, yp, colour, dirty  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
-	q25_note_site( CB_draw_rezoomed_img_blend, __builtin_return_address( 0 ) );
+	q25_note_site( CB_draw_rezoomed_img_blend, RETURN_ADDRESS() );
 	uint8 flags = 0xFF;
 	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
 	// §14: only the blend modes the game actually asks for. The top bits of a
@@ -4984,7 +4990,7 @@ static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alpham
 	q29_census_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 	gpu3_draw_rezoomed_img_alpha_real( n, alphamap, alpha_flags, xp, yp, dirty  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
-	q25_note_site( CB_draw_rezoomed_img_alpha, __builtin_return_address( 0 ) );
+	q25_note_site( CB_draw_rezoomed_img_alpha, RETURN_ADDRESS() );
 	uint8 flags = 0xFF;
 	if(  n < anz_images  &&  images  &&  images[n].base_data  ) { flags = images[n].flags; }
 	// §13: whether the alpha is a constant or a second image is the whole
@@ -5065,7 +5071,7 @@ static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect area, FL
 {
 	note( CB_draw_stretch_map_blend );
 	if(  q25_census  ) {
-		q25_note_site( CB_draw_stretch_map_blend, __builtin_return_address( 0 ) );
+		q25_note_site( CB_draw_stretch_map_blend, RETURN_ADDRESS() );
 		// §15: 576 calls could be a background nobody sees or the frame of every
 		// window on screen. The size is what tells the two apart.
 		q25_note_mode( CB_draw_stretch_map_blend,
