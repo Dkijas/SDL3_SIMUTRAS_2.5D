@@ -4824,7 +4824,12 @@ static bool q29_same_structure(const gimd *bi, const gimd *mi)
 	const PIXVAL *const send = s0 + bi->len;
 	const PIXVAL *const mend = m0 + mi->len;
 	const PIXVAL *sp = s0, *mp = m0;
-	for(  int y = 0;  y < bi->h;  y++  ) {
+	// The walk is over base_data, whose row count is base_h. h is the CURRENT
+	// zoom's height: equal at 1:1 (which is why this never fired before the
+	// zoom work), larger at zoom-in - where the walk ran off the end of the
+	// RLE and refused every pair - and smaller at zoom-out, where it silently
+	// compared only a prefix.
+	for(  int y = 0;  y < bi->base_h;  y++  ) {
 		if(  sp >= send  ||  mp >= mend  ) { return false; }
 		if(  *sp++ != *mp++  ) { return false; }
 		for(;;) {
