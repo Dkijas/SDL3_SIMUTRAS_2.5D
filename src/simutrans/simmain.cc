@@ -1780,6 +1780,30 @@ int simu_main(int argc, char** argv)
 						FILE *q12_w = fopen(q12_wf, z == 0 ? "w" : "a");
 						if(  q12_w  ) { q12_report_working_set(q12_w); fclose(q12_w); }
 					}
+					{
+						// median-ish render cost at this level: time 30 full
+						// redraws of the same dirty frame, report min/mean/max
+						double t_min = 1e18, t_max = 0, t_sum = 0;
+						const int q12_frames = 30;
+						for(  int i = 0;  i < q12_frames;  i++  ) {
+							welt->set_dirty();
+							const uint32 t0 = dr_time();
+							intr_refresh_display(true);
+							const uint32 t1 = dr_time();
+							const double ms = (double)(t1 - t0);
+							t_sum += ms;
+							if(  ms < t_min  ) { t_min = ms; }
+							if(  ms > t_max  ) { t_max = ms; }
+						}
+						char q12_wf[1024];
+						sprintf(q12_wf, "%s/frame-times.txt", q12_zs);
+						FILE *q12_w = fopen(q12_wf, z == 0 ? "w" : "a");
+						if(  q12_w  ) {
+							fprintf(q12_w, "FRAMES level=%d frames=%d min_ms=%.1f mean_ms=%.2f max_ms=%.1f\n",
+							        z, q12_frames, t_min, t_sum / q12_frames, t_max);
+							fclose(q12_w);
+						}
+					}
 					if(  z == MAX_ZOOM_FACTOR  ) { break; }
 					win_change_zoom_factor(false);
 				}
