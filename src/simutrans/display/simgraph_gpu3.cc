@@ -3537,6 +3537,14 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 		clip_rejects++;
 	}
 
+	// VALIDATION probe: name every draw that lands in the diff rectangle
+	if(  getenv( "SIMUTRANS_ZOOM_PROBE" )  &&  zl == (uint32)atoi( getenv( "SIMUTRANS_ZOOM_PROBE" ) )  ) {
+		if(  x < 1024  &&  x + w > 560  &&  y < 220  &&  y + h > 32  ) {
+			dbg->message( "zoomprobe", "img=%u flags=%u base=%dx%d@%d,%d zoomed=%dx%d@%d,%d key=%08x player=%d",
+			              (unsigned)n, (unsigned)im->flags, im->base_w, im->base_h, im->base_x, im->base_y,
+			              (int)w, (int)h, (int)x, (int)y, key, (int)player_nr );
+		}
+	}
 	q31_note_sprite( "color_img", p, n, im, xp, yp, Q28_SLOT() );
 
 	if(  gpu3_draw_sprite( &p )  ) {
