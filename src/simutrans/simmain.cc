@@ -1764,6 +1764,34 @@ int simu_main(int argc, char** argv)
 
 #ifdef Q12_ZOOM_TRACE
 		// TEMPORARY research instrumentation (branch research/zoom-*). With
+		// Q12_REDRAWS=<n>: R4 minimal reproducer. No zoom switching, no input,
+		// no scene change: n consecutive full redraws of the loaded scene at the
+		// current zoom level, then exit. Isolates the sustained-full-redraw
+		// trigger from everything the zoom ladder also does.
+		{
+			const char *q12_rd = getenv("Q12_REDRAWS");
+			if(  q12_rd  &&  *q12_rd  ) {
+				const int q12_n = atoi(q12_rd);
+				// Q12_REDRAW_LEVEL=<z> optionally walks the wheel to logical level z
+				// (0 = most magnified, like the zoomshot numbering) before the run.
+				if(  const char *q12_lv = getenv("Q12_REDRAW_LEVEL")  ) {
+					const int q12_z = atoi(q12_lv);
+					for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
+					for(  int i = 0;  i < q12_z;  i++  ) { win_change_zoom_factor(false); }
+					welt->set_dirty();
+					intr_refresh_display(true);
+					fprintf(stderr, "Q12: redraw run pinned at logical level %d\n", q12_z);
+				}
+				for(  int i = 0;  i < q12_n;  i++  ) {
+					welt->set_dirty();
+					intr_refresh_display(true);
+					if(  (i + 1) % 10 == 0  ) { fprintf(stderr, "Q12: redraw %d/%d\n", i + 1, q12_n); fflush(stderr); }
+				}
+				fprintf(stderr, "Q12: redraw run SURVIVED %d frames\n", q12_n);
+				exit(0);
+			}
+		}
+
 		// Q12_ZOOMSHOT=<dir> the loaded scene is captured once per zoom level
 		// through the real zoom path (win_change_zoom_factor, the wheel's own
 		// entry point), then the process exits instead of going interactive.
