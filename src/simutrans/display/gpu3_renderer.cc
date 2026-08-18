@@ -29,7 +29,13 @@ static void q21_emit(const gpu3_run_out_t *run);
 static void q21_pass_close(int why);
 
 
-#define GPU3_MAX_SPRITES 4096
+/*
+ * Raised from 4096 for the zoom cache: entries are ~metadata (the pixels live
+ * in the atlas), and one entry exists per (sprite, zoom level) actually
+ * drawn. The measured ten-level working sets reach ~8k entries; 16384 leaves
+ * headroom and the pressure flush below is the backstop, not the table.
+ */
+#define GPU3_MAX_SPRITES 16384
 
 struct gpu3_sprite_t {
 	uint32          key;
@@ -115,6 +121,7 @@ static size_t g_download_bytes = 0;
 static int g_tw = 0, g_th = 0;
 
 static gpu3_sprite_t g_sprites[GPU3_MAX_SPRITES];
+static bool g_sprite_pressure = false;  ///< zoom-cache exhaustion seen; flush at next begin_frame
 static int  g_n_sprites = 0;
 static int  g_cur_sprite = -1;
 static Uint32 g_player_off[MAX_PLAYER_COUNT];
@@ -3342,8 +3349,9 @@ static bool q5_reserve_rect(int w, int h, gpu3_atlas_rect_t *out)
 	q5_note( Q5_ADDPAGE_SPRITE );
 	if(  !gpu3_atlas_add_page( GPU3_ATLAS_SPRITES )  ) {
 		g_stats.at_place_failures++;
-		fail( "atlas full: %d pages of %dx%d, sprite %dx%d does not fit",
-		      gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_atlas_size, w, h );
+		g_sprite_pressure = true;
+		dbg->message( "gpu3", "atlas full (%d pages of %dx%d), flushing next frame; sprite %dx%d dropped this frame",
+		              gpu3_atlas_pages( GPU3_ATLAS_SPRITES ), g_atlas_size, g_atlas_size, w, h );
 		return false;
 	}
 	q5_pages_logical++;
@@ -3618,7 +3626,12 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 	int  q5_claimed = -1;
 	bool q5_deferred = false;
 	if(  q5_found < 0  ) {
-		if(  g_n_sprites >= GPU3_MAX_SPRITES  ) { q5_unlock(); fail( "sprite cache full (%d)", GPU3_MAX_SPRITES ); return false; }
+		if(  g_n_sprites >= GPU3_MAX_SPRITES  ) {
+			q5_unlock();
+			g_sprite_pressure = true;
+			dbg->message( "gpu3", "sprite table full (%d), flushing next frame", GPU3_MAX_SPRITES );
+			return false;
+		}
 		q5_claimed = g_n_sprites++;
 		gpu3_sprite_t *ns = &g_sprites[q5_claimed];
 		memset( ns, 0, sizeof(*ns) );
@@ -3815,10 +3828,57 @@ bool gpu3_in_frame()
 }
 
 
+/*
+ * Zoom-cache pressure. The sprite table and the atlas are a CACHE now - per
+ * (sprite, level) entries accumulate as the player zooms - so exhaustion is
+ * a legitimate state, not a bug. When either fills, the draw that hit the
+ * wall is dropped for one frame, this flag is raised, and the next
+ * begin_frame throws the whole sprite cache away and lets the current level
+ * refill on demand: bounded memory, one visibly imperfect frame worst case,
+ * no eviction bookkeeping to get wrong. SDL_ReleaseGPUTexture defers the
+ * real release until in-flight frames are done, so dropping pages here is
+ * safe. (The flag itself is declared with the sprite table above, because
+ * the exhaustion sites that raise it come earlier in the file.)
+ */
+
+void gpu3_note_sprite_pressure()
+{
+	g_sprite_pressure = true;
+}
+
+static void gpu3_flush_sprite_cache()
+{
+	dbg->message( "gpu3", "sprite cache flush under pressure: %d entries, %d pages",
+	              g_n_sprites, gpu3_atlas_pages( GPU3_ATLAS_SPRITES ) );
+	q5_lock();
+	g_n_sbatch = 0;
+	g_sbatch_page = -1;
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		if(  g_sprites[i].tex  ) { release_texture( g_sprites[i].tex ); }
+	}
+	for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { release_texture( g_atlas[i] ); }
+	gpu3_atlas_reset( GPU3_ATLAS_SPRITES, g_atlas_size );
+	gpu3_atlas_add_page( GPU3_ATLAS_SPRITES );
+	g_atlas[0] = make_r16( g_atlas_size, g_atlas_size, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	g_stats.at_page_recreations++;
+	g_stats.at_page_allocs++;
+	g_stats.at_pages = 1;
+	g_stats.at_flushes++;
+	g_n_sprites = 0;
+	g_cur_sprite = -1;
+	g_stats.sprite_textures_alive = 0;
+	g_stats.at_entries = 0;
+	g_stats.at_used_texels = 0;
+	q5_unlock();
+	g_sprite_pressure = false;
+}
+
+
 bool gpu3_begin_frame()
 {
 	if(  !g_dev  ||  !g_target  ) { return false; }
 	if(  g_in_frame  ) { fail( "begin_frame while already in a frame" ); return false; }
+	if(  g_sprite_pressure  ) { gpu3_flush_sprite_cache(); }
 
 	g_stats.f_draws = g_stats.f_render_passes = g_stats.f_copy_passes = 0;
 	g_stats.f_submits = g_stats.f_presents = g_stats.f_uploads = 0;

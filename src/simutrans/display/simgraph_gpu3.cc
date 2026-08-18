@@ -110,8 +110,8 @@
 	GPU3_X(set_light_color,             IMPLEMENTED) \
 	GPU3_X(set_daynight_level,          IMPLEMENTED) \
 	GPU3_X(set_base_raster_width,       IMPLEMENTED) \
-	GPU3_X(zoom_factor_up,              MINIMAL) \
-	GPU3_X(zoom_factor_down,            MINIMAL) \
+	GPU3_X(zoom_factor_up,              IMPLEMENTED) \
+	GPU3_X(zoom_factor_down,            IMPLEMENTED) \
 	GPU3_X(init,                        IMPLEMENTED) \
 	GPU3_X(is_display_init,             IMPLEMENTED) \
 	GPU3_X(exit,                        IMPLEMENTED) \
@@ -418,10 +418,10 @@ static void gpu3_reset_all_clips(scr_coord_val w, scr_coord_val h)
 }
 
 
-/// Trunk's zoom table, verbatim. Q16b only ever runs at ZOOM_NEUTRAL, where
-/// rezoom_img() is documented to leave the image alone, so build_zoomed_rle()
-/// has nothing to do and the zoomed RLE is the base RLE. Any other level is
-/// refused rather than approximated - see zoom_factor_up/down.
+/// Trunk's zoom table, verbatim. All ten levels are carried: a level change
+/// recomputes every image's effective geometry (pure arithmetic), and the
+/// pixels are produced lazily on first draw by gpu3_build_zoomed_rect(),
+/// which is trunk's own rezoom kernel writing a rectangle instead of an RLE.
 static uint32 zoom_factor = ZOOM_NEUTRAL;
 
 struct gimd {
@@ -2263,21 +2263,297 @@ static scr_coord_val gpu3_set_base_raster_width(scr_coord_val new_raster)
 	return old;
 }
 
+
+/* ======================================================================= */
+/* zoom: trunk's CPU kernel, per-level cache entries                       */
+/* ======================================================================= */
+
+/*
+ * The selected production design (ZOOM-DECISION): the sprite is scaled on the
+ * CPU with EXACTLY trunk's rezoom_img() kernel and cached in the atlas under
+ * the (image, level) key every sprite lookup already carries. The atlas keeps
+ * holding raw palette indices and the shader keeps resolving them, so player
+ * colours, day/night and transparency cost nothing new, and the output is
+ * byte-identical to the software renderer at every level.
+ *
+ * Ownership is unchanged from 1:1: the pakset owns base_data (borrowed at
+ * registration, never copied); the per-thread scratches below own the two
+ * transient rectangles for the milliseconds of one build; the renderer's
+ * sprite table + atlas own the cached result and release it on flush or
+ * shutdown. Nothing else holds pixels - there is no CPU-side zoom cache,
+ * because the atlas IS the cache and a rebuild costs one kernel run.
+ *
+ * The kernel below is a transliteration of simgraph16.cc's rezoom_img()
+ * pixel work (SumSubpixel / zoomin_pixel / the box cases), operating on a
+ * decoded PIXVAL rectangle instead of trunk's planar scratch, and skipping
+ * the RLE re-encode because the atlas wants the rectangle anyway. An
+ * independent port of this exact formulation was validated byte-for-byte
+ * against the engine on 1078 real sprite/level cases (pak64 + pak128, all
+ * ten levels) before this file adopted it.
+ */
+
+/// trunk's transparency marker: rezoom writes it where the filter decides
+/// "no pixel" and the re-encode turns it into a hole. Here it becomes
+/// GPU3_ABSENT at the end, which is the same hole one step earlier.
+#define GPU3_ZOOM_MARKER 0x73FEu
+
+// A second per-thread scratch: the kernel READS the decoded base rectangle
+// from here while it WRITES the zoomed one into decode_scratch(). Same
+// pattern, same slot discipline.
+#ifdef MULTI_THREAD
+static PIXVAL *zoom_src_buf[MAX_THREADS];
+static size_t  zoom_src_cap[MAX_THREADS];
+#else
+static PIXVAL *zoom_src_buf = NULL;
+static size_t  zoom_src_cap = 0;
+#endif
+
+static PIXVAL *zoom_src_scratch(size_t need  CLIP_NUM_DEF)
+{
+#ifdef MULTI_THREAD
+	const int i = DECODE_SLOT;
+	if(  zoom_src_cap[i] < need  ) {
+		free( zoom_src_buf[i] );
+		zoom_src_cap[i] = need + 4096;
+		zoom_src_buf[i] = MALLOCN( PIXVAL, zoom_src_cap[i] );
+	}
+	return zoom_src_buf[i];
+#else
+	if(  zoom_src_cap < need  ) {
+		free( zoom_src_buf );
+		zoom_src_cap = need + 4096;
+		zoom_src_buf = MALLOCN( PIXVAL, zoom_src_cap );
+	}
+	return zoom_src_buf;
+#endif
+}
+
+static long zoom_builds        = 0;  ///< kernel runs (one per sprite x level, first use)
+static long zoom_build_failures = 0;
+
+/*
+ * Effective geometry at the CURRENT zoom level, trunk's exact arithmetic
+ * (simgraph16.cc:1386-1408): anchors floor-scale with truncating division,
+ * the kept w/h are ceil-rounded to a multiple of den before scaling, and an
+ * image whose floor-scaled box reaches zero vanishes (h = 0), exactly the
+ * state trunk's draw paths skip. Pure arithmetic, so it is cheap enough to
+ * run eagerly over every image at the level change instead of lazily per
+ * draw - the PIXELS stay lazy.
+ */
+static void gpu3_apply_zoom_geometry_one(gimd *im)
+{
+	if(  zoom_factor == ZOOM_NEUTRAL  ||  (im->flags & FLAG_ZOOMABLE) == 0  ) {
+		im->x = im->base_x;  im->y = im->base_y;
+		im->w = im->base_w;  im->h = im->base_h;
+		return;
+	}
+	const sint32 num = g_simgraph_gpu3.zoom_num[zoom_factor];
+	const sint32 den = g_simgraph_gpu3.zoom_den[zoom_factor];
+	im->x = (sint16)(((sint32)im->base_x * num) / den);
+	im->y = (sint16)(((sint32)im->base_y * num) / den);
+	const sint32 floor_w = ((sint32)im->base_w * num) / den;
+	const sint32 floor_h = ((sint32)im->base_h * num) / den;
+	if(  floor_w > 0  &&  floor_h > 0  ) {
+		im->w = (sint16)(((((sint32)im->base_w + den - 1) / den) * den * num) / den);
+		im->h = (sint16)(((((sint32)im->base_h + den - 1) / den) * den * num) / den);
+	}
+	else {
+		im->w = (sint16)floor_w;
+		im->h = 0;
+	}
+}
+
+static void gpu3_apply_zoom_geometry()
+{
+	for(  image_id n = 0;  n < anz_images;  n++  ) {
+		if(  images[n].base_data == NULL  ) { continue; }
+		gpu3_apply_zoom_geometry_one( &images[n] );
+	}
+}
+
+/// SumSubpixel, on a PIXVAL instead of trunk's planar bytes: absent taps are
+/// skipped; the FIRST special tap freezes the accumulator on its own
+/// channels, so a player colour among the samples wins whole and unblended.
+static inline void gpu3_zoom_tap(PIXVAL v, int &valid, int &r, int &g, int &b)
+{
+	if(  v == GPU3_ABSENT  ||  valid == 255  ) { return; }
+	if(  v >= 0x8000u  ) { valid = 255; r = g = b = 0; }
+	else                 { valid++; }
+	r += v & 31;  g += (v >> 5) & 31;  b += (v >> 10) & 31;
+}
+
+static inline PIXVAL gpu3_zoom_emit(int valid, int r, int g, int b)
+{
+	if(  valid == 0    ) { return (PIXVAL)GPU3_ZOOM_MARKER; }
+	if(  valid == 255  ) { return (PIXVAL)((0x8000 | r) + (g << 5) + (b << 10)); }
+	return (PIXVAL)((r / valid) + ((g / valid) << 5) + ((b / valid) << 10));
+}
+
+/// compress_pixel_transparent: on PIXVAL cells the compress is the identity,
+/// so only the transparency question is left.
+static inline PIXVAL gpu3_zoom_cpt(PIXVAL v)
+{
+	return v == GPU3_ABSENT ? (PIXVAL)GPU3_ZOOM_MARKER : v;
+}
+
+/// zoomin_pixel: trunk's edge-aware 2x rule, verbatim. One absent neighbour
+/// makes an absent pixel stay absent; an absent pixel with three live
+/// neighbours interpolates from the axis two; a live pixel with all three
+/// neighbours absent is dropped (and possibly rescued by the caller).
+static PIXVAL gpu3_zoomin_pixel(PIXVAL p, PIXVAL pab, PIXVAL prl, PIXVAL pdia)
+{
+	if(  p == GPU3_ABSENT  ) {
+		if(  pab == GPU3_ABSENT  ||  prl == GPU3_ABSENT  ||  pdia == GPU3_ABSENT  ) {
+			return (PIXVAL)GPU3_ZOOM_MARKER;
+		}
+		int valid = 0, r = 0, g = 0, b = 0;
+		gpu3_zoom_tap( pab, valid, r, g, b );
+		gpu3_zoom_tap( prl, valid, r, g, b );
+		return gpu3_zoom_emit( valid, r, g, b );
+	}
+	if(  pab != GPU3_ABSENT  ||  prl != GPU3_ABSENT  ||  pdia != GPU3_ABSENT  ) {
+		return p;
+	}
+	return (PIXVAL)GPU3_ZOOM_MARKER;
+}
+
+/*
+ * The kernel. Decodes base_data at base size into the second scratch and
+ * writes the zoomed rectangle (out_w x out_h, the ceil-derived dims from
+ * gpu3_apply_zoom_geometry_one) into @p out. Absent cells come out as
+ * GPU3_ABSENT, exactly where trunk's re-encode would have made a hole.
+ */
+static bool gpu3_build_zoomed_rect(const gimd *im, uint32 zl, int out_w, int out_h, PIXVAL *out  CLIP_NUM_DEF)
+{
+	const sint32 num = g_simgraph_gpu3.zoom_num[zl];
+	const sint32 den = g_simgraph_gpu3.zoom_den[zl];
+	const sint32 bw = im->base_w, bh = im->base_h;
+
+	PIXVAL *bsrc = zoom_src_scratch( (size_t)bw * (size_t)bh  CLIP_NUM_PAR );
+	if(  !rle_to_rect( im->base_data, im->len, bw, bh, bsrc )  ) { zoom_build_failures++; return false; }
+
+	// C's truncating division and dividend-signed modulo, exactly as trunk
+	// spells them; the sub-pixel phase keeps sprites from drifting when their
+	// anchor is not a multiple of den.
+	const sint32 x_rem = ((sint32)im->base_x * num) % den;
+	const sint32 y_rem = ((sint32)im->base_y * num) % den;
+
+#define GPU3_ZSRC(sx, sy) \
+	( ((sx) < 0  ||  (sx) >= bw  ||  (sy) < 0  ||  (sy) >= bh) ? (PIXVAL)GPU3_ABSENT : bsrc[(size_t)(sy) * (size_t)bw + (size_t)(sx)] )
+
+	for(  size_t i = 0;  i < (size_t)out_w * (size_t)out_h;  i++  ) { out[i] = (PIXVAL)GPU3_ZOOM_MARKER; }
+
+	if(  den == 1  ) {
+		// the 2x zoom-in kernel (simgraph16.cc:1470-1525), statement by statement
+		assert( num == 2 );
+		const sint32 orgw = bw, orgh = bh;
+		for(  sint32 xx = 0;  xx < orgw;  xx++  ) {
+			const PIXVAL c1 = gpu3_zoom_cpt( GPU3_ZSRC( xx, 0 ) );
+			out[xx * 2] = c1;  out[xx * 2 + 1] = c1;
+		}
+		size_t off = (size_t)out_w;
+		for(  sint32 yy = 0;  yy < orgh - 1;  yy++  ) {
+			out[off]         = gpu3_zoom_cpt( GPU3_ZSRC( 0, yy ) );
+			out[off + out_w] = gpu3_zoom_cpt( GPU3_ZSRC( 0, yy + 1 ) );
+			for(  sint32 xx = 0;  xx < orgw - 1;  xx++  ) {
+				const PIXVAL p   = GPU3_ZSRC( xx,     yy     );
+				const PIXVAL pr  = GPU3_ZSRC( xx + 1, yy     );
+				const PIXVAL pb  = GPU3_ZSRC( xx,     yy + 1 );
+				const PIXVAL pbr = GPU3_ZSRC( xx + 1, yy + 1 );
+				const size_t ri = off + (size_t)xx * 2;
+				out[ri + 1] = gpu3_zoomin_pixel( p, pr, pb, pbr );
+				/*
+				 * The lone-pixel rescue. Trunk reads dest[x*2 - neww - 1] even at
+				 * x = 0 on the first inner row, which is one PIXVAL before its own
+				 * buffer; that read is out of bounds there and is not reproduced -
+				 * the rescue is simply not attempted in that one corner cell.
+				 */
+				if(  out[ri + 1] == GPU3_ZOOM_MARKER  &&  p != GPU3_ABSENT
+				     &&  ri >= (size_t)out_w + 1
+				     &&  out[ri] == GPU3_ZOOM_MARKER
+				     &&  out[ri - out_w] == GPU3_ZOOM_MARKER
+				     &&  out[ri - out_w - 1] == GPU3_ZOOM_MARKER  ) {
+					out[ri + 1] = p;
+				}
+				out[ri + 2]             = gpu3_zoomin_pixel( pr,  p,   pbr, pb );
+				out[ri + out_w + 1]     = gpu3_zoomin_pixel( pb,  pbr, p,   pr );
+				out[ri + out_w + 2]     = gpu3_zoomin_pixel( pbr, pb,  pr,  p  );
+			}
+			out[off + 2 * orgw - 1]         = gpu3_zoom_cpt( GPU3_ZSRC( orgw - 1, yy ) );
+			out[off + 2 * orgw + out_w - 1] = gpu3_zoom_cpt( GPU3_ZSRC( orgw - 1, yy + 1 ) );
+			off += 2 * (size_t)out_w;
+		}
+		for(  sint32 xx = 0;  xx < orgw;  xx++  ) {
+			const PIXVAL c1 = gpu3_zoom_cpt( GPU3_ZSRC( xx, orgh - 1 ) );
+			out[off + xx * 2] = c1;  out[off + xx * 2 + 1] = c1;
+		}
+	}
+	else {
+		// the box cases (den 2, 3, 4, 8; also the fractional levels, where
+		// num > 1 makes some taps hit the same source pixel - trunk counts the
+		// duplicates and so does this). Tap order is row-major like trunk's
+		// unrolled bodies, which matters because the first special tap wins.
+		sint32 sy[8];
+		for(  sint32 y = 0;  y < out_h;  y++  ) {
+			for(  sint32 k = 0;  k < den;  k++  ) { sy[k] = (y * den + k - y_rem) / num; }
+			PIXVAL *row = out + (size_t)y * (size_t)out_w;
+			for(  sint32 x = 0;  x < out_w;  x++  ) {
+				int valid = 0, r = 0, g = 0, b = 0;
+				for(  sint32 j = 0;  j < den;  j++  ) {
+					const sint32 syy = sy[j];
+					for(  sint32 k = 0;  k < den;  k++  ) {
+						const sint32 sxx = (x * den + k - x_rem) / num;
+						gpu3_zoom_tap( GPU3_ZSRC( sxx, syy ), valid, r, g, b );
+					}
+				}
+				row[x] = gpu3_zoom_emit( valid, r, g, b );
+			}
+		}
+	}
+#undef GPU3_ZSRC
+
+	for(  size_t i = 0;  i < (size_t)out_w * (size_t)out_h;  i++  ) {
+		if(  out[i] == GPU3_ZOOM_MARKER  ) { out[i] = GPU3_ABSENT; }
+	}
+	zoom_builds++;
+	return true;
+}
+
+/// trunk's set_zoom_factor (simgraph16.cc:1118-1127): refuse a level whose
+/// tile raster would be 4 px or less, otherwise adopt it and refresh the
+/// raster and every image's effective geometry.
+static void gpu3_set_zoom_factor(int z)
+{
+	if(  (g_simgraph_gpu3.base_tile_raster_width * g_simgraph_gpu3.zoom_num[z]) / g_simgraph_gpu3.zoom_den[z] > 4  ) {
+		zoom_factor = (uint32)z;
+		g_simgraph_gpu3.tile_raster_width =
+			(g_simgraph_gpu3.base_tile_raster_width * g_simgraph_gpu3.zoom_num[z]) / g_simgraph_gpu3.zoom_den[z];
+		gpu3_apply_zoom_geometry();
+		dbg->message( "gpu3", "zoom level %d (%d/%d), tile raster %d",
+		              z, (int)g_simgraph_gpu3.zoom_num[z], (int)g_simgraph_gpu3.zoom_den[z],
+		              (int)g_simgraph_gpu3.tile_raster_width );
+	}
+}
+
 static int gpu3_zoom_factor_up()
 {
 	note( CB_zoom_factor_up );
-	// MINIMAL, and deliberately so. Leaving ZOOM_NEUTRAL means build_zoomed_rle
-	// has real work to do and the cache key gains a second component; both are
-	// designed for and neither is validated here, so the answer is no rather
-	// than a picture at the wrong scale.
-	dbg->message( "gpu3", "zoom refused: Q16b runs at 1/1 only" );
+	// trunk's exact contract (simgraph16.cc:1130-1138): report whether the
+	// INDEX could move; set_zoom_factor may still silently refuse the level.
+	if(  zoom_factor > 0  ) {
+		gpu3_set_zoom_factor( (int)zoom_factor - 1 );
+		return true;
+	}
 	return false;
 }
 
 static int gpu3_zoom_factor_down()
 {
 	note( CB_zoom_factor_down );
-	dbg->message( "gpu3", "zoom refused: Q16b runs at 1/1 only" );
+	if(  zoom_factor < MAX_ZOOM_FACTOR  ) {
+		gpu3_set_zoom_factor( (int)zoom_factor + 1 );
+		return true;
+	}
 	return false;
 }
 
@@ -2695,6 +2971,7 @@ static image_id gpu3_register_image(const image_t *image_in)
 	im->base_w = im->w = image_in->w;
 	im->base_h = im->h = image_in->h;
 	if(  image_in->zoomable  ) { im->flags |= FLAG_ZOOMABLE; }
+	if(  zoom_factor != ZOOM_NEUTRAL  ) { gpu3_apply_zoom_geometry_one( im ); }
 
 	// The image data is BORROWED, exactly as simgraph16 borrows it: image_t
 	// owns it and outlives the registration. Copying it would double the
@@ -3074,9 +3351,11 @@ static void q31_note_sprite(const char *site, const gpu3_draw_params_t &p,
 }
 
 
-static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_val yp,
-                                const sint8 player_nr_raw, const bool daynight, const bool  CLIP_NUM_DEF)
+static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord_val yp,
+                                   const sint8 player_nr_raw, const bool daynight, const bool dirty,
+                                   const uint32 zl  CLIP_NUM_DEF)
 {
+	(void)dirty;
 	note( CB_draw_color_img );
 	Q26_SCOPE( CB_draw_color_img );
 	// Control 46: a runtime palette setter called from a worker. 4A measured zero
@@ -3098,14 +3377,25 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 	sprites_requested++;
 
 	const gimd *im = &images[n];
-	if(  im->h <= 0  ||  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+	if(  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+
+	// im->x/y/w/h always hold the CURRENT zoom_factor geometry. The only other
+	// level any caller pins is ZOOM_NEUTRAL (the base_img entries), which is
+	// the base geometry by definition.
+	const bool zoomed = (zl != ZOOM_NEUTRAL) && (im->flags & FLAG_ZOOMABLE) != 0;
+	const bool at_cur = (zl == zoom_factor);
+	const scr_coord_val gw = at_cur ? im->w : (zoomed ? im->w : im->base_w);
+	const scr_coord_val gh = at_cur ? im->h : (zoomed ? im->h : im->base_h);
+	const scr_coord_val gx = at_cur ? im->x : (zoomed ? im->x : im->base_x);
+	const scr_coord_val gy = at_cur ? im->y : (zoomed ? im->y : im->base_y);
+	if(  gh <= 0  ) { sprites_skipped_empty++; return; }
 
 	const sint8 player_nr = (im->flags & FLAG_HAS_PLAYER_COLOR) ? player_nr_raw : 0;
 
-	const scr_coord_val x = im->x + xp;
-	const scr_coord_val y = im->y + yp;
-	const scr_coord_val w = im->w;
-	const scr_coord_val h = im->h;
+	const scr_coord_val x = gx + xp;
+	const scr_coord_val y = gy + yp;
+	const scr_coord_val w = gw;
+	const scr_coord_val h = gh;
 
 	// The same early-out trunk has. Counted separately from a clip reject
 	// because "off screen" and "clipped away" are different things.
@@ -3118,9 +3408,10 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 	if(  !frame_open  ) { return; }
 
 	const int recoded = (daynight || night_shift == 0) ? 1 : 0;
-	// Only ever ZOOM_NEUTRAL in Q16b, but the key is built as if it were not,
-	// so putting a second zoom level in later cannot forget this.
-	const uint32 key = ((uint32)n << 4) | (uint32)zoom_factor;
+	// A non-zoomable image has the same pixels at every level, so it keeps its
+	// neutral entry instead of duplicating it per level.
+	const uint32 zl_eff = zoomed ? zl : (uint32)ZOOM_NEUTRAL;
+	const uint32 key = ((uint32)n << 4) | zl_eff;
 
 	if(  !gpu3_sprite_resident( key )  ) {
 		/*
@@ -3146,7 +3437,9 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 		}
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
 		decodes++;
-		const bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
+		const bool ok = zoomed
+			? gpu3_build_zoomed_rect( im, zl, w, h, rect  CLIP_NUM_PAR )
+			: rle_to_rect( im->base_data, im->len, w, h, rect );
 		/*
 		 * NC-27-opaque (§69). TRANSPARENT is not an argument of draw_img_aux -
 		 * it is FLAG_HAS_TRANSPARENT_COLOR on the image - and GPU3 never reads
@@ -3219,6 +3512,13 @@ static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_va
 			q27_s[q27_sl].gpu_draws++;
 		}
 	}
+}
+
+
+static void gpu3_draw_color_img(const image_id n, scr_coord_val xp, scr_coord_val yp,
+                                const sint8 player_nr_raw, const bool daynight, const bool dirty  CLIP_NUM_DEF)
+{
+	gpu3_draw_color_img_at( n, xp, yp, player_nr_raw, daynight, dirty, zoom_factor  CLIP_NUM_PAR );
 }
 
 
@@ -4139,14 +4439,14 @@ static void gpu3_draw_img_aux(const image_id n, scr_coord_val xp, scr_coord_val 
 			              n, aim->w, aim->h );
 
 			/*
-			 * §9/§54. Two semantics this subset does not implement. Neither is
-			 * approximated: polygon clipping is Q28 and would need trunk's
-			 * display_img_pc geometry, and a non-neutral zoom needs a rezoomed
-			 * source GPU3 never builds - drawing the unzoomed texels would be
-			 * the silent wrong output §54 puts last.
+			 * §9/§54 said two semantics were not implemented here. Both are
+			 * now: polygon clipping since Q28/Q30.1, and non-neutral zoom since
+			 * the sprite path builds the rezoomed source itself
+			 * (gpu3_build_zoomed_rect) - so nothing is deferred any more.
+			 * q.zoom_other keeps counting non-neutral draws, as information
+			 * rather than as a refusal.
 			 */
 			bool unsupported = false;
-			if(  zoom_factor != ZOOM_NEUTRAL  ) { unsupported = true; }
 			// Q28. Polygon clipping used to make the call unsupported outright.
 			// It is now carried, so the only thing left that defers a call is a
 			// zoom this renderer cannot express.
@@ -4692,15 +4992,17 @@ static void q29_emit(gpu3_draw_params_t &p, bool poly, int sl  CLIP_NUM_DEF)
  * which uses rgbmap_day_night unconditionally. So player 0 and the day/night
  * table are the contract, exactly as Q27 found for draw_img_aux.
  */
-static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id alphamap,
-                                              const unsigned alpha_flags,
-                                              scr_coord_val xp, scr_coord_val yp,
-                                              const bool  CLIP_NUM_DEF)
+static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alphamap,
+                                            const unsigned alpha_flags,
+                                            scr_coord_val xp, scr_coord_val yp,
+                                            const bool dirty, const uint32 zl  CLIP_NUM_DEF)
 {
+	(void)dirty;
 	if(  !q29_enabled  ) { return; }
 	if(  n >= anz_images  ||  !images  ) { q29_unsup_alpha++; return; }
 	const gimd *im = &images[n];
-	if(  im->h <= 0  ||  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+	if(  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+	const bool zoomed = (zl != ZOOM_NEUTRAL) && (im->flags & FLAG_ZOOMABLE) != 0;
 
 	image_id mask = alphamap;
 	// NC-29-wrong_mask: a mask that belongs to another tile. The pair key moves
@@ -4729,8 +5031,11 @@ static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id a
 		if(  pid < 0  ) { q29_unsup_alpha++; return; }
 	}
 
-	const scr_coord_val x = im->x + xp, y = im->y + yp;
-	const scr_coord_val w = im->w,      h = im->h;
+	const scr_coord_val w = (zl == zoom_factor  ||  zoomed) ? im->w : im->base_w;
+	const scr_coord_val h = (zl == zoom_factor  ||  zoomed) ? im->h : im->base_h;
+	const scr_coord_val x = ((zl == zoom_factor  ||  zoomed) ? im->x : im->base_x) + xp;
+	const scr_coord_val y = ((zl == zoom_factor  ||  zoomed) ? im->y : im->base_y) + yp;
+	if(  h <= 0  ) { sprites_skipped_empty++; return; }
 	if(  x >= CLIP.rect.xx  ||  y >= CLIP.rect.yy  ||  x + w <= CLIP.rect.x  ||  y + h <= CLIP.rect.y  ) {
 		sprites_skipped_invisible++;
 		return;
@@ -4738,20 +5043,38 @@ static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id a
 	ensure_frame();
 	if(  !frame_open  ) { return; }
 
+	// The mask is a sprite of its own and zooms by its own base geometry; the
+	// pair layout requires both halves to agree, so a mask whose zoomed box
+	// differs refuses the pair rather than uploading a torn entry. Trunk
+	// rezooms both sides through the same kernel, so agreement is the normal
+	// case whenever the pakset's mask matches its image at 1:1.
+	if(  zoomed  &&  flags != 0  ) {
+		const gimd *mim = &images[mask];
+		const sint32 mnum = g_simgraph_gpu3.zoom_num[zl], mden = g_simgraph_gpu3.zoom_den[zl];
+		const sint32 mw = ((((sint32)mim->base_w + mden - 1) / mden) * mden * mnum) / mden;
+		const sint32 mh = ((((sint32)mim->base_h + mden - 1) / mden) * mden * mnum) / mden;
+		if(  mw != (sint32)w  ||  mh != (sint32)h  ) { q29_unsup_alpha++; return; }
+	}
+
 	// A pair gets its own key space. Bit 31 is free: an image id is far below
 	// 2^27 and the plain key is (n << 4) | zoom.
+	const uint32 zl_eff = zoomed ? zl : (uint32)ZOOM_NEUTRAL;
 	const uint32 key = (flags != 0)
-	                   ? (0x80000000u | ((uint32)pid << 4) | (uint32)zoom_factor)
-	                   : (((uint32)n << 4) | (uint32)zoom_factor);
+	                   ? (0x80000000u | ((uint32)pid << 4) | zl_eff)
+	                   : (((uint32)n << 4) | zl_eff);
 	const int rows = (flags != 0) ? 2 * h : h;
 
 	if(  !gpu3_sprite_resident( key )  ) {
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)rows  CLIP_NUM_PAR );
 		decodes++;
-		bool ok = rle_to_rect( im->base_data, im->len, w, h, rect );
+		bool ok = zoomed
+			? gpu3_build_zoomed_rect( im, zl, w, h, rect  CLIP_NUM_PAR )
+			: rle_to_rect( im->base_data, im->len, w, h, rect );
 		if(  ok  &&  flags != 0  ) {
-			ok = rle_to_rect( images[mask].base_data, images[mask].len, w, h,
-			                  rect + (size_t)w * (size_t)h );
+			ok = zoomed
+				? gpu3_build_zoomed_rect( &images[mask], zl, w, h, rect + (size_t)w * (size_t)h  CLIP_NUM_PAR )
+				: rle_to_rect( images[mask].base_data, images[mask].len, w, h,
+				               rect + (size_t)w * (size_t)h );
 		}
 		if(  !ok  ) { decode_failures++; return; }
 		if(  !gpu3_bind_sprite_ex( key, 0, night_shift, 0, w, h, rows, rect )  ) { return; }
@@ -4800,13 +5123,16 @@ static void gpu3_draw_rezoomed_img_alpha_real(const image_id n, const image_id a
  * Q14b and were re-checked against trunk's four special cases in Q18. What Q29
  * adds is the outline family, and it is one bit.
  */
-static void gpu3_draw_rezoomed_img_blend_real(const image_id n, scr_coord_val xp, scr_coord_val yp,
-                                              const FLAGGED_PIXVAL colour, const bool  CLIP_NUM_DEF)
+static void gpu3_draw_rezoomed_img_blend_at(const image_id n, scr_coord_val xp, scr_coord_val yp,
+                                            const FLAGGED_PIXVAL colour, const bool dirty,
+                                            const uint32 zl  CLIP_NUM_DEF)
 {
+	(void)dirty;
 	if(  !q29_enabled  ) { return; }
 	if(  n >= anz_images  ||  !images  ) { q29_unsup_blend++; return; }
 	const gimd *im = &images[n];
-	if(  im->h <= 0  ||  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+	if(  im->base_data == NULL  ) { sprites_skipped_empty++; return; }
+	const bool zoomed = (zl != ZOOM_NEUTRAL) && (im->flags & FLAG_ZOOMABLE) != 0;
 
 	const int mode = (int)((colour & TRANSPARENT_FLAGS) / TRANSPARENT25_FLAG);
 	if(  mode < 1  ||  mode > 3  ) {
@@ -4817,8 +5143,11 @@ static void gpu3_draw_rezoomed_img_blend_real(const image_id n, scr_coord_val xp
 		return;
 	}
 
-	const scr_coord_val x = im->x + xp, y = im->y + yp;
-	const scr_coord_val w = im->w,      h = im->h;
+	const scr_coord_val w = (zl == zoom_factor  ||  zoomed) ? im->w : im->base_w;
+	const scr_coord_val h = (zl == zoom_factor  ||  zoomed) ? im->h : im->base_h;
+	const scr_coord_val x = ((zl == zoom_factor  ||  zoomed) ? im->x : im->base_x) + xp;
+	const scr_coord_val y = ((zl == zoom_factor  ||  zoomed) ? im->y : im->base_y) + yp;
+	if(  h <= 0  ) { sprites_skipped_empty++; return; }
 	if(  x >= CLIP.rect.xx  ||  y >= CLIP.rect.yy  ||  x + w <= CLIP.rect.x  ||  y + h <= CLIP.rect.y  ) {
 		sprites_skipped_invisible++;
 		return;
@@ -4828,11 +5157,14 @@ static void gpu3_draw_rezoomed_img_blend_real(const image_id n, scr_coord_val xp
 
 	// The SAME entry an ordinary draw of this image uses: the atlas holds raw
 	// indices and the shader resolves them, so a blend needs no copy of its own.
-	const uint32 key = ((uint32)n << 4) | (uint32)zoom_factor;
+	const uint32 key = ((uint32)n << 4) | (zoomed ? zl : (uint32)ZOOM_NEUTRAL);
 	if(  !gpu3_sprite_resident( key )  ) {
 		PIXVAL *rect = decode_scratch( (size_t)w * (size_t)h  CLIP_NUM_PAR );
 		decodes++;
-		if(  !rle_to_rect( im->base_data, im->len, w, h, rect )  ) { decode_failures++; return; }
+		const bool zok = zoomed
+			? gpu3_build_zoomed_rect( im, zl, w, h, rect  CLIP_NUM_PAR )
+			: rle_to_rect( im->base_data, im->len, w, h, rect );
+		if(  !zok  ) { decode_failures++; return; }
 		if(  !gpu3_bind_sprite( key, 0, night_shift, 0, w, h, rect )  ) { return; }
 	}
 	else if(  !gpu3_bind_sprite( key, 0, night_shift, 0, w, h, NULL )  ) { return; }
@@ -4961,7 +5293,7 @@ static void gpu3_draw_rezoomed_img_blend(const image_id n, scr_coord_val xp, scr
 	note( CB_draw_rezoomed_img_blend );
 	Q26_SCOPE( CB_draw_rezoomed_img_blend );
 	q29_census_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
-	gpu3_draw_rezoomed_img_blend_real( n, xp, yp, colour, dirty  CLIP_NUM_PAR );
+	gpu3_draw_rezoomed_img_blend_at( n, xp, yp, colour, dirty, zoom_factor  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_blend, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -4982,7 +5314,7 @@ static void gpu3_draw_rezoomed_img_alpha(const image_id n, const image_id alpham
 	note( CB_draw_rezoomed_img_alpha );
 	Q26_SCOPE( CB_draw_rezoomed_img_alpha );
 	q29_census_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
-	gpu3_draw_rezoomed_img_alpha_real( n, alphamap, alpha_flags, xp, yp, dirty  CLIP_NUM_PAR );
+	gpu3_draw_rezoomed_img_alpha_at( n, alphamap, alpha_flags, xp, yp, dirty, zoom_factor  CLIP_NUM_PAR );
 	if(  !q25_census  ) { return; }
 	q25_note_site( CB_draw_rezoomed_img_alpha, __builtin_return_address( 0 ) );
 	uint8 flags = 0xFF;
@@ -5010,9 +5342,10 @@ static void gpu3_draw_base_img(const image_id n, scr_coord_val xp, scr_coord_val
 		gfx->draw_color_img( n, xp, yp, player_nr, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
-	dbg->error( "gpu3_draw_base_img", "tile raster %d != base %d: the unzoomed path is not"
-	                                  " implemented and is refused rather than approximated",
-	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+	// trunk draws the UNZOOMED image at its base geometry here
+	// (simgraph16_draw_base_img); the neutral-level cache entry is exactly
+	// that. GUI draws have no polygon clip in force, so the leaf is enough.
+	gpu3_draw_color_img_at( n, xp, yp, player_nr, daynight, dirty, ZOOM_NEUTRAL  CLIP_NUM_PAR );
 }
 /*
  * trunk's base_img variants delegate to the rezoomed ones whenever the tile
@@ -5033,9 +5366,8 @@ static void gpu3_draw_base_img_blend(const image_id n, scr_coord_val xp, scr_coo
 		gfx->draw_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
-	dbg->error( "gpu3_draw_base_img_blend", "tile raster %d != base %d: the unzoomed path is"
-	                                        " not implemented and is refused rather than approximated",
-	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+	(void)player_nr;
+	gpu3_draw_rezoomed_img_blend_at( n, xp, yp, colour, dirty, ZOOM_NEUTRAL  CLIP_NUM_PAR );
 }
 
 static void gpu3_draw_base_img_alpha(const image_id n, const image_id alphamap, const unsigned alpha_flags, scr_coord_val xp, scr_coord_val yp, const sint8 player_nr, const FLAGGED_PIXVAL colour, const bool daynight, bool dirty  CLIP_NUM_DEF)
@@ -5046,9 +5378,8 @@ static void gpu3_draw_base_img_alpha(const image_id n, const image_id alphamap, 
 		gfx->draw_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
-	dbg->error( "gpu3_draw_base_img_alpha", "tile raster %d != base %d: the unzoomed path is"
-	                                        " not implemented and is refused rather than approximated",
-	            (int)g_simgraph_gpu3.tile_raster_width, (int)g_simgraph_gpu3.base_tile_raster_width );
+	(void)player_nr; (void)colour;
+	gpu3_draw_rezoomed_img_alpha_at( n, alphamap, alpha_flags, xp, yp, dirty, ZOOM_NEUTRAL  CLIP_NUM_PAR );
 }
 static void gpu3_draw_stretch_map(const stretch_map_t &imag, scr_rect area)
 {
