@@ -4946,6 +4946,59 @@ bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 }
 
 
+/*
+ * The ticker's partial redraw: move the whole band left by x_offset pixels,
+ * simgraph16's memmove. Its flat copy is 2D-equivalent to an in-row shift of
+ * width w-x_offset for every band row - the only pixels that differ (each
+ * row's last x_offset columns, which the flat copy fills from the NEXT row's
+ * left edge) are exactly the strip the caller repaints before anything is
+ * shown, so the rect copy is exact within the ticker's contract.
+ *
+ * Ordering is draw_array's, unchanged: take a place in the list as a
+ * SOLO+BARRIER fence over the band, drain, then do the work inline - two copy
+ * passes through g_scratch, because a texture cannot overlap-copy onto itself.
+ */
+bool gpu3_scroll_band(int start_y, int x_offset, int h)
+{
+	q26_owner_check( Q26_OP_DRAW, "gpu3_scroll_band" );
+	if(  !g_in_frame  ) { return false; }
+	// trunk's own clamps, then the band intersected with the target
+	int y  = start_y < 0 ? 0 : start_y;
+	int dx = x_offset > g_tw ? g_tw : x_offset;
+	int bh = h > g_th ? g_th : h;
+	if(  y + bh > g_th  ) { bh = g_th - y; }
+	const int cw = g_tw - dx;
+	if(  dx <= 0  ||  cw <= 0  ||  bh <= 0  ) { return true; }
+
+	if(  g_cmd_path == GPU3_COMMANDS_UNIFIED  ) {
+		gpu3_cl_add( GPU3_CMD_ARRAY, 0, GPU3_CF_SOLO | GPU3_CF_BARRIER, 0, y, g_tw, y + bh, 0 );
+		gpu3_execute_pending( GPU3_CUT_UNSUPPORTED );
+		q21_pass_yield();
+		g_stats.u_barriers++;
+	}
+	else {
+		gpu3_flush_sprites( GPU3_SB_UNSUPPORTED );
+		gpu3_flush_text( GPU3_TB_UNSUPPORTED );
+		gpu3_flush_batch( GPU3_FLUSH_SPRITE );
+	}
+
+	if(  !copy_background( dx, y, cw, bh )  ) { return true; }
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( g_cmd );
+	SDL_GPUTextureLocation src, dst;
+	SDL_zero( src ); SDL_zero( dst );
+	src.texture = g_scratch;
+	dst.texture = g_target; dst.x = 0; dst.y = (Uint32)y;
+	SDL_CopyGPUTextureToTexture( cp, &src, &dst, (Uint32)cw, (Uint32)bh, 1, false );
+	SDL_EndGPUCopyPass( cp );
+	g_stats.copy_passes++; g_stats.f_copy_passes++;
+	// copy_background REPLACED the snapshot backing store; whatever range the
+	// tracker thought was live in g_scratch is gone. Say so.
+	g_snap_valid = false;
+	g_target_loaded = true;
+	return true;
+}
+
+
 /* ------------------------------------------------------------------------ */
 /* Q17: text                                                                  */
 /* ------------------------------------------------------------------------ */

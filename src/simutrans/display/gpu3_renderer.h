@@ -763,6 +763,7 @@ void gpu3_flush_sprites_at(gpu3_sprite_flush_t why, const char *site);
 /// A raw PIXVAL block, uploaded and blitted. draw_array is not a span list and
 /// not a sprite: it carries no palette indices and resolves nothing.
 bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px);
+bool gpu3_scroll_band(int start_y, int x_offset, int h);
 
 long gpu3_text_entries();
 
