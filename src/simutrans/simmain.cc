@@ -1889,6 +1889,40 @@ int simu_main(int argc, char** argv)
 			}
 		}
 
+		// Q12_TICKERSHOT=1 posts one ticker message, then runs and captures
+		// N consecutive frames WITHOUT set_dirty between them, so the
+		// ticker's partial-redraw path (move_scroll_band) runs exactly as it
+		// does interactively. Frame f lands in the armed-capture files under
+		// level index f - the level slot doubles as a frame index here.
+		{
+			const char *q12_ts = getenv("Q12_TICKERSHOT");
+			if(  q12_ts  &&  *q12_ts  &&  *q12_ts != '0'  ) {
+				int q12_tn = 24;
+				if(  const char *n = getenv("Q12_TICKER_FRAMES")  ) { q12_tn = atoi(n); if(q12_tn < 2) q12_tn = 2; }
+				ticker::add_msg("SCROLL BAND FORENSICS the quick brown fox jumps over the lazy dog 0123456789", koord3d::invalid, PLAYER_FLAG | 1);
+				// settle: one full redraw so the band exists on screen
+				welt->set_dirty();
+				intr_refresh_display(true);
+				for(  int f = 0;  f < q12_tn;  f++  ) {
+					ticker::update();
+#ifdef Q16A_CAPTURE
+					q16a_capture_arm(f);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+					gpu3_capture_arm(f);
+#endif
+					intr_refresh_display(true);
+					fprintf(stderr, "Q12: tickershot frame %d/%d statusbar=%d ticker_h=%d screen=%dx%d\n",
+					        f + 1, q12_tn, (int)win_get_statusbar_height(), (int)TICKER_HEIGHT,
+					        (int)gfx->get_screen_size().w, (int)gfx->get_screen_size().h);
+					fflush(stderr);
+				}
+				fprintf(stderr, "Q12: tickershot done\n");
+				fflush(stderr);
+				exit(0);
+			}
+		}
+
 		// Q12_ZOOMSHOT=<dir> the loaded scene is captured once per zoom level
 		// through the real zoom path (win_change_zoom_factor, the wheel's own
 		// entry point), then the process exits instead of going interactive.
@@ -1898,6 +1932,16 @@ int simu_main(int argc, char** argv)
 				const bool q12_cap = getenv("Q12_CAPTURE") != NULL;
 				int q12_cycles = 1;
 				if(  const char *cy = getenv("Q12_ZOOM_CYCLES")  ) { q12_cycles = atoi(cy); if(q12_cycles < 1) q12_cycles = 1; }
+				// Q12_NIGHT=<0..4> pins the daynight level through the
+				// PRODUCTION path: simview re-applies env_t::daynight_level
+				// to the renderer every frame when night_shift is off, so
+				// every captured frame is deterministically "night".
+				if(  const char *q12_nl = getenv("Q12_NIGHT")  ) {
+					env_t::night_shift = false;
+					env_t::daynight_level = (sint8)atoi(q12_nl);
+					fprintf(stderr, "Q12: forced daynight level %d\n", (int)env_t::daynight_level);
+					fflush(stderr);
+				}
 				// stress cycles first: walk the whole ladder repeatedly so the
 				// per-level caches fill, refill and (under pressure) flush
 				for(  int cyc = 1;  cyc < q12_cycles;  cyc++  ) {
