@@ -24,6 +24,7 @@
 #include "simware.h"
 #include "display/simview.h"
 #include "gui/simwin.h"
+#include "gui/money_frame.h"
 #include "gui/gui_theme.h"
 #include "gui/messagebox.h"
 #include "simhalt.h"
@@ -1885,6 +1886,35 @@ int simu_main(int argc, char** argv)
 					if(  (i + 1) % 10 == 0  ) { fprintf(stderr, "Q12: redraw %d/%d\n", i + 1, q12_n); fflush(stderr); }
 				}
 				fprintf(stderr, "Q12: redraw run SURVIVED %d frames\n", q12_n);
+				exit(0);
+			}
+		}
+
+		// Q12_UISHOT=1 opens the finance window (colored chart box-buttons,
+		// the draw_stretch_map_blend consumer) and captures N frames.
+		{
+			const char *q12_ui = getenv("Q12_UISHOT");
+			if(  q12_ui  &&  *q12_ui  &&  *q12_ui != '0'  ) {
+				int q12_un = 4;
+				if(  const char *n = getenv("Q12_UI_FRAMES")  ) { q12_un = atoi(n); if(q12_un < 1) q12_un = 1; }
+				create_win( new money_frame_t( welt->get_active_player() ), w_info,
+				            magic_finances_t + welt->get_active_player()->get_player_nr() );
+				welt->set_dirty();
+				intr_refresh_display(true);
+				for(  int f = 0;  f < q12_un;  f++  ) {
+#ifdef Q16A_CAPTURE
+					q16a_capture_arm(f);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+					gpu3_capture_arm(f);
+#endif
+					welt->set_dirty();
+					intr_refresh_display(true);
+					fprintf(stderr, "Q12: uishot frame %d/%d\n", f + 1, q12_un);
+					fflush(stderr);
+				}
+				fprintf(stderr, "Q12: uishot done\n");
+				fflush(stderr);
 				exit(0);
 			}
 		}
