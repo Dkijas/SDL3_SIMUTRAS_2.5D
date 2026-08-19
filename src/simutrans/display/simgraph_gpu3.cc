@@ -5383,7 +5383,9 @@ static void gpu3_draw_base_img_blend(const image_id n, scr_coord_val xp, scr_coo
 	note( CB_draw_base_img_blend );
 	Q26_SCOPE( CB_draw_base_img_blend );
 	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
-		gfx->draw_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+		// same size => standard routine, direct call - same latent recursion as
+		// draw_base_img_alpha: in GUI mode gfx->draw_blend IS this function.
+		gpu3_draw_rezoomed_img_blend( n, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
 	(void)player_nr;
@@ -5395,7 +5397,12 @@ static void gpu3_draw_base_img_alpha(const image_id n, const image_id alphamap, 
 	note( CB_draw_base_img_alpha );
 	Q26_SCOPE( CB_draw_base_img_alpha );
 	if(  g_simgraph_gpu3.tile_raster_width == g_simgraph_gpu3.base_tile_raster_width  ) {
-		gfx->draw_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
+		// same size => use standard routine - called DIRECTLY, as trunk does.
+		// gfx->draw_alpha is the swappable image proc, and in GUI mode
+		// (set_image_procs(false)) that slot holds THIS function: delegating
+		// through it recursed until the stack ran out (0xC00000FD, reproduced
+		// on Vulkan and D3D12 from one query-window click at 1:1 zoom).
+		gpu3_draw_rezoomed_img_alpha( n, alphamap, alpha_flags, xp, yp, player_nr, colour, daynight, dirty  CLIP_NUM_PAR );
 		return;
 	}
 	(void)player_nr; (void)colour;
