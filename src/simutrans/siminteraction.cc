@@ -25,6 +25,25 @@
 #include "display/viewport.h"
 
 
+#include "simdebug.h"
+
+/* ---- Q12 input forensics (research, env-gated, not for merge) ----
+ * SIMUTRANS_Q12_INPUT=1 logs the resolved world position for every cursor
+ * move, tool click and wheel zoom, so one scripted input sequence can be
+ * compared 1:1 across renderers. Costs nothing when the variable is unset.
+ */
+#include <stdlib.h>
+static bool q12_input_on()
+{
+	static int on = -1;
+	if(  on < 0  ) {
+		const char *e = getenv( "SIMUTRANS_Q12_INPUT" );
+		on = (e  &&  *e  &&  *e != '0') ? 1 : 0;
+	}
+	return on == 1;
+}
+
+
 karte_ptr_t interaction_t::world;
 
 void interaction_t::move_view( const event_t &ev )
@@ -62,6 +81,14 @@ void interaction_t::move_cursor( const event_t &ev )
 	tool_t *tool = world->get_tool(world->get_active_player_nr());
 
 	const koord3d pos = viewport->get_new_cursor_position(scr_coord(ev.mouse_pos.x,ev.mouse_pos.y), tool->is_grid_tool());
+
+	if(  q12_input_on()  ) {
+		const scr_size q12_s = gfx->get_screen_size();
+		dbg->message("q12_input", "move screen=%d,%d buttons=%d disp=%dx%d raster=%d tile=%d,%d,%d",
+		             (int)ev.mouse_pos.x, (int)ev.mouse_pos.y, (int)ev.mouse_button_state,
+		             (int)q12_s.w, (int)q12_s.h, gfx->get_tile_raster_width(),
+		             (int)pos.x, (int)pos.y, (int)pos.z);
+	}
 
 	if( pos == koord3d::invalid ) {
 		zeiger->change_pos(pos);
@@ -109,6 +136,9 @@ void interaction_t::move_cursor( const event_t &ev )
 void interaction_t::interactive_event( const event_t &ev )
 {
 	if (IS_KEYDOWN(&ev)) {
+		if(  q12_input_on()  ) {
+			dbg->message("q12_input", "key code=%d mod=%lx", (int)ev.ev_code, (unsigned long)ev.ev_key_mod);
+		}
 		DBG_MESSAGE("interaction_t::interactive_event()", "Key-down event with code %d '%c'", ev.ev_code, (ev.ev_code>=32  &&  ev.ev_code<=126) ? ev.ev_code : '?' );
 
 		switch(ev.ev_code) {
@@ -216,6 +246,12 @@ void interaction_t::interactive_event( const event_t &ev )
 		DBG_MESSAGE("interaction_t::interactive_event(event_t &ev)", "calling a tool");
 
 		koord3d pos = world->get_zeiger()->get_pos();
+		if(  q12_input_on()  ) {
+			dbg->message("q12_input", "click screen=%d,%d tile=%d,%d,%d in_grid=%d",
+			             (int)ev.mouse_pos.x, (int)ev.mouse_pos.y,
+			             (int)pos.x, (int)pos.y, (int)pos.z,
+			             (int)world->is_within_grid_limits(pos.get_2d()));
+		}
 		if(world->is_within_grid_limits(pos.get_2d())) {
 
 			bool suspended = false; // true if execution was suspended, i.e. sent to server
@@ -283,6 +319,15 @@ void interaction_t::interactive_event( const event_t &ev )
 
 			//and move cursor to the new position under the mouse
 			move_cursor(ev);
+
+			if(  q12_input_on()  ) {
+				const scr_coord q12_s2 = viewport->get_screen_coord(cursor_pos, koord(0,0));
+				dbg->message("q12_input", "zoom %s tile=%d,%d,%d anchor_before=%d,%d anchor_after=%d,%d raster=%d",
+				             ev.ev_code==MOUSE_WHEELUP ? "in" : "out",
+				             (int)cursor_pos.x, (int)cursor_pos.y, (int)cursor_pos.z,
+				             (int)s.x, (int)s.y, (int)q12_s2.x, (int)q12_s2.y,
+				             gfx->get_tile_raster_width());
+			}
 
 			world->set_dirty();
 		}
