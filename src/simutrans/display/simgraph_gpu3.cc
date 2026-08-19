@@ -146,7 +146,7 @@
 	GPU3_X(set_screen_actual_width,     IMPLEMENTED) \
 	GPU3_X(get_best_matching_size,      MINIMAL) \
 	GPU3_X(fit_img_to_width,            MINIMAL) \
-	GPU3_X(move_scroll_band,            UNSUPPORTED) \
+	GPU3_X(move_scroll_band,            IMPLEMENTED) \
 	GPU3_X(set_image_procs,             IMPLEMENTED) \
 	GPU3_X(draw_img_aligned,            IMPLEMENTED) \
 	GPU3_X(draw_img_aux,                IMPLEMENTED) \
@@ -157,7 +157,7 @@
 	GPU3_X(draw_base_img_blend,         IMPLEMENTED) \
 	GPU3_X(draw_base_img_alpha,         IMPLEMENTED) \
 	GPU3_X(draw_stretch_map,            IMPLEMENTED) \
-	GPU3_X(draw_stretch_map_blend,      UNSUPPORTED) \
+	GPU3_X(draw_stretch_map_blend,      IMPLEMENTED) \
 	GPU3_X(blend_colors,                IMPLEMENTED) \
 	GPU3_X(tint_rect,                   MINIMAL) \
 	GPU3_X(draw_rect,                   IMPLEMENTED) \
@@ -4296,7 +4296,16 @@ static void gpu3_pop_clip_rect(CLIP_NUM_DEF0)
  * with the frame it first fired on.
  */
 
-static void gpu3_move_scroll_band(scr_coord_val, scr_coord_val, scr_coord_val) { note( CB_move_scroll_band ); }
+static void gpu3_move_scroll_band(scr_coord_val start_y, scr_coord_val x_offset, scr_coord_val h)
+{
+	// CUT-03: the one stub every normal game exercises (each ticker message).
+	// As a no-op the message never accumulated on screen - only the freshly
+	// exposed right strip was ever painted, a flickering 1-2 px sliver.
+	note( CB_move_scroll_band );
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	gpu3_scroll_band( start_y, x_offset, h );
+}
 /*
  * Q18. The three image callbacks a real window reaches are not new rendering:
  * every one of them is arithmetic plus draw_color_img, which Q16b already
@@ -4402,6 +4411,84 @@ static void gpu3_img_stretch_intern(const stretch_map_t &imag, scr_rect area)
 		}
 	}
 }
+/*
+ * The blended variants of the two above - trunk's display_three_blend_row and
+ * display_img_stretch_intern(..., display_three_blend_row, color), duplicated
+ * rather than parameterised so the validated unblended path stays untouched.
+ * The per-piece draw is gpu3_draw_rezoomed_img_blend called DIRECTLY - the
+ * swappable gfx->draw_blend slot can hold a base-img wrapper in GUI mode, and
+ * the base-img recursion fix documents why that indirection is never safe here.
+ */
+static void gpu3_three_blend_row(image_id i1, image_id i2, image_id i3, scr_rect row, FLAGGED_PIXVAL colour)
+{
+	if(  i1 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i1 );
+		gpu3_draw_rezoomed_img_blend( i1, row.x, row.y, 0, colour, false, true  CLIP_NUM_DEFAULT );
+		row.x += w;
+		row.w -= w;
+	}
+	if(  i3 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i3 );
+		gpu3_draw_rezoomed_img_blend( i3, row.get_right() - w, row.y, 0, colour, false, true  CLIP_NUM_DEFAULT );
+		row.w -= w;
+	}
+	if(  i2 != IMG_EMPTY  ) {
+		const scr_coord_val w = gpu3_img_width( i2 );
+		if(  w <= 0  ) { return; }
+		while(  w <= row.w  ) {
+			gpu3_draw_rezoomed_img_blend( i2, row.x, row.y, 0, colour, false, true  CLIP_NUM_DEFAULT );
+			row.x += w;
+			row.w -= w;
+		}
+		if(  row.w > 0  ) {
+			const clip_dimension cl = CLIP0.rect;
+			gpu3_set_clip_rect( cl.x, cl.y, max( 0, min( row.get_right(), cl.xx ) - cl.x ), cl.h  CLIP_NUM_DEFAULT, false );
+			gpu3_draw_rezoomed_img_blend( i2, row.x, row.y, 0, colour, false, true  CLIP_NUM_DEFAULT );
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
+		}
+	}
+}
+
+
+static void gpu3_img_stretch_blend_intern(const stretch_map_t &imag, scr_rect area, FLAGGED_PIXVAL colour)
+{
+	const scr_coord_val h_top    = max( max( gpu3_img_height( imag[0][0] ), gpu3_img_height( imag[1][0] ) ), gpu3_img_height( imag[2][0] ) );
+	const scr_coord_val h_middle = max( max( gpu3_img_height( imag[0][1] ), gpu3_img_height( imag[1][1] ) ), gpu3_img_height( imag[2][1] ) );
+	const scr_coord_val h_bottom = max( max( gpu3_img_height( imag[0][2] ), gpu3_img_height( imag[1][2] ) ), gpu3_img_height( imag[2][2] ) );
+
+	if(  imag[0][1] == IMG_EMPTY  &&  imag[1][1] == IMG_EMPTY  &&  imag[2][1] == IMG_EMPTY  ) {
+		const scr_coord_val h = max( h_top, gpu3_img_height( imag[1][1] ) );
+		area.y += (area.h - h) / 2;
+	}
+	if(  imag[1][0] == IMG_EMPTY  &&  imag[1][1] == IMG_EMPTY  &&  imag[1][2] == IMG_EMPTY  ) {
+		const scr_coord_val w_left = max( max( gpu3_img_width( imag[0][0] ), gpu3_img_width( imag[0][1] ) ), gpu3_img_width( imag[0][2] ) );
+		area.x += (area.w - w_left) / 2;
+	}
+
+	gpu3_three_blend_row( imag[0][0], imag[1][0], imag[2][0], area, colour );
+
+	if(  h_bottom > 0  ) {
+		const scr_rect row( area.x, area.y + area.h - h_bottom, area.w, h_bottom );
+		gpu3_three_blend_row( imag[0][2], imag[1][2], imag[2][2], row, colour );
+	}
+
+	if(  h_middle > 0  ) {
+		scr_rect row( area.x, area.y + h_top, area.w, area.h - h_top - h_bottom );
+		while(  h_middle <= row.h  ) {
+			gpu3_three_blend_row( imag[0][1], imag[1][1], imag[2][1], row, colour );
+			row.y += h_middle;
+			row.h -= h_middle;
+		}
+		if(  row.h > 0  ) {
+			const clip_dimension cl = CLIP0.rect;
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, max( 0, min( row.get_bottom(), cl.yy ) - cl.y )  CLIP_NUM_DEFAULT, false );
+			gpu3_three_blend_row( imag[0][1], imag[1][1], imag[2][1], row, colour );
+			gpu3_set_clip_rect( cl.x, cl.y, cl.w, cl.h  CLIP_NUM_DEFAULT, false );
+		}
+	}
+}
+
+
 /*
  * Q27. No longer a no-op. The reasoning for the delegation, and for forcing
  * daynight, is on the Q27 block near the top of the file.
@@ -5419,7 +5506,7 @@ static void gpu3_draw_stretch_map(const stretch_map_t &imag, scr_rect area)
 	prim_stretch_drawn++;
 }
 
-static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect area, FLAGGED_PIXVAL colour)
+static void gpu3_draw_stretch_map_blend(const stretch_map_t &imag, scr_rect area, FLAGGED_PIXVAL colour)
 {
 	note( CB_draw_stretch_map_blend );
 	if(  q25_census  ) {
@@ -5431,10 +5518,17 @@ static void gpu3_draw_stretch_map_blend(const stretch_map_t &, scr_rect area, FL
 		               | ((uint64)(uint16)area.w << 16)
 		               | ((uint64)(uint16)area.h << 32) );
 	}
-	// The blended variant needs display_three_blend_row, which needs
-	// draw_base_img_blend, which is the blend path Q16b never exercised. It is
-	// UNSUPPORTED and says so rather than falling through to the unblended
-	// version, which would look almost right.
+	// CUT-03: measured EXERCISED (132 calls from one finance window - the
+	// colored chart box-buttons) and visibly wrong as a stub (the color tint
+	// simply missing). The blend path it needs has existed since the zoom
+	// series (gpu3_draw_rezoomed_img_blend); this is trunk's
+	// display_img_stretch_intern(..., display_three_blend_row, color) shape.
+	ensure_frame();
+	if(  !frame_open  ) { return; }
+	if(  prim_off() & PRIM_OFF_STRETCH  ) { return; }
+	prim_stretch_requests++;
+	gpu3_img_stretch_blend_intern( imag, area, colour );
+	prim_stretch_drawn++;
 }
 /*
  * Q17, §19: MINIMAL SUPPORT. The loading screen darkens the whole screen before
