@@ -2060,7 +2060,12 @@ int simu_main(int argc, char** argv)
 				if(  getenv("Q12_STATIC")  ) {
 					env_t::hide_under_cursor = false;
 					env_t::water_animation = 0;
-					fprintf(stderr, "Q12: static scene (hide_under_cursor off, water animation off)\n");
+					// Movers (pedestrians, city cars) advance with wall-clock sync
+					// steps between refreshes; a paused world freezes them so two
+					// runs capture the same game state.
+					welt->set_fast_forward(false);
+					welt->set_pause(true);
+					fprintf(stderr, "Q12: static scene (hide_under_cursor off, water animation off, world paused)\n");
 					fflush(stderr);
 				}
 				// stress cycles first: walk the whole ladder repeatedly so the
