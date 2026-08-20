@@ -3113,11 +3113,66 @@ static void gpu3_fit_img_to_width(const image_id, sint16)
  * counted no-op rather than a lie: the picture is correct, the work is not
  * saved, and the number of calls says how much a dirty-rectangle scheme would
  * have had to track.
+ *
+ * Q40 (CUT-04 research, NOT for merge): the same per-frame CSV the software
+ * renderer writes, so the two sides of the dirty question are diffable.
+ * SIMUTRANS_Q40_DIRTY=<file>; default OFF leaves one predicted-false branch.
  */
-static void gpu3_mark_img_dirty(image_id, scr_coord_val, scr_coord_val) { note( CB_mark_img_dirty ); Q26_SCOPE( CB_mark_img_dirty ); }
-static void gpu3_mark_rect_dirty_wc(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val) { note( CB_mark_rect_dirty_wc ); Q26_SCOPE( CB_mark_rect_dirty_wc ); }
-static void gpu3_mark_rect_dirty_clip(scr_coord_val, scr_coord_val, scr_coord_val, scr_coord_val  CLIP_NUM_DEF) { note( CB_mark_rect_dirty_clip ); Q26_SCOPE( CB_mark_rect_dirty_clip ); q26_note_poly( clip_num ); }
-static void gpu3_mark_screen_dirty() { note( CB_mark_screen_dirty ); }
+static bool q40_live = false;
+static FILE *q40_file = NULL;
+static long q40_frame = 0, q40_wc = 0, q40_clip = 0, q40_img = 0, q40_screen = 0;
+static unsigned long long q40_marked_px = 0;
+
+static void q40_init()
+{
+	static bool done = false;
+	if(  done  ) { return; }
+	done = true;
+	const char *e = getenv( "SIMUTRANS_Q40_DIRTY" );
+	if(  e  &&  *e  ) {
+		q40_file = fopen( e, "w" );
+		if(  q40_file  ) {
+			fprintf( q40_file, "renderer,frame,wc,clip,img,screen,nc,tile,marked_px,dirty_tiles,tile_px,screen_px,simple\n" );
+			q40_live = true;
+		}
+	}
+}
+
+static inline void q40_note_rect(scr_coord_val x1, scr_coord_val y1, scr_coord_val x2, scr_coord_val y2)
+{
+	// clamp to the screen exactly the way simgraph16_mark_rect_dirty_wc does,
+	// so the two renderers count the same request the same way
+	if(  x2 < 0  ||  y2 < 0  ||  x1 >= disp_actual_width  ||  y1 >= disp_height  ) { return; }
+	if(  x1 < 0  ) { x1 = 0; }
+	if(  y1 < 0  ) { y1 = 0; }
+	if(  x2 >= disp_actual_width  ) { x2 = disp_actual_width - 1; }
+	if(  y2 >= disp_height  ) { y2 = disp_height - 1; }
+	q40_marked_px += (unsigned long long)(x2 - x1 + 1) * (unsigned long long)(y2 - y1 + 1);
+}
+
+static void gpu3_mark_img_dirty(image_id id, scr_coord_val xp, scr_coord_val yp) {
+	note( CB_mark_img_dirty ); Q26_SCOPE( CB_mark_img_dirty );
+	if(  q40_live  ) {
+		q40_img++;
+		if(  id < anz_images  ) {
+			q40_note_rect( xp + images[id].x, yp + images[id].y,
+			               xp + images[id].x + images[id].w - 1,
+			               yp + images[id].y + images[id].h - 1 );
+		}
+	}
+}
+static void gpu3_mark_rect_dirty_wc(scr_coord_val x1, scr_coord_val y1, scr_coord_val x2, scr_coord_val y2) {
+	note( CB_mark_rect_dirty_wc ); Q26_SCOPE( CB_mark_rect_dirty_wc );
+	if(  q40_live  ) { q40_wc++; q40_note_rect( x1, y1, x2, y2 ); }
+}
+static void gpu3_mark_rect_dirty_clip(scr_coord_val x1, scr_coord_val y1, scr_coord_val x2, scr_coord_val y2  CLIP_NUM_DEF) {
+	note( CB_mark_rect_dirty_clip ); Q26_SCOPE( CB_mark_rect_dirty_clip ); q26_note_poly( clip_num );
+	if(  q40_live  ) { q40_clip++; q40_note_rect( x1, y1, x2, y2 ); }
+}
+static void gpu3_mark_screen_dirty() {
+	note( CB_mark_screen_dirty );
+	if(  q40_live  ) { q40_screen++; }
+}
 
 
 static scr_size gpu3_get_screen_size()
@@ -3251,6 +3306,20 @@ static void gpu3_flush_framebuffer()
 {
 	note( CB_flush_framebuffer );
 	Q26_SCOPE( CB_flush_framebuffer );
+	// Q40: one CSV line per frame; the GPU renderer ignores every mark, so the
+	// line records what a dirty scheme WOULD have tracked (dirty_tiles/tile_px
+	// have no meaning here and are written as -1).
+	q40_init();
+	if(  q40_live  ) {
+		fprintf( q40_file, "gpu3,%ld,%ld,%ld,%ld,%ld,-1,-1,%llu,-1,-1,%ld,%d\n",
+		         q40_frame, q40_wc, q40_clip, q40_img, q40_screen,
+		         q40_marked_px,
+		         (long)disp_actual_width * (long)disp_height,
+		         env_t::simple_drawing ? 1 : 0 );
+		q40_frame++;
+		q40_wc = q40_clip = q40_img = q40_screen = 0;
+		q40_marked_px = 0;
+	}
 	// Control 40: everything the frame asked for is applied HERE, once, so only
 	// the last generation survives and B/C/D must land on it.
 	if(  q4a2_ctl == Q4A2_CTL_COLLAPSE  &&  tables_dirty  &&  frame_open  &&  gpu3_is_ready()  ) {

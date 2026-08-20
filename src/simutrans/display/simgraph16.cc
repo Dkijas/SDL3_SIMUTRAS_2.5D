@@ -982,12 +982,39 @@ inline void get_xrange_and_step_y(int &xmin, int &xmax  CLIP_NUM_DEF)
  * Simutrans keeps a list of dirty areas, i.e. places that received new graphics
  * and must be copied to the screen after an update
  */
+/* Q40 (CUT-04 research, NOT for merge): per-frame dirty accounting.
+ * SIMUTRANS_Q40_DIRTY=<file> writes one CSV line per flushed frame; unset
+ * (the default) leaves a single predicted-false branch on the mark paths.
+ * The counters are plain longs written from the display worker threads with
+ * the same benign-race contract as tile_dirty itself: research statistics,
+ * not synchronization. */
+static bool q40_live = false;
+static FILE *q40_file = NULL;
+static long q40_frame = 0, q40_wc = 0, q40_clip = 0, q40_img = 0, q40_screen = 0, q40_nc = 0, q40_tile = 0;
+static unsigned long long q40_marked_px = 0;
+
+static void q40_init()
+{
+	static bool done = false;
+	if(  done  ) { return; }
+	done = true;
+	const char *e = getenv( "SIMUTRANS_Q40_DIRTY" );
+	if(  e  &&  *e  ) {
+		q40_file = fopen( e, "w" );
+		if(  q40_file  ) {
+			fprintf( q40_file, "renderer,frame,wc,clip,img,screen,nc,tile,marked_px,dirty_tiles,tile_px,screen_px,simple\n" );
+			q40_live = true;
+		}
+	}
+}
+
 static inline void mark_tile_dirty(const int x, const int y)
 {
 	const int bit = x + y * tile_buffer_per_line;
 #if 0
 	assert(bit / 8 < tile_buffer_length);
 #endif
+	if(  q40_live  ) { q40_tile++; }
 	tile_dirty[bit >> 5] |= 1 << (bit & 31);
 }
 
@@ -1023,6 +1050,17 @@ static void mark_rect_dirty_nc(scr_coord_val x1, scr_coord_val y1, scr_coord_val
 	}
 }
 
+/* Q40: the funnel every rectangular mark passes through, counted with its
+ * PIXEL area before the tile floor, so the number measures what callers asked
+ * for rather than the bitmap granularity. */
+static inline void q40_note_rect(scr_coord_val x1, scr_coord_val y1, scr_coord_val x2, scr_coord_val y2)
+{
+	if(  q40_live  ) {
+		q40_nc++;
+		q40_marked_px += (unsigned long long)(x2 - x1 + 1) * (unsigned long long)(y2 - y1 + 1);
+	}
+}
+
 
 /**
  * Mark tile as dirty, with clipping
@@ -1043,6 +1081,8 @@ static void simgraph16_mark_rect_dirty_wc(scr_coord_val x1, scr_coord_val y1, sc
 		if(  y2 >= disp_height  ) {
 			y2 = disp_height - 1;
 		}
+		if(  q40_live  ) { q40_wc++; }
+		q40_note_rect( x1, y1, x2, y2 );
 		mark_rect_dirty_nc( x1, y1, x2, y2 );
 	}
 }
@@ -1064,6 +1104,8 @@ static void simgraph16_mark_rect_dirty_clip(scr_coord_val x1, scr_coord_val y1, 
 		if(  y2 >= CR.clip_rect.yy  ) {
 			y2 = CR.clip_rect.yy-1;
 		}
+		if(  q40_live  ) { q40_clip++; }
+		q40_note_rect( x1, y1, x2, y2 );
 		mark_rect_dirty_nc( x1, y1, x2, y2 );
 	}
 }
@@ -1075,6 +1117,7 @@ static void simgraph16_mark_rect_dirty_clip(scr_coord_val x1, scr_coord_val y1, 
  */
 static void simgraph16_mark_screen_dirty()
 {
+	if(  q40_live  ) { q40_screen++; }
 	memset( tile_dirty, 0xFFFFFFFF, sizeof(uint32) * tile_buffer_length );
 }
 
@@ -1084,6 +1127,7 @@ static void simgraph16_mark_screen_dirty()
  */
 static void simgraph16_mark_img_dirty(image_id image, scr_coord_val xp, scr_coord_val yp)
 {
+	if(  q40_live  ) { q40_img++; }
 	if(  image < anz_images  ) {
 		simgraph16_mark_rect_dirty_wc(
 			xp + images[image].x,
@@ -5589,6 +5633,26 @@ static void simgraph16_flush_framebuffer()
 	// combine current with last dirty tiles
 	for(  int i = 0;  i < tile_buffer_length;  i++  ) {
 		tile_dirty_old[i] |= tile_dirty[i];
+	}
+
+	// Q40: one CSV line per frame, measured AFTER the merge so the popcount is
+	// exactly the coverage the copy walk below will consume.
+	q40_init();
+	if(  q40_live  ) {
+		long dirty_tiles = 0;
+		for(  int i = 0;  i < tile_buffer_length;  i++  ) {
+			uint32 v = tile_dirty_old[i];
+			while(  v  ) { v &= v - 1; dirty_tiles++; }
+		}
+		fprintf( q40_file, "sw,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%llu,%ld,%ld,%ld,%d\n",
+		         q40_frame, q40_wc, q40_clip, q40_img, q40_screen, q40_nc, q40_tile,
+		         q40_marked_px, dirty_tiles,
+		         dirty_tiles * DIRTY_TILE_SIZE * DIRTY_TILE_SIZE,
+		         (long)disp_width * (long)disp_height,
+		         env_t::simple_drawing ? 1 : 0 );
+		q40_frame++;
+		q40_wc = q40_clip = q40_img = q40_screen = q40_nc = q40_tile = 0;
+		q40_marked_px = 0;
 	}
 
 	const int tile_words_per_line = tile_buffer_per_line >> 5;
