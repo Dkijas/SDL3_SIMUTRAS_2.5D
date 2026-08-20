@@ -53,6 +53,11 @@
  * instead when the function has been inlined, which is fine for a
  * diagnostic counter. Diagnostics only - nothing rendered depends on it.
  */
+#ifdef _WIN32
+// CUT-05 forensics: the clip log wants return addresses without dragging
+// windows.h into a file that never needed it.
+extern "C" unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long FramesToSkip, unsigned long FramesToCapture, void **BackTrace, unsigned long *BackTraceHash);
+#endif
 #ifdef _MSC_VER
 #include <intrin.h>
 #define GPU3_RETURN_ADDRESS() _ReturnAddress()
@@ -4345,6 +4350,34 @@ static void gpu3_set_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val w
 	}
 	CLIP.rect.w = max( 0, CLIP.rect.xx - CLIP.rect.x );
 	CLIP.rect.h = max( 0, CLIP.rect.yy - CLIP.rect.y );
+#ifdef MULTI_THREAD
+	// CUT-05 forensics: every write to clip slot 0 (worker 0 AND the owner's
+	// CLIP_NUM_DEFAULT share it), with caller identity, in call order.
+	{
+		static FILE *cl_log = NULL;
+		static bool  cl_checked = false;
+		static SDL_Mutex *cl_mx = NULL;
+		if(  !cl_checked  ) {
+			cl_checked = true;
+			if(  const char *f = getenv( "SIMUTRANS_Q4B_CLIPLOG" )  ) {
+				cl_log = fopen( f, "w" );
+				cl_mx = SDL_CreateMutex();
+			}
+		}
+		if(  cl_log  &&  gpu3_clip_slot( clip_num ) == 0  ) {
+			void *bt[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+			const unsigned short nbt = RtlCaptureStackBackTrace( 1, 6, bt, NULL );
+			SDL_LockMutex( cl_mx );
+			fprintf( cl_log, "slot0 owner=%d tid=%p clip_num=%d rect=%d,%d-%d,%d fit=%d bt=",
+			         gpu3_is_owner() ? 1 : 0, (void *)(uintptr_t)SDL_GetCurrentThreadID(),
+			         (int)clip_num, (int)CLIP.rect.x, (int)CLIP.rect.y,
+			         (int)CLIP.rect.xx, (int)CLIP.rect.yy, fit ? 1 : 0 );
+			for(  int bi = 0;  bi < (int)nbt;  bi++  ) { fprintf( cl_log, "%p;", bt[bi] ); }
+			fprintf( cl_log, "\n" );
+			SDL_UnlockMutex( cl_mx );
+		}
+	}
+#endif
 }
 
 static clip_dimension gpu3_get_clip_rect(CLIP_NUM_DEF0)
@@ -4386,8 +4419,21 @@ static void gpu3_push_clip_rect(scr_coord_val x, scr_coord_val y, scr_coord_val 
 	// scheduler that captures the clip at record time that is the failure nobody
 	// would look for here - it looks like a drawing bug three functions away.
 	if(  gpu3_control() == GPU3_CTL_U_PUSH_NO_APPLY  ) { return; }
-	// fit = FALSE. trunk REPLACES the clip rectangle here; it does not intersect.
-	gpu3_set_clip_rect( x, y, w, h  CLIP_NUM_DEFAULT, false );
+	/*
+	 * fit = FALSE. trunk REPLACES the clip rectangle here; it does not intersect.
+	 *
+	 * CUT-05 R1b root cause: this line passed CLIP_NUM_DEFAULT, dropping the
+	 * caller's clip_num. planquadrat_t::display_obj pushes a narrowed clip from
+	 * EVERY display worker (simplan.cc: "clip everything at the next tile
+	 * above"), so the narrowed rectangle landed in slot 0 - worker 0's live
+	 * slot - while the pushing worker itself kept drawing with its old rect.
+	 * Two defects in one token: worker 0's band was clipped by other bands'
+	 * push rectangles (scheduler-timing dependent, the run-to-run frame
+	 * differences on the Yoshi ladder), and the pushing worker never got the
+	 * narrowing it asked for. The swap save above and the pop already use the
+	 * caller's slot; only this write went to the wrong one.
+	 */
+	gpu3_set_clip_rect( x, y, w, h  CLIP_NUM_PAR, false );
 }
 
 static void gpu3_swap_clip_rect(CLIP_NUM_DEF0)
