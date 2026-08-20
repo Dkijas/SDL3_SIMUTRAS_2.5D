@@ -3475,6 +3475,13 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 	(void)dirty;
 	note( CB_draw_color_img );
 	Q26_SCOPE( CB_draw_color_img );
+	// CUT-05 profiler: the producer-side cost above gpu3_draw_sprite (decode,
+	// zoom, bind, clip) is only visible from here - measured on every exit.
+	struct pf_t {
+		Uint64 t0; bool on;
+		pf_t() : t0(0), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+		~pf_t() { if(  on  ) { gpu3_prof_note( GPU3_PF_ADAPTER, SDL_GetTicksNS() - t0 ); } }
+	} pf_scope;
 	// Control 46: a runtime palette setter called from a worker. 4A measured zero
 	// of these in 3 192 transitions; this is what one would look like, and the
 	// owner check has to be what stops it rather than luck.
@@ -3532,6 +3539,12 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 	const uint32 key = ((uint32)n << 4) | zl_eff;
 
 	if(  !gpu3_sprite_resident( key )  ) {
+		// CUT-05 profiler: the decode branch, timed apart from the adapter total.
+		struct pfd_t {
+			Uint64 t0; bool on;
+			pfd_t() : t0(0), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+			~pfd_t() { if(  on  ) { gpu3_prof_note( GPU3_PF_DECODE, SDL_GetTicksNS() - t0 ); } }
+		} pfd_scope;
 		/*
 		 * D3 §13. `decode_scratch` hands out ONE global buffer. Trunk protects
 		 * the equivalent - `recode_img` and `rezoom_img` - with mutexes; this has

@@ -644,6 +644,7 @@ static long q4b_swaps_done = 0;
  */
 static FILE *q4b_prog = NULL;
 static FILE *q4b_bc   = NULL;    ///< rewritten per chunk: where it died
+static FILE *q4b_ord  = NULL;    ///< CUT-05 §12: the merged chunk order per replay
 static long  q4b_frame_no = 0;
 
 /// §14: the owner sealing a chunk a worker still has open. If this is ever
@@ -696,6 +697,57 @@ static int q4b_slot()
 	SDL_AddAtomicInt( &q4b_n_tid, -1 );
 	return MAX_THREADS - 1;
 }
+
+
+/*
+ * CUT-05 research profiler (GPU3_PROF=<csv>). Producer stages land in per-slot
+ * cache-aligned accumulators - the same isolation rule as q4b_stage_t, because
+ * twelve producers bumping one line would be the profiler measuring itself.
+ * Owner stages are plain statics; only the window thread touches them.
+ */
+bool gpu3_prof_on = false;
+static FILE *g_prof = NULL;
+MSVC_ALIGN(64) struct gpu3_prof_slot_t {
+	Uint64 ns[GPU3_PF_STAGES];
+	Sint64 calls[GPU3_PF_STAGES];
+} GCC_ALIGN(64);
+static gpu3_prof_slot_t g_prof_slot[Q4B_SLOTS];
+
+void gpu3_prof_note(int stage, uint64 ns)
+{
+	gpu3_prof_slot_t *p = &g_prof_slot[q4b_slot()];
+	p->ns[stage] += (Uint64)ns;
+	p->calls[stage]++;
+}
+
+/// Scope helper: measured on every exit path, so functions with early returns
+/// report the truth about the failures too.
+struct gpu3_prof_scope_t {
+	Uint64 t0;
+	int    st;
+	bool   on;
+	gpu3_prof_scope_t(int s) : t0(0), st(s), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+	~gpu3_prof_scope_t() { if(  on  ) { gpu3_prof_note( st, SDL_GetTicksNS() - t0 ); } }
+};
+
+/// Owner-side per-frame accumulators, nanoseconds.
+enum gpu3_prof_owner_t {
+	GPU3_PFO_REPLAY = 0,   ///< q4b_replay_all, whole
+	GPU3_PFO_SCHED,        ///< gpu3_cl_flush: dependency scheduling
+	GPU3_PFO_VBUILD,       ///< executor: vertex building
+	GPU3_PFO_SNAP,         ///< executor: snapshot copy passes
+	GPU3_PFO_EMIT,         ///< executor: pass open/bind/draw recording
+	GPU3_PFO_N
+};
+static Uint64 g_pf_owner[GPU3_PFO_N];
+
+struct gpu3_prof_owner_scope_t {
+	Uint64 t0;
+	int    st;
+	bool   on;
+	gpu3_prof_owner_scope_t(int s) : t0(0), st(s), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+	~gpu3_prof_owner_scope_t() { if(  on  ) { g_pf_owner[st] += SDL_GetTicksNS() - t0; } }
+};
 
 
 /// Opens a chunk and takes its place in the global order. This is the ONLY
@@ -756,6 +808,7 @@ static bool q4b_stage_record(int kind, int group, int flags,
                              const void *payload, size_t payload_bytes)
 {
 	q4b_inflight_guard_t inflight;   // §14: measured on every exit path, including the failures
+	gpu3_prof_scope_t prof( GPU3_PF_STAGE );
 	const int slot = q4b_slot();
 	q4b_stage_t *st = &q4b_stage[slot];
 
@@ -2196,6 +2249,21 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		}
 	}
 
+	if(  !g_prof  ) {
+		// CUT-05 research profiler: one CSV row per frame. Default OFF.
+		if(  const char *pf = SDL_getenv( "GPU3_PROF" )  ) {
+			g_prof = fopen( pf, "w" );
+			if(  g_prof  ) {
+				gpu3_prof_on = true;
+				fprintf( g_prof, "frame,sprites,adapter_calls,draw_calls,stage_calls,decode_calls,bind_calls,records,chunks,seals,reseals,"
+				                 "cl_cmds,dep_checks,box_rejects,joins,runs_closed,passes,draws,snaps,copy_passes,"
+				                 "adapter_us,draw_us,stage_us,decode_us,bind_us,replay_us,sched_us,vbuild_us,snap_us,emit_us,"
+				                 "acquire_us,submit_us,record_us,frame_us\n" );
+				dbg->message( "gpu3_prof", "command-pipeline profiler ON -> %s", pf );
+			}
+		}
+	}
+
 	{
 		const char *c = SDL_getenv( "SIMUTRANS_GPU3_CONTROL" );
 		g_control = (gpu3_control_t)(c ? SDL_atoi( c ) : 0);
@@ -2434,6 +2502,16 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		if(  !q4b_bc  ) { dbg->error( "q4b", "cannot write breadcrumb file %s", bf ); }
 	}
 	if(  SDL_getenv( "SIMUTRANS_Q26_4B_OVL" )  ) { q4b_ovl_on = 1; }
+	// CUT-05 §12: the merged chunk order, one line per chunk per replay, with
+	// the chunk's record bounds - the evidence "WHICH commands reorder" needs.
+	if(  const char *of = SDL_getenv( "SIMUTRANS_Q4B_ORDER" )  ) {
+		q4b_ord = fopen( of, "w" );
+		if(  q4b_ord  ) {
+			fprintf( q4b_ord, "frame,replay,pos,slot,chunk_id,open_seq,cut,first,count,"
+			                  "bx0,by0,bx1,by1,n_sprite,n_solid,n_text,n_tint,n_reads\n" );
+		}
+		else { dbg->error( "q4b", "cannot write order trace %s", of ); }
+	}
 	if(  !q5_meta  ) { q5_meta = SDL_CreateMutex(); }
 	if(  const char *q5c = SDL_getenv( "SIMUTRANS_Q26_Q5_CTL" )  ) {
 		if(       SDL_strcmp( q5c, "worker_upload" ) == 0  ) { q5_ctl = Q5_CTL_WORKER_UPLOAD; }
@@ -3624,6 +3702,7 @@ bool gpu3_bind_sprite(uint32 key, int player, int night, int blend, int w, int h
 
 bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, int h, int rows, const PIXVAL *idx)
 {
+	gpu3_prof_scope_t prof( GPU3_PF_BIND );
 	if(  !g_dev  ) { return false; }
 	q5_note( Q5_BIND_SPRITE );
 
@@ -4081,6 +4160,7 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p);
 
 bool gpu3_draw_sprite(const gpu3_draw_params_t *p)
 {
+	gpu3_prof_scope_t prof( GPU3_PF_DRAW );
 	q26_owner_check( Q26_OP_DRAW, "gpu3_draw_sprite" );
 	if(  !g_in_frame  ) { return false; }
 	if(  g_cur_sprite < 0  ) { fail( "draw with no sprite bound" ); return false; }
@@ -6351,6 +6431,7 @@ static void q4b_replay_all()
 	// and drain, which comes back here. Once is enough.
 	if(  q4b_replaying  ) { q4b_reentry_blocked++; return; }
 	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
+	gpu3_prof_owner_scope_t prof( GPU3_PFO_REPLAY );
 
 	/*
 	 * §19/§21. Everything the workers asked for becomes real HERE, before the
@@ -6488,6 +6569,27 @@ static void q4b_replay_all()
 		last_seq = ch->open_seq;
 
 		last_chunk_id = ch->id; last_slot = (Sint32)slot; last_open_seq = ch->open_seq;
+		if(  q4b_ord  ) {
+			// CUT-05 §12. One walk over the chunk's records, only when tracing.
+			Sint32 bx0 = INT32_MAX, by0 = INT32_MAX, bx1 = INT32_MIN, by1 = INT32_MIN;
+			long nk[4] = { 0, 0, 0, 0 };
+			long nreads = 0;
+			for(  int k = 0;  k < ch->count;  k++  ) {
+				const q4b_rec_t *r = &q4b_stage[slot].rec[ch->first + k];
+				if(  r->x0 < bx0  ) { bx0 = r->x0; }
+				if(  r->y0 < by0  ) { by0 = r->y0; }
+				if(  r->x1 > bx1  ) { bx1 = r->x1; }
+				if(  r->y1 > by1  ) { by1 = r->y1; }
+				if(  r->kind < 4  ) { nk[r->kind]++; }
+				if(  r->flags & GPU3_CF_READS  ) { nreads++; }
+			}
+			fprintf( q4b_ord, "%ld,%ld,%d,%d,%d,%llu,%d,%d,%d,%d,%d,%d,%d,%ld,%ld,%ld,%ld,%ld\n",
+			         q4b_frame_no, q4b_replays, i, slot, (int)ch->id,
+			         (unsigned long long)ch->open_seq, (int)ch->cut_reason,
+			         (int)ch->first, (int)ch->count,
+			         (int)bx0, (int)by0, (int)bx1, (int)by1,
+			         nk[Q4B_SPRITE], nk[Q4B_SOLID], nk[Q4B_TEXT], nk[Q4B_TINT], nreads );
+		}
 		if(  q4b_bc  ) {
 			// §49. Rewritten in place, so what survives a sudden death is where
 			// it was, not a log that never got flushed.
@@ -6650,7 +6752,11 @@ void gpu3_execute_pending_at(int cut, const char *site)
 
 	const Uint64 ts0 = SDL_GetTicksNS();
 	gpu3_cl_flush( cut );
-	t_add( &t_cl_sched, SDL_GetTicksNS() - ts0 );
+	{
+		const Uint64 dt = SDL_GetTicksNS() - ts0;
+		t_add( &t_cl_sched, dt );
+		if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_SCHED] += dt; }
+	}
 
 	if(  g_n_sched == 0  ) {
 		g_n_sbatch = 0; g_n_tbatch = 0; g_n_batch = 0; g_n_tints = 0; g_spay_n = 0;
@@ -6724,7 +6830,11 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			}
 		}
 	}
-	t_add( &t_cl_exec, SDL_GetTicksNS() - tb0 );
+	{
+		const Uint64 dt = SDL_GetTicksNS() - tb0;
+		t_add( &t_cl_exec, dt );
+		if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_VBUILD] += dt; }
+	}
 
 	// --- one copy pass per kind that has anything, BEFORE any render pass --
 	q21_pass_yield();
@@ -6747,6 +6857,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 	}
 
 	// --- the runs, in order ----------------------------------------------
+	gpu3_prof_owner_scope_t prof_emit( GPU3_PFO_EMIT );
 	const Sint32 vcfg[4] = { g_tw, g_th, 0, 0 };
 
 	for(  int i = 0;  i < g_n_sched;  i++  ) {
@@ -6760,7 +6871,11 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			q21_snap_rect( i, &sx0, &sy0, &sx1, &sy1 );
 			const Uint64 tc0 = SDL_GetTicksNS();
 			if(  g_control != GPU3_CTL_X_NO_BG  &&  !copy_background( sx0, sy0, sx1 - sx0, sy1 - sy0 )  ) { continue; }
-			t_add( &t_cl_snap, SDL_GetTicksNS() - tc0 );
+			{
+				const Uint64 dt = SDL_GetTicksNS() - tc0;
+				t_add( &t_cl_snap, dt );
+				if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_SNAP] += dt; }
+			}
 			g_snap_valid = true;
 			// Control 21: tell the shader the snapshot starts one pixel from where
 			// it does. Everything that blends then samples its neighbour.
@@ -7907,6 +8022,80 @@ bool gpu3_end_frame()
 	const double us = (double)(SDL_GetTicksNS() - t0) / 1000.0;
 	g_stats.t_submit_us += us;
 	if(  g_stats.frames == 1  ) { g_stats.t_first_frame_us = (double)whole / 1000.0; }
+
+	if(  g_prof  ) {
+		/*
+		 * CUT-05 profiler row. The producers are parked at the game's display
+		 * barrier when the owner is in here, so reading and resetting their slot
+		 * accumulators without synchronisation reports whole frames - the same
+		 * assumption the replay itself already makes about the arenas.
+		 * emit_us CONTAINS snap_us (the copy passes happen inside the run loop).
+		 */
+		static long p_sb_logical, p_records, p_chunks, p_seals, p_reseals;
+		static long p_cl_cmds, p_dep_checks, p_box_rejects, p_joins, p_runs_closed;
+		static long p_passes, p_draws, p_snaps, p_copy;
+		Uint64 a_ns[GPU3_PF_STAGES];
+		Sint64 a_calls[GPU3_PF_STAGES];
+		memset( a_ns, 0, sizeof(a_ns) );
+		memset( a_calls, 0, sizeof(a_calls) );
+		for(  int i = 0;  i < Q4B_SLOTS;  i++  ) {
+			for(  int s = 0;  s < GPU3_PF_STAGES;  s++  ) {
+				a_ns[s]    += g_prof_slot[i].ns[s];
+				a_calls[s] += g_prof_slot[i].calls[s];
+				g_prof_slot[i].ns[s] = 0;
+				g_prof_slot[i].calls[s] = 0;
+			}
+		}
+		const gpu3_cl_stats_t *cl = gpu3_cl_stats();
+		const long records = (long)SDL_GetAtomicInt( &q4b_records_staged_a );
+		const long chunks  = (long)SDL_GetAtomicInt( &q4b_chunks_opened_a );
+		const long seals   = (long)SDL_GetAtomicInt( &q4b_capacity_seals_a );
+		fprintf( g_prof, "%ld,%ld,%lld,%lld,%lld,%lld,%lld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,"
+		                 "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+		         g_stats.frames,
+		         g_stats.sb_logical - p_sb_logical,
+		         (long long)a_calls[GPU3_PF_ADAPTER],
+		         (long long)a_calls[GPU3_PF_DRAW],
+		         (long long)a_calls[GPU3_PF_STAGE],
+		         (long long)a_calls[GPU3_PF_DECODE],
+		         (long long)a_calls[GPU3_PF_BIND],
+		         records - p_records,
+		         chunks - p_chunks,
+		         seals - p_seals,
+		         q4b_owner_reseals - p_reseals,
+		         cl->commands - p_cl_cmds,
+		         cl->dep_checks - p_dep_checks,
+		         cl->dep_box_rejects - p_box_rejects,
+		         cl->joins - p_joins,
+		         cl->runs_closed - p_runs_closed,
+		         g_stats.render_passes - p_passes,
+		         g_stats.draws - p_draws,
+		         g_stats.u_snap_created - p_snaps,
+		         g_stats.copy_passes - p_copy,
+		         (double)a_ns[GPU3_PF_ADAPTER] / 1000.0,
+		         (double)a_ns[GPU3_PF_DRAW] / 1000.0,
+		         (double)a_ns[GPU3_PF_STAGE] / 1000.0,
+		         (double)a_ns[GPU3_PF_DECODE] / 1000.0,
+		         (double)a_ns[GPU3_PF_BIND] / 1000.0,
+		         (double)g_pf_owner[GPU3_PFO_REPLAY] / 1000.0,
+		         (double)g_pf_owner[GPU3_PFO_SCHED] / 1000.0,
+		         (double)g_pf_owner[GPU3_PFO_VBUILD] / 1000.0,
+		         (double)g_pf_owner[GPU3_PFO_SNAP] / 1000.0,
+		         (double)g_pf_owner[GPU3_PFO_EMIT] / 1000.0,
+		         (double)g_frame_wait_ns / 1000.0,
+		         (double)(ts1 - ts0) / 1000.0,
+		         (double)(t0 - g_frame_t0) / 1000.0,
+		         (double)whole / 1000.0 );
+		fflush( g_prof );
+		p_sb_logical = g_stats.sb_logical;  p_records = records;  p_chunks = chunks;
+		p_seals = seals;                    p_reseals = q4b_owner_reseals;
+		p_cl_cmds = cl->commands;           p_dep_checks = cl->dep_checks;
+		p_box_rejects = cl->dep_box_rejects; p_joins = cl->joins;
+		p_runs_closed = cl->runs_closed;
+		p_passes = g_stats.render_passes;   p_draws = g_stats.draws;
+		p_snaps = g_stats.u_snap_created;   p_copy = g_stats.copy_passes;
+		memset( g_pf_owner, 0, sizeof(g_pf_owner) );
+	}
 	return ok;
 }
 

@@ -810,4 +810,22 @@ void gpu3_set_benchmark(bool on);
 gpu3_control_t gpu3_control();
 
 
+/*
+ * CUT-05 research profiler. GPU3_PROF=<csv file> enables one per-frame CSV row
+ * with the command-pipeline cost split by stage; default OFF, and when off the
+ * instrumented scopes cost one predicted branch each. The producer-side stages
+ * are accumulated per producer slot (no shared mutation on the hot path); the
+ * owner-side stages are plain frame accumulators.
+ */
+enum gpu3_prof_stage_t {
+	GPU3_PF_ADAPTER = 0,   ///< simgraph_gpu3 draw entry: decode/zoom/bind + everything below
+	GPU3_PF_DRAW,          ///< gpu3_draw_sprite: item build + staging below
+	GPU3_PF_STAGE,         ///< q4b_stage_record: chunk management + the record write
+	GPU3_PF_DECODE,        ///< inside ADAPTER: RLE decode / zoomed rebuild on a cache miss
+	GPU3_PF_BIND,          ///< inside ADAPTER: gpu3_bind_sprite (cache lookup + atlas request)
+	GPU3_PF_STAGES
+};
+extern bool gpu3_prof_on;
+void gpu3_prof_note(int stage, uint64 ns);
+
 #endif
