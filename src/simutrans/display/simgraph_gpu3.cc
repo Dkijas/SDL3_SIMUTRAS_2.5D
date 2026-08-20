@@ -5391,7 +5391,11 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 	                   : (((uint32)n << 4) | zl_eff);
 	const int rows = (flags != 0) ? 2 * h : h;
 
-	if(  getenv("SIMUTRANS_Q31_DUMPPAIR")  ) {
+	// CUT-06 audit: read once - this runs per alpha draw and msvcrt's getenv
+	// serialises on the CRT lock (the exact class CUT-05 removed from the
+	// main sprite path).
+	static const bool q31_dumppair_on = getenv("SIMUTRANS_Q31_DUMPPAIR") != NULL;
+	if(  q31_dumppair_on  ) {
 		static int q31_rc = 0;
 		if(  q31_rc < 12  ) {
 			q31_rc++;
@@ -5415,7 +5419,7 @@ static void gpu3_draw_rezoomed_img_alpha_at(const image_id n, const image_id alp
 		}
 		if(  !ok  ) { decode_failures++; return; }
 		// Q31: dump the pair exactly as uploaded, once.
-		if(  getenv("SIMUTRANS_Q31_DUMPPAIR")  ) {
+		if(  q31_dumppair_on  ) {
 			static int q31_dp = 0;
 			if(  !q31_dp  ) {
 				q31_dp = 1;

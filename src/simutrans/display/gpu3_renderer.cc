@@ -707,6 +707,16 @@ static FILE *q4b_prog = NULL;
 static FILE *q4b_bc   = NULL;    ///< rewritten per chunk: where it died
 static FILE *q4b_ord  = NULL;    ///< CUT-05 §12: the merged chunk order per replay
 static FILE *q4b_rec_dump = NULL; ///< CUT-05 §12b: per-record dump, leftmost strip only
+/// CUT-06 §10: the recdump filter box (x0,y0,x1,y1). The default reproduces
+/// CUT-05's hardcoded "x0 < 120" leftmost-strip filter.
+static Sint32 q4b_recbox[4] = { -32768, -32768, 120, 32767 };
+/// CUT-06 §10: frame window for the recdump (min,max inclusive). The capture
+/// frame is stable across runs, so a two-frame window catches it whole.
+static long q4b_recframe[2] = { 0, 0x7FFFFFFFL };
+/// CUT-06 §10: every draw sprite_batch_add rejects because its CPU-side clip
+/// intersection came out empty - the silent `return true` the residual hunt
+/// needs to see. Default OFF (file only opens when the env names it).
+static FILE *q6_cliprej = NULL;
 static long  q4b_frame_no = 0;
 
 /// §14: the owner sealing a chunk a worker still has open. If this is ever
@@ -2568,6 +2578,25 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	if(  SDL_getenv( "SIMUTRANS_Q26_4B_OVL" )  ) { q4b_ovl_on = 1; }
 	// CUT-05 §12b: per-record dump of the chunks that stay inside the leftmost
 	// screen strip, to name the records one run stages and the other does not.
+	if(  const char *rb = SDL_getenv( "SIMUTRANS_Q4B_RECBOX" )  ) {
+		int b[4];
+		if(  sscanf( rb, "%d,%d,%d,%d", &b[0], &b[1], &b[2], &b[3] ) == 4  ) {
+			q4b_recbox[0] = b[0]; q4b_recbox[1] = b[1];
+			q4b_recbox[2] = b[2]; q4b_recbox[3] = b[3];
+		}
+	}
+	if(  const char *rw = SDL_getenv( "SIMUTRANS_Q4B_RECFRAME" )  ) {
+		long f0, f1;
+		if(  sscanf( rw, "%ld,%ld", &f0, &f1 ) == 2  ) {
+			q4b_recframe[0] = f0; q4b_recframe[1] = f1;
+		}
+	}
+	if(  const char *cj = SDL_getenv( "SIMUTRANS_Q6_CLIPREJ" )  ) {
+		q6_cliprej = fopen( cj, "w" );
+		if(  q6_cliprej  ) {
+			fprintf( q6_cliprej, "frame,slot,entry,org_x,org_y,w,h,clip_x0,clip_y0,clip_x1,clip_y1\n" );
+		}
+	}
 	if(  const char *rf = SDL_getenv( "SIMUTRANS_Q4B_RECDUMP" )  ) {
 		q4b_rec_dump = fopen( rf, "w" );
 		if(  q4b_rec_dump  ) {
@@ -4672,7 +4701,18 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 		x1 = min( min( p->clip_x1, p->org_x + p->sprite_w ), g_tw );
 		y1 = min( min( p->clip_y1, p->org_y + p->sprite_h ), g_th );
 	}
-	if(  x1 <= x0  ||  y1 <= y0  ) { return true; }
+	if(  x1 <= x0  ||  y1 <= y0  ) {
+		// CUT-06 §10: this is the only silent way a called draw leaves no
+		// record behind. One fprintf call per reject keeps the line atomic on
+		// the CRT's stream lock; the file only exists when the env asks.
+		if(  q6_cliprej  ) {
+			fprintf( q6_cliprej, "%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+			         q4b_frame_no, q4b_slot(), q5_cur_sprite(),
+			         (int)p->org_x, (int)p->org_y, (int)p->sprite_w, (int)p->sprite_h,
+			         (int)p->clip_x0, (int)p->clip_y0, (int)p->clip_x1, (int)p->clip_y1 );
+		}
+		return true;
+	}
 
 	/*
 	 * Does this sprite have to read what is under it?
@@ -6644,12 +6684,14 @@ static void q4b_replay_all()
 		last_seq = ch->open_seq;
 
 		last_chunk_id = ch->id; last_slot = (Sint32)slot; last_open_seq = ch->open_seq;
-		if(  q4b_rec_dump  ) {
-			// Every record TOUCHING the leftmost strip (x0 < 120), whatever chunk
-			// carries it - the per-chunk filter hid mis-binned records.
+		if(  q4b_rec_dump  &&  q4b_frame_no >= q4b_recframe[0]  &&  q4b_frame_no <= q4b_recframe[1]  ) {
+			// Every record TOUCHING the filter box (default: the leftmost strip,
+			// x0 < 120), whatever chunk carries it - the per-chunk filter hid
+			// mis-binned records.
 			for(  int k = 0;  k < ch->count;  k++  ) {
 				const q4b_rec_t *r = &q4b_stage[slot].rec[ch->first + k];
-				if(  r->x0 >= 120  ) { continue; }
+				if(  r->x0 >= q4b_recbox[2]  ||  r->x1 <= q4b_recbox[0]
+				     ||  r->y0 >= q4b_recbox[3]  ||  r->y1 <= q4b_recbox[1]  ) { continue; }
 				int ax = -1, ay = -1, ow = -1, oh = -1;
 				if(  r->kind == Q4B_SPRITE  ) {
 					ax = r->p.sprite.ax; ay = r->p.sprite.ay;
