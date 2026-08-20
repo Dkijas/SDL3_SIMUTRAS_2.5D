@@ -3503,6 +3503,14 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 	}
 	if(  prim_off() & PRIM_OFF_SPRITE  ) { return; }
 	if(  n >= anz_images  ) { return; }
+	// CUT-05 profiler: the entry bookkeeping (note/Q26 scope/geometry) up to
+	// the residency check - the unattributed remainder hunt.
+	struct pfh_t {
+		Uint64 t0; bool on;
+		pfh_t() : t0(0), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+		void close() { if(  on  ) { gpu3_prof_note( GPU3_PF_HEAD, SDL_GetTicksNS() - t0 ); on = false; } }
+		~pfh_t() { close(); }
+	} pfh_scope;
 	sprites_requested++;
 
 	const gimd *im = &images[n];
@@ -3542,6 +3550,7 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 	uint32 zl_eff = zoomed ? zl : (uint32)ZOOM_NEUTRAL;
 	if(  zoomed  &&  gpu3_zoom_ctl() == ZOOMCTL_WRONGKEY  ) { zl_eff ^= 1u; }
 	const uint32 key = ((uint32)n << 4) | zl_eff;
+	pfh_scope.close();
 
 	if(  !gpu3_sprite_resident( key )  ) {
 		// CUT-05 profiler: the decode branch, timed apart from the adapter total.
@@ -3632,15 +3641,30 @@ static void gpu3_draw_color_img_at(const image_id n, scr_coord_val xp, scr_coord
 		clip_rejects++;
 	}
 
-	// VALIDATION probe: name every draw that lands in the diff rectangle
-	if(  getenv( "SIMUTRANS_ZOOM_PROBE" )  &&  zl == (uint32)atoi( getenv( "SIMUTRANS_ZOOM_PROBE" ) )  ) {
+	/*
+	 * VALIDATION probe: name every draw that lands in the diff rectangle.
+	 * CUT-05 PERF: the getenv used to run PER SPRITE on the full draw path -
+	 * and msvcrt's getenv serialises on a CRT lock, so twelve workers calling
+	 * it 70k+ times a frame turned a diagnostic that was "off" into the
+	 * dominant per-sprite cost. Read once.
+	 */
+	static const char *zoom_probe_env = getenv( "SIMUTRANS_ZOOM_PROBE" );
+	static const uint32 zoom_probe_zl = zoom_probe_env ? (uint32)atoi( zoom_probe_env ) : 0xFFFFFFFFu;
+	if(  zoom_probe_env  &&  zl == zoom_probe_zl  ) {
 		if(  x < 1024  &&  x + w > 560  &&  y < 220  &&  y + h > 32  ) {
 			dbg->message( "zoomprobe", "img=%u flags=%u base=%dx%d@%d,%d zoomed=%dx%d@%d,%d key=%08x player=%d",
 			              (unsigned)n, (unsigned)im->flags, im->base_w, im->base_h, im->base_x, im->base_y,
 			              (int)w, (int)h, (int)x, (int)y, key, (int)player_nr );
 		}
 	}
-	q31_note_sprite( "color_img", p, n, im, xp, yp, Q28_SLOT() );
+	{
+		struct pfq_t {
+			Uint64 t0; bool on;
+			pfq_t() : t0(0), on(gpu3_prof_on) { if(  on  ) { t0 = SDL_GetTicksNS(); } }
+			~pfq_t() { if(  on  ) { gpu3_prof_note( GPU3_PF_Q31, SDL_GetTicksNS() - t0 ); } }
+		} pfq_scope;
+		q31_note_sprite( "color_img", p, n, im, xp, yp, Q28_SLOT() );
+	}
 
 	if(  gpu3_draw_sprite( &p )  ) {
 		sprites_drawn++;

@@ -126,6 +126,67 @@ static int  g_n_sprites = 0;
 static int  g_cur_sprite = -1;
 static Uint32 g_player_off[MAX_PLAYER_COUNT];
 
+/*
+ * CUT-05 PERF: O(1) key -> entry index for the sprite table.
+ *
+ * The profiler measured the two linear scans of g_sprites - the unlocked one
+ * in gpu3_sprite_resident (once per adapter call) and the one under q5_meta
+ * in gpu3_bind_sprite_ex - as the dominant CPU cost of a zoomed-out frame:
+ * ~1.4 SECONDS of thread time per ~190ms Yoshi L9 frame across 12 producers,
+ * growing with the resident count (0.5us -> 5.6us per bind, L5 -> L9).
+ *
+ * Open addressing, power-of-two, load <= 50% (GPU3_MAX_SPRITES entries in
+ * 2x slots). Writers run under q5_meta or on the owner; the lock-free reader
+ * (resident) verifies the key on the entry itself, so a torn read can only
+ * produce a miss - and a miss there always was the benign outcome: the
+ * caller decodes and lands in bind, whose lookup is under the lock. Entries
+ * are never deleted one by one; bulk key changes rebuild.
+ */
+#define Q5_HASH_CAP (GPU3_MAX_SPRITES * 2)
+static Sint32 q5_hash_tab[Q5_HASH_CAP];
+static bool   q5_hash_ready = false;
+
+static inline Uint32 q5_hash_mix(Uint32 k)
+{
+	k ^= k >> 16;  k *= 0x7feb352dU;
+	k ^= k >> 15;  k *= 0x846ca68bU;
+	k ^= k >> 16;
+	return k;
+}
+
+static void q5_hash_reset()
+{
+	for(  int i = 0;  i < Q5_HASH_CAP;  i++  ) { q5_hash_tab[i] = -1; }
+	q5_hash_ready = true;
+}
+
+static void q5_hash_insert(Uint32 key, Sint32 idx)
+{
+	if(  !q5_hash_ready  ) { q5_hash_reset(); }
+	Uint32 h = q5_hash_mix( key ) & (Q5_HASH_CAP - 1);
+	while(  q5_hash_tab[h] >= 0  ) { h = (h + 1) & (Q5_HASH_CAP - 1); }
+	q5_hash_tab[h] = idx;
+}
+
+static Sint32 q5_hash_find(Uint32 key)
+{
+	if(  !q5_hash_ready  ) { return -1; }
+	Uint32 h = q5_hash_mix( key ) & (Q5_HASH_CAP - 1);
+	for(  int probes = 0;  probes < Q5_HASH_CAP;  probes++  ) {
+		const Sint32 idx = q5_hash_tab[h];
+		if(  idx < 0  ) { return -1; }
+		if(  idx < g_n_sprites  &&  g_sprites[idx].key == key  ) { return idx; }
+		h = (h + 1) & (Q5_HASH_CAP - 1);
+	}
+	return -1;
+}
+
+static void q5_hash_rebuild()
+{
+	q5_hash_reset();
+	for(  int i = 0;  i < g_n_sprites;  i++  ) { q5_hash_insert( g_sprites[i].key, i ); }
+}
+
 static SDL_GPUGraphicsPipeline *g_text_pipe = NULL;
 static gpu3_text_t g_text[GPU3_MAX_TEXT];
 static int g_n_text = 0;
@@ -1203,6 +1264,7 @@ static void q4b_frame_boundary()
 				q5_cold_forgotten++;
 			}
 		}
+		if(  forgotten > 0  ) { q5_hash_rebuild(); }   // bulk key change
 		q5_unlock();
 	}
 	if(  q4b_ovl_ww_worker  ) { q4b_ovl_frames++; }
@@ -2237,6 +2299,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	memset( &g_stats, 0, sizeof(g_stats) );
 	g_err[0] = 0;
 	g_n_sprites = 0;
+	q5_hash_reset();
 	g_cur_sprite = -1;
 
 	{
@@ -2258,7 +2321,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 				gpu3_prof_on = true;
 				fprintf( g_prof, "frame,sprites,adapter_calls,draw_calls,stage_calls,decode_calls,bind_calls,records,chunks,seals,reseals,"
 				                 "cl_cmds,dep_checks,box_rejects,joins,runs_closed,passes,draws,snaps,copy_passes,"
-				                 "adapter_us,draw_us,stage_us,decode_us,bind_us,replay_us,sched_us,vbuild_us,snap_us,emit_us,"
+				                 "adapter_us,draw_us,stage_us,decode_us,bind_us,head_us,q31_us,replay_us,sched_us,vbuild_us,snap_us,emit_us,"
 				                 "acquire_us,submit_us,record_us,frame_us\n" );
 				dbg->message( "gpu3_prof", "command-pipeline profiler ON -> %s", pf );
 			}
@@ -2854,6 +2917,7 @@ void gpu3_destroy()
 		}
 	}
 	g_n_sprites = keep;
+	q5_hash_rebuild();   // keep may hold the leak-control entry
 	g_cur_sprite = -1;
 
 	// Q19 control 20: keep one atlas page alive on purpose. Nothing else changes,
@@ -3038,6 +3102,7 @@ bool gpu3_resize(int w, int h)
 		g_stats.at_page_recreations++;
 		g_stats.at_page_allocs++;
 		g_n_sprites = 0;
+		q5_hash_reset();
 		g_cur_sprite = -1;
 		g_stats.sprite_textures_alive = 0;
 	}
@@ -3696,10 +3761,9 @@ bool gpu3_sprite_resident(uint32 key)
 	// The hit and miss counters live inside bind(), so this costs a decode in
 	// control runs and measures nothing differently.
 	if(  g_control != GPU3_CTL_NONE  ) { return false; }
-	for(  int i = 0;  i < g_n_sprites;  i++  ) {
-		if(  g_sprites[i].key == key  ) { return true; }
-	}
-	return false;
+	// CUT-05 PERF: was a linear scan over up to 16384 entries, once per
+	// adapter draw call - the single largest CPU cost of a zoomed-out frame.
+	return q5_hash_find( key ) >= 0;
 }
 
 
@@ -3743,6 +3807,7 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 			if(  !s->tex  ||  !upload_r16( s->tex, w, rows, idx )  ) { return false; }
 		}
 		g_cur_sprite = g_n_sprites;
+		q5_hash_insert( s->key, (Sint32)g_n_sprites );
 		g_n_sprites++;
 		g_stats.sprite_textures_alive++;
 		return true;
@@ -3761,10 +3826,9 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 	 * CPU, and the owner's own upload happens after the unlock.
 	 */
 	q5_lock();
-	int q5_found = -1;
-	for(  int i = 0;  i < g_n_sprites;  i++  ) {
-		if(  g_sprites[i].key == real_key  ) { q5_found = i; break; }
-	}
+	// CUT-05 PERF: the second linear scan, under the global mutex - twelve
+	// producers serialised on an O(n) walk. Same first-match semantics.
+	int q5_found = (int)q5_hash_find( real_key );
 	if(  q5_found >= 0
 	     &&  (g_sprites[q5_found].state == GPU3_AT_RESERVED
 	          ||  g_sprites[q5_found].state == GPU3_AT_PENDING_UPLOAD)  ) {
@@ -3789,6 +3853,7 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 		ns->key = real_key; ns->w = w; ns->h = h; ns->rows = rows;
 		ns->up_player = player; ns->up_night = night; ns->up_blend = blend;
 		ns->state = GPU3_AT_MISSING; ns->req_id = -1;
+		q5_hash_insert( real_key, q5_claimed );   // under q5_meta, entry initialised above
 		q5_reservations++;
 		q5_sprites_plain++;
 		SDL_AddAtomicInt( &q5_sprites_atomic, 1 );
@@ -4016,6 +4081,7 @@ static void gpu3_flush_sprite_cache()
 	g_stats.at_pages = 1;
 	g_stats.at_flushes++;
 	g_n_sprites = 0;
+	q5_hash_reset();
 	g_cur_sprite = -1;
 	g_stats.sprite_textures_alive = 0;
 	g_stats.at_entries = 0;
@@ -8076,7 +8142,7 @@ bool gpu3_end_frame()
 		const long chunks  = (long)SDL_GetAtomicInt( &q4b_chunks_opened_a );
 		const long seals   = (long)SDL_GetAtomicInt( &q4b_capacity_seals_a );
 		fprintf( g_prof, "%ld,%ld,%lld,%lld,%lld,%lld,%lld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,"
-		                 "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+		                 "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
 		         g_stats.frames,
 		         g_stats.sb_logical - p_sb_logical,
 		         (long long)a_calls[GPU3_PF_ADAPTER],
@@ -8102,6 +8168,8 @@ bool gpu3_end_frame()
 		         (double)a_ns[GPU3_PF_STAGE] / 1000.0,
 		         (double)a_ns[GPU3_PF_DECODE] / 1000.0,
 		         (double)a_ns[GPU3_PF_BIND] / 1000.0,
+		         (double)a_ns[GPU3_PF_HEAD] / 1000.0,
+		         (double)a_ns[GPU3_PF_Q31] / 1000.0,
 		         (double)g_pf_owner[GPU3_PFO_REPLAY] / 1000.0,
 		         (double)g_pf_owner[GPU3_PFO_SCHED] / 1000.0,
 		         (double)g_pf_owner[GPU3_PFO_VBUILD] / 1000.0,

@@ -823,6 +823,8 @@ enum gpu3_prof_stage_t {
 	GPU3_PF_STAGE,         ///< q4b_stage_record: chunk management + the record write
 	GPU3_PF_DECODE,        ///< inside ADAPTER: RLE decode / zoomed rebuild on a cache miss
 	GPU3_PF_BIND,          ///< inside ADAPTER: gpu3_bind_sprite (cache lookup + atlas request)
+	GPU3_PF_HEAD,          ///< inside ADAPTER: entry bookkeeping up to the resident check
+	GPU3_PF_Q31,           ///< inside ADAPTER: q31_note_sprite probe
 	GPU3_PF_STAGES
 };
 extern bool gpu3_prof_on;
