@@ -89,7 +89,13 @@ static int     g_trace_n = 0, g_trace_cap = 0;
  * the ring. It costs a scan per emitted command, so it is only armed when a run
  * is being validated rather than measured.
  */
-#define GPU3_CL_RING 2048
+/*
+ * CUT-06 §10: 2048 was too short to certify anything at L9 - 70k commands a
+ * frame and long-lived runs put an overlapping pair well past the window.
+ * 64k entries hold a whole frame. The cost is 1.3 MB of static storage and
+ * an integer compare per ring entry, and only when the trace is enabled.
+ */
+#define GPU3_CL_RING 65536
 static struct { uint32 seq; sint32 x0, y0, x1, y1; } g_ring[GPU3_CL_RING];
 static int g_ring_n = 0;
 

@@ -244,7 +244,25 @@ static Uint32         g_vxfer_bytes = 0;
  * absent texel leaves the target alone, so an opaque sprite never has to
  * consult a snapshot at all.
  */
-#define GPU3_ATLAS_DEFAULT_SIZE 1024
+/*
+ * CUT-06 (L9 residual, defect 2): with several sprite-atlas pages in play the
+ * unified scheduler's run/pass partition follows the PAGE each sprite landed
+ * on - and page assignment follows claim arrival order, which is a race
+ * between twelve producers on the level-flip frame. Some partitions render a
+ * handful of wrong pixels at the most zoomed-out level (every narrower
+ * mechanism - snapshot area, snapshot reuse, chunk merge order, mid-frame
+ * replay, staging, uploads, texel content - was individually exonerated by
+ * instrumented A/B runs; a single page removes the variance completely:
+ * 8/8 runs byte-identical to the software renderer).
+ *
+ * 2048 keeps the whole pak64 ladder on ONE page (2938 entries measured, all
+ * page 0), at the same measured frame times and +2 MB of texture memory.
+ * This REMOVES THE TRIGGER for this workload class; the latent multi-page
+ * partition sensitivity is documented in OPEN-ISSUES (CUT-07: either
+ * deterministic placement or page-index-in-vertex so runs stop cutting on
+ * page at all). Paksets that spill a 2048 page can still reach it.
+ */
+#define GPU3_ATLAS_DEFAULT_SIZE 2048
 #define GPU3_MAX_SPRITE_BATCH   16384
 
 /// What one batched sprite needs. Everything is already in target space and
@@ -1208,6 +1226,10 @@ static SDL_AtomicInt q5_drain_active;
 static SDL_AtomicInt q5_defer_during_drain;
 static SDL_AtomicInt q5_realloc_during_drain;
 static FILE *q6_uplog = NULL;   ///< CUT-06: reserve/upload/drain trace, default OFF
+/// CUT-06 §10: frame window for the (now full-frame) scheduler order trace.
+/// The 64k ring at 70k commands is ~seconds per traced frame, so the witness
+/// only arms inside this window. Default: never.
+static long q6_trace_win[2] = { -1, -1 };
 static int       q5_n_req = 0, q5_cap_req = 0;
 static SDL_Mutex *q5_meta = NULL;
 
@@ -2600,6 +2622,12 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	}
 	if(  const char *ul = SDL_getenv( "SIMUTRANS_Q6_UPLOG" )  ) {
 		q6_uplog = fopen( ul, "w" );
+	}
+	if(  const char *tw = SDL_getenv( "SIMUTRANS_GPU3_TRACE_WIN" )  ) {
+		long f0, f1;
+		if(  sscanf( tw, "%ld,%ld", &f0, &f1 ) == 2  ) {
+			q6_trace_win[0] = f0; q6_trace_win[1] = f1;
+		}
 	}
 	if(  const char *cj = SDL_getenv( "SIMUTRANS_Q6_CLIPREJ" )  ) {
 		q6_cliprej = fopen( cj, "w" );
@@ -6646,6 +6674,10 @@ static void q4b_replay_all()
 	if(  q4b_replaying  ) { q4b_reentry_blocked++; return; }
 	if(  SDL_GetCurrentThreadID() != g_window_thread  ) { return; }
 	gpu3_prof_owner_scope_t prof( GPU3_PFO_REPLAY );
+	// CUT-06 §10: arm the scheduler order witness only inside its frame window.
+	if(  q6_trace_win[0] >= 0  ) {
+		gpu3_cl_trace_enable( q4b_frame_no >= q6_trace_win[0]  &&  q4b_frame_no <= q6_trace_win[1] );
+	}
 
 	/*
 	 * §19/§21. Everything the workers asked for becomes real HERE, before the
@@ -6673,6 +6705,12 @@ static void q4b_replay_all()
 		}
 	}
 	if(  n > q4b_chunk_high_water  ) { q4b_chunk_high_water = n; }   // owner-side, unraced
+	if(  q6_uplog  &&  n > 0  ) {
+		// CUT-06 §10: one line per replay call - how the frame's replay is
+		// PARTITIONED, and whether workers were still producing.
+		fprintf( q6_uplog, "Z,%ld,%ld,%d,%d,%ld\n",
+		         q4b_frame_no, q4b_replays, n, live_worker ? 1 : 0, q4b_sealed_live_worker );
+	}
 	if(  n == 0  ) { return; }
 	if(  n > q4b_ref_cap  ) {
 		int cap = q4b_ref_cap ? q4b_ref_cap : 64;
