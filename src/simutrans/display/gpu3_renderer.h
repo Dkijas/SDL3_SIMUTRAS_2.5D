@@ -835,4 +835,8 @@ void gpu3_prof_note(int stage, uint64 ns);
 /// (state 0) are entries-ready-reserved-pending-failed.
 void gpu3_atlas_health(long out[6]);
 
+/// CUT-06 §10: dump every realized sprite-atlas page as raw R16 rows into
+/// <dir>/atlas-p<N>.bin. Research only; call between frames.
+void gpu3_dump_atlas_pages(const char *dir);
+
 #endif

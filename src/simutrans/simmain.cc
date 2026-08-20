@@ -2121,6 +2121,12 @@ int simu_main(int argc, char** argv)
 						fprintf(stderr, "Q12: atlas health L%d entries=%ld ready=%ld reserved=%ld pending=%ld failed=%ld place_failures=%ld\n",
 						        z, q12_ah[0], q12_ah[1], q12_ah[2], q12_ah[3], q12_ah[4], q12_ah[5]);
 						fflush(stderr);
+						// CUT-06 §10: physical atlas evidence for the residual hunt.
+						if(  z == 9  &&  getenv("SIMUTRANS_Q6_ATLASDUMP")  ) {
+							gpu3_dump_atlas_pages(q12_zs);
+							fprintf(stderr, "Q12: atlas pages dumped (L%d)\n", z);
+							fflush(stderr);
+						}
 					}
 #endif
 					{

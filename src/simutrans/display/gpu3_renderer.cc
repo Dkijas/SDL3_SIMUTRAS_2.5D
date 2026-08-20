@@ -1201,6 +1201,13 @@ struct q5_req_t {
 	Sint32  epoch;
 };
 static q5_req_t *q5_req = NULL;
+/// CUT-06 §10: the drain walks q5_req WITHOUT the lock (§33 forbids holding
+/// it across SDL_GPU calls) while producers may append - and appending can
+/// realloc the array under the walk. These count that exact window.
+static SDL_AtomicInt q5_drain_active;
+static SDL_AtomicInt q5_defer_during_drain;
+static SDL_AtomicInt q5_realloc_during_drain;
+static FILE *q6_uplog = NULL;   ///< CUT-06: reserve/upload/drain trace, default OFF
 static int       q5_n_req = 0, q5_cap_req = 0;
 static SDL_Mutex *q5_meta = NULL;
 
@@ -2591,6 +2598,9 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			q4b_recframe[0] = f0; q4b_recframe[1] = f1;
 		}
 	}
+	if(  const char *ul = SDL_getenv( "SIMUTRANS_Q6_UPLOG" )  ) {
+		q6_uplog = fopen( ul, "w" );
+	}
 	if(  const char *cj = SDL_getenv( "SIMUTRANS_Q6_CLIPREJ" )  ) {
 		q6_cliprej = fopen( cj, "w" );
 		if(  q6_cliprej  ) {
@@ -2600,7 +2610,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	if(  const char *rf = SDL_getenv( "SIMUTRANS_Q4B_RECDUMP" )  ) {
 		q4b_rec_dump = fopen( rf, "w" );
 		if(  q4b_rec_dump  ) {
-			fprintf( q4b_rec_dump, "frame,slot,chunk_id,k,kind,flags,x0,y0,x1,y1,ax,ay,ow,oh\n" );
+			fprintf( q4b_rec_dump, "frame,slot,chunk_id,k,kind,flags,x0,y0,x1,y1,ax,ay,ow,oh,entry,key,page,eax,eay,estate\n" );
 		}
 	}
 	// CUT-05 §12: the merged chunk order, one line per chunk per replay, with
@@ -3681,6 +3691,9 @@ static bool q5_defer_upload(gpu3_sprite_t *s, int entry, int w, int h, const PIX
 
 	if(  q5_n_req >= q5_cap_req  ) {
 		const int cap = q5_cap_req ? q5_cap_req * 2 : 64;
+		// CUT-06 §10: if the owner is inside its unlocked drain walk right now,
+		// this realloc moves the array under it - the use-after-free window.
+		if(  SDL_GetAtomicInt( &q5_drain_active )  ) { SDL_AddAtomicInt( &q5_realloc_during_drain, 1 ); }
 		q5_req_t *n = (q5_req_t *)realloc( q5_req, sizeof(q5_req_t) * (size_t)cap );
 		if(  !n  ) { q5_set_state( s, GPU3_AT_FAILED ); return false; }
 		memset( n + q5_cap_req, 0, sizeof(q5_req_t) * (size_t)(cap - q5_cap_req) );
@@ -3712,6 +3725,18 @@ static bool q5_defer_upload(gpu3_sprite_t *s, int entry, int w, int h, const PIX
 	q5_n_req++;
 	q5_req_created++;
 	q5_deferred_misses++;
+	if(  SDL_GetAtomicInt( &q5_drain_active )  ) { SDL_AddAtomicInt( &q5_defer_during_drain, 1 ); }
+	if(  q6_uplog  ) {
+		// CUT-06 §10: checksum of the texels AS COPIED at defer time, plus the
+		// key - so a later mismatch against the upload-time checksum (or against
+		// another run's checksum for the same key) localises the corruption.
+		Uint64 ck = 1469598103934665603ULL;
+		const PIXVAL *cs = q->alias ? q->alias : q->bytes;
+		for(  int ci = 0;  ci < need;  ci++  ) { ck ^= cs[ci]; ck *= 1099511628211ULL; }
+		fprintf( q6_uplog, "R,%ld,%d,%d,%d,%d,%d,%d,%08x,%016llx\n",
+		         q4b_frame_no, entry, (int)r.page, (int)r.x, (int)r.y, w, h,
+		         s->key, (unsigned long long)ck );
+	}
 	if(  q5_n_req > q5_req_high_water  ) { q5_req_high_water = q5_n_req; }
 	q5_set_state( s, GPU3_AT_PENDING_UPLOAD );
 	if(  q5_ctl == Q5_CTL_READY_EARLY  ) { q5_set_state( s, GPU3_AT_READY ); }
@@ -3737,6 +3762,8 @@ static void q5_process_requests()
 	q5_unlock();
 	if(  n <= 0  ) { return; }
 
+	SDL_SetAtomicInt( &q5_drain_active, 1 );
+	q5_req_t *const q5_req_at_entry = q5_req;   // CUT-06 §10: UAF witness
 	for(  int i = 0;  i < n;  i++  ) {
 		q5_req_t *q = &q5_req[i];
 		if(  q5_ctl == Q5_CTL_DROP_REQUEST  &&  (q->id % 13) == 5  ) { continue; }
@@ -3750,6 +3777,15 @@ static void q5_process_requests()
 			                     q->alias ? q->alias : q->bytes );
 		}
 		q5_req_processed++;
+		if(  q6_uplog  ) {
+			Uint64 ck = 1469598103934665603ULL;
+			const PIXVAL *cs = q->alias ? q->alias : q->bytes;
+			const int nt = q->w * q->h;
+			for(  int ci = 0;  ci < nt;  ci++  ) { ck ^= cs[ci]; ck *= 1099511628211ULL; }
+			fprintf( q6_uplog, "U,%ld,%d,%d,%d,%d,%d,%d,%d,%08x,%016llx\n",
+			         q4b_frame_no, q->entry, (int)q->page, q->x, q->y, q->w, q->h, ok ? 1 : 0,
+			         e ? e->key : 0u, (unsigned long long)ck );
+		}
 		if(  !e  ) { continue; }
 		if(  !ok  ) { q5_set_state( e, GPU3_AT_FAILED ); q5_req_failed++; continue; }
 		// §24: the replay it was queued for against the replay that met it.
@@ -3763,6 +3799,9 @@ static void q5_process_requests()
 		}
 	}
 
+	SDL_SetAtomicInt( &q5_drain_active, 0 );
+	const bool q5_moved = (q5_req != q5_req_at_entry);   // CUT-06 §10
+
 	q5_lock();
 	/*
 	 * Anything queued while the uploads ran stays. The leftovers are SWAPPED to
@@ -3771,6 +3810,12 @@ static void q5_process_requests()
 	 * on, then go on using a `cap` that no longer described them.
 	 */
 	const int rest = q5_n_req - n;
+	if(  q6_uplog  ) {
+		fprintf( q6_uplog, "D,%ld,%d,%d,%d,%d,%d\n",
+		         q4b_frame_no, n, rest, q5_moved ? 1 : 0,
+		         SDL_GetAtomicInt( &q5_defer_during_drain ),
+		         SDL_GetAtomicInt( &q5_realloc_during_drain ) );
+	}
 	for(  int i = 0;  i < rest;  i++  ) {
 		const q5_req_t t = q5_req[i];
 		q5_req[i] = q5_req[n + i];
@@ -6697,9 +6742,19 @@ static void q4b_replay_all()
 					ax = r->p.sprite.ax; ay = r->p.sprite.ay;
 					ow = r->p.sprite.w;  oh = r->p.sprite.h;
 				}
-				fprintf( q4b_rec_dump, "%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+				// CUT-06 §10: the item's STAGED coordinates against the entry's
+				// FINAL ones - a mismatch is the premature-visibility witness.
+				int ent = (int)r->atlas_entry;
+				uint32 ekey = 0; int epage = -1, eax = -1, eay = -1, est = -1;
+				if(  r->kind == Q4B_SPRITE  &&  ent >= 0  &&  ent < g_n_sprites  ) {
+					const gpu3_sprite_t *es = &g_sprites[ent];
+					ekey = es->key; epage = es->page;
+					eax = es->ax; eay = es->ay; est = (int)es->state;
+				}
+				fprintf( q4b_rec_dump, "%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%08x,%d,%d,%d,%d\n",
 				         q4b_frame_no, slot, (int)ch->id, k, (int)r->kind, (int)r->flags,
-				         (int)r->x0, (int)r->y0, (int)r->x1, (int)r->y1, ax, ay, ow, oh );
+				         (int)r->x0, (int)r->y0, (int)r->x1, (int)r->y1, ax, ay, ow, oh,
+				         ent, ekey, epage, eax, eay, est );
 			}
 		}
 		if(  q4b_ord  ) {
@@ -8563,6 +8618,48 @@ void gpu3_atlas_health(long out[6])
 	out[0] = g_n_sprites; out[1] = ready; out[2] = reserved;
 	out[3] = pending; out[4] = failed; out[5] = g_stats.at_place_failures;
 }
+/// CUT-06 §10: physical evidence - what the sampler actually sees. Downloads
+/// every realized sprite-atlas page into <dir>/atlas-p<N>.bin (raw R16 rows).
+/// Research only; called between frames from the Q12 harness.
+void gpu3_dump_atlas_pages(const char *dir)
+{
+	if(  !g_dev  ||  g_in_frame  ) { return; }
+	for(  int p = 0;  p < GPU3_ATLAS_MAX_PAGES;  p++  ) {
+		if(  !g_atlas[p]  ) { continue; }
+		const size_t bytes = (size_t)g_atlas_size * (size_t)g_atlas_size * sizeof(PIXVAL);
+		SDL_GPUTransferBufferCreateInfo dci;
+		SDL_zero( dci );
+		dci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		dci.size = (Uint32)bytes;
+		SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer( g_dev, &dci );
+		if(  !tb  ) { return; }
+		SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+		SDL_GPUTextureRegion reg;
+		SDL_zero( reg );
+		reg.texture = g_atlas[p];
+		reg.w = (Uint32)g_atlas_size; reg.h = (Uint32)g_atlas_size; reg.d = 1;
+		SDL_GPUTextureTransferInfo di;
+		SDL_zero( di );
+		di.transfer_buffer = tb;
+		di.pixels_per_row = (Uint32)g_atlas_size;
+		di.rows_per_layer = (Uint32)g_atlas_size;
+		SDL_DownloadFromGPUTexture( cp, &reg, &di );
+		SDL_EndGPUCopyPass( cp );
+		SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+		if(  f  ) { SDL_WaitForGPUFences( g_dev, true, &f, 1 ); SDL_ReleaseGPUFence( g_dev, f ); }
+		const void *px = SDL_MapGPUTransferBuffer( g_dev, tb, false );
+		if(  px  ) {
+			char fn[1024];
+			SDL_snprintf( fn, sizeof(fn), "%s/atlas-p%d.bin", dir, p );
+			FILE *fo = fopen( fn, "wb" );
+			if(  fo  ) { fwrite( px, 1, bytes, fo ); fclose( fo ); }
+			SDL_UnmapGPUTransferBuffer( g_dev, tb );
+		}
+		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
+	}
+}
+
 const char *gpu3_driver()             { return g_driver ? g_driver : "(none)"; }
 const char *gpu3_device_name()        { return g_devname; }
 const char *gpu3_shader_format()      { return g_shader_suffix ? g_shader_suffix : "(none)"; }
