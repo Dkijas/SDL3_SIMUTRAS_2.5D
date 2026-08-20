@@ -44,6 +44,17 @@ cbuffer Params : register(b0, space3)
 // imitate would actually be made.
 #define BRK_T_COV_SCALE16 (1 << 0)   // control 1: read R8 coverage as if it were R16
 #define BRK_T_ALPHA_INV   (1 << 1)   // control 2: 32 - alpha
+// CUT-04 / R3 VISUAL prototype: emit (decoded colour, factor) and let the
+// pipeline blend state compose; never read the background patch.
+#define BRK_T_VISUAL      (1 << 2)
+
+// 565 -> real channels, for the VISUAL output only.
+float4 visual_out(uint c, float a)
+{
+	return float4((float)((c >> 11) & 0x1Fu) / 31.0f,
+	              (float)((c >>  5) & 0x3Fu) / 63.0f,
+	              (float)( c        & 0x1Fu) / 31.0f, a);
+}
 
 #define ONE_OUT 0x7BEFu
 #define TWO_OUT 0x39E7u
@@ -102,9 +113,15 @@ float4 main(PSInput input) : SV_Target0
 	// The background under THIS texel. tcfg3.xy is where the patch was copied
 	// from, and it is a target coordinate, not a coverage coordinate: the two
 	// differ whenever the string hangs off an edge and the patch was clamped.
-	const uint bg = load16(BgTex, X - tcfg3.x, Y - tcfg3.y);
+	// VISUAL never reads it (the patch is not even snapshotted then).
+	const uint bg = (brk & BRK_T_VISUAL) ? 0u : load16(BgTex, X - tcfg3.x, Y - tcfg3.y);
 
 	if (mode == MODE_TINT) {
+		// VISUAL: tint_rect's blend50_t is colour at weight 1/2.
+		if (brk & BRK_T_VISUAL) {
+			if (tcfg3.z == 2) { return visual_out(colour, 0.5f); }
+			return float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
 		// trunk's tint_rect, the (percent*64)/100 == 32 case: blend50_t, which
 		// is rgb_shr1(dest) + rgb_shr1(colour). Note this is NOT
 		// blend_alpha32(bg, colour, 16) - (b+f)>>1 and (b>>1)+(f>>1) disagree
@@ -121,12 +138,15 @@ float4 main(PSInput input) : SV_Target0
 	const int cx = X - tcfg2.x;
 	const int cy = Y - tcfg2.y;
 	if (cx < 0 || cy < 0 || cx >= tcfg2.z || cy >= tcfg2.w) {
+		// VISUAL: alpha 0 leaves the target alone instead of writing bg back.
+		if (brk & BRK_T_VISUAL) { return float4(0.0f, 0.0f, 0.0f, 0.0f); }
 		return float4((float)bg / 65535.0f, 0.0f, 0.0f, 0.0f);
 	}
 
 	if (mode == MODE_ARRAY) {
 		// trunk copies the words across. No resolution, no blending, no test.
 		const uint v = load16(CovTex, cx, cy);
+		if (brk & BRK_T_VISUAL) { return visual_out(v, 1.0f); }
 		return float4((float)(v & 0xFFFFu) / 65535.0f, 0.0f, 0.0f, 0.0f);
 	}
 
@@ -145,6 +165,11 @@ float4 main(PSInput input) : SV_Target0
 	// trunk, display_text_proportional_len_clip_rgb: strictly greater than 31 is
 	// an opaque write that never reads the destination; everything else blends,
 	// including alpha 0, for which blend_alpha32 returns the background exactly.
+	// VISUAL: the same rule as a factor - opaque above 31, alpha/32 otherwise.
+	if (brk & BRK_T_VISUAL) {
+		return visual_out(colour, (alpha > 31u) ? 1.0f : (float)alpha / 32.0f);
+	}
+
 	uint outv;
 	if (alpha > 31u) { outv = colour; }
 	else             { outv = blend_alpha32(bg, colour, alpha); }
@@ -192,7 +217,7 @@ float4 main_batch(PSBatchInput input) : SV_Target0
 	const uint colour = input.wc.z;
 	const int  brk    = tcfg.z;
 
-	const uint bg = load16(BgTex, X - tcfg3.x, Y - tcfg3.y);
+	const uint bg = (brk & BRK_T_VISUAL) ? 0u : load16(BgTex, X - tcfg3.x, Y - tcfg3.y);
 
 #ifdef Q20_TEXT_BATCH_STALE
 	// Control 19: the page origin is off by one. A texture holding one run
@@ -208,6 +233,11 @@ float4 main_batch(PSBatchInput input) : SV_Target0
 	uint alpha = (brk & BRK_T_COV_SCALE16) ? load16(CovTex, page_x + cx, page_y + cy)
 	                                       : load8 (CovTex, page_x + cx, page_y + cy);
 	if (brk & BRK_T_ALPHA_INV) { alpha = (alpha > 32u) ? 0u : (32u - alpha); }
+
+	// VISUAL: the same rule as a factor - opaque above 31, alpha/32 otherwise.
+	if (brk & BRK_T_VISUAL) {
+		return visual_out(colour, (alpha > 31u) ? 1.0f : (float)alpha / 32.0f);
+	}
 
 	uint outv;
 	if (alpha > 31u) { outv = colour; }

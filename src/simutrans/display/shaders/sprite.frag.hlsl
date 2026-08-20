@@ -52,6 +52,13 @@ cbuffer Params : register(b0, space3)
 #define LIGHT_COUNT       15
 #define MAX_PLAYER_COUNT  16
 
+// CUT-04 / R3 VISUAL prototype: when set, the fragment does NOT compose
+// against the background. It emits the resolved colour DECODED to real
+// channels plus the composition factor as alpha, and the pipeline's ordinary
+// blend state performs src*a + dst*(1-a) on a colour-format target. Every
+// exact-path branch below is untouched when the bit is clear.
+#define BRK_VISUAL_BLEND      (1 << 0)
+
 // Negative-control bits. The first block is inherited from Q8/Q9 with the same
 // values; the second is Q14b's; the third is what Q16b adds.
 #define BRK_PRIMARY_AS_SECOND (1 << 2)
@@ -206,6 +213,12 @@ struct resolved_t
 {
 	uint value;
 	bool absent;
+	// CUT-04 VISUAL: the same composition expressed as an affine pair - the
+	// foreground colour word and its weight out of 32. Every exact rule below
+	// is out = (va/32)*vcol + (1-va/32)*bg for some (vcol, va) independent of
+	// bg, which is what lets a conventional blend state express it.
+	uint vcol;
+	uint va;
 };
 
 /*
@@ -245,6 +258,8 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 	resolved_t r;
 	r.value = bg;
 	r.absent = true;
+	r.vcol = 0u;
+	r.va = 0u;
 
 	if (sx < 0 || sy < 0 || sx >= sprite_w || sy >= sprite_h) {
 		return r;
@@ -344,6 +359,11 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 		outv = pixval;
 	}
 
+	// CUT-04 VISUAL: the affine mirror of the exact composition. Computed
+	// unconditionally (cheap ALU); consumed only when the caller asked for it.
+	uint vcol = pixval;
+	uint va   = absent ? 0u : alpha;
+
 	if (!absent) {
 		// display_img_blend_wc() strips the transparent flag and hands the RAW
 		// word to the blend proc (simgraph16.cc:3032). For a transparent pixel
@@ -381,6 +401,18 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 		else if (blend == 2) { outv = shr1(bg) + shr1(src); }
 		else if (blend == 3) { outv = shr2(bg) + 3u * shr2(src); }
 		else if (blend == 4) { outv = outline; }          // OUTLINE_FLAG: flat colour
+
+		// VISUAL mirror: same src selection, weight 8/16/24/32 out of 32.
+		{
+			uint vsrc = vcol;
+			if (transparent && blend != 0) { vsrc = idx; }
+			if (outline_src != 0) { vsrc = outline; }
+			if      (blend == 1) { vcol = vsrc; va = 8u; }
+			else if (blend == 2) { vcol = vsrc; va = 16u; }
+			else if (blend == 3) { vcol = vsrc; va = 24u; }
+			else if (blend == 4) { vcol = outline; va = 32u; }
+			// blend == 0: exact ignores src entirely, so the mirror does too
+		}
 	}
 
 	// ---- Q29: the mask plane, stacked directly under the sprite ----
@@ -399,6 +431,10 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 		const bool op = (brk & BRK_A_OPAQUE_AT_30) ? (av >= 30u) : (av > 30u);
 		if (op) {
 			outv = asrc;
+			// VISUAL mirror: an opaque copy of asrc. For a transparent word the
+			// raw index is written whole; otherwise the pair already built above
+			// stands (trunk copies outv, which IS that pair applied to bg).
+			if (transparent) { vcol = idx; va = 32u; }
 		}
 		else if (av > 0u) {
 			if (!(brk & BRK_A_NO_PLUS_ONE)) { av = (av > 15u) ? av + 1u : av; }
@@ -420,6 +456,12 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 			if (brk & BRK_A_ROUND_HALF) { acc += 0x02008010u; }
 			const uint r32 = (acc >> 5) & MASK_32;
 			outv = (r32 | (r32 >> 16)) & 0xFFFFu;
+
+			// VISUAL mirror: av/32 of asrc over bg. For a transparent word the
+			// source is the raw index; otherwise asrc is the earlier pair, so
+			// the factors compose (both stages are affine in bg).
+			if (transparent) { vcol = idx; va = av; }
+			else             { va = (va * av) >> 5; }
 		}
 		else {
 			// alpha 0: trunk writes nothing at all. Not a blend with weight 0 -
@@ -430,6 +472,8 @@ resolved_t resolve_sprite(int sx, int sy, int atlas_x, int atlas_y,
 
 	r.value = outv & 0xFFFFu;
 	r.absent = absent;
+	r.vcol = vcol;
+	r.va = absent ? 0u : va;
 	return r;
 }
 
@@ -473,6 +517,17 @@ float4 main(PSInput input) : SV_Target0
 	const resolved_t r = resolve_sprite(sx, sy, 0, 0, cfg2.y, cfg2.z,
 	                                    cfg.x, cfg.y, cfg4.z, cfg2.x,
 	                                    (uint)cfg2.w, bg, brk, cfg4.w, cfg5.w);
+
+	// CUT-04 VISUAL: emit (decoded colour, factor); the blend state composes.
+	// Where the exact path would write the background back, alpha 0 leaves the
+	// target alone - same picture, no background read.
+	if (brk & BRK_VISUAL_BLEND) {
+		const uint c = r.vcol;
+		const float a = r.absent ? 0.0f : (float)r.va / 32.0f;
+		return float4((float)((c >> 11) & 0x1Fu) / 31.0f,
+		              (float)((c >>  5) & 0x3Fu) / 63.0f,
+		              (float)( c        & 0x1Fu) / 31.0f, a);
+	}
 
 	// The single path writes the background back where nothing is drawn. It has
 	// to: it rasterises a full-screen triangle and the scissor is the only thing
@@ -539,5 +594,15 @@ float4 main_batch(PSBatchInput input) : SV_Target0
 	                                    outline, bg, brk, alpha_mask, outline_src);
 
 	if (r.absent) { discard; }
+
+	// CUT-04 VISUAL: emit (decoded colour, factor); the blend state composes.
+	if (cfg.w & BRK_VISUAL_BLEND) {
+		const uint c = r.vcol;
+		return float4((float)((c >> 11) & 0x1Fu) / 31.0f,
+		              (float)((c >>  5) & 0x3Fu) / 63.0f,
+		              (float)( c        & 0x1Fu) / 31.0f,
+		              (float)r.va / 32.0f);
+	}
+
 	return float4((float)r.value / 65535.0f, 0.0f, 0.0f, 0.0f);
 }

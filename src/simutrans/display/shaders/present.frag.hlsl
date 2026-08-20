@@ -13,12 +13,15 @@
 // The expansion is trunk's own, pixval_to_rgb888() in simgraph16.cc, RGB565
 // branch: scale 5 or 6 bits to 8 by multiply-and-divide, not by a bit shift.
 
-Texture2D<float> SrcTex : register(t0, space2);
-SamplerState     Samp0  : register(s0, space2);
+// CUT-04: declared float4 so the VISUAL prototype can read real channels from
+// a colour-format target; the exact path reads .r, which on the R16 target is
+// exactly the scalar the old Texture2D<float> declaration returned.
+Texture2D<float4> SrcTex : register(t0, space2);
+SamplerState      Samp0  : register(s0, space2);
 
 cbuffer Params : register(b0, space3)
 {
-	int4 cfg;    // src width, src height, unused, unused
+	int4 cfg;    // src width, src height, visual mode (CUT-04), unused
 };
 
 struct PSInput
@@ -32,7 +35,12 @@ float4 main(PSInput input) : SV_Target0
 	const int X = min((int)input.position.x, cfg.x - 1);
 	const int Y = min((int)input.position.y, cfg.y - 1);
 
-	const uint v = (uint)(SrcTex.Load(int3(X, Y, 0)) * 65535.0f + 0.5f);
+	// CUT-04 VISUAL: the target already holds real colour channels.
+	if (cfg.z != 0) {
+		return float4(SrcTex.Load(int3(X, Y, 0)).rgb, 1.0f);
+	}
+
+	const uint v = (uint)(SrcTex.Load(int3(X, Y, 0)).r * 65535.0f + 0.5f);
 
 	const uint r = ((v >> 11) & 0x1Fu) * 0xFFu / 0x1Fu;
 	const uint g = ((v >>  5) & 0x3Fu) * 0xFFu / 0x3Fu;

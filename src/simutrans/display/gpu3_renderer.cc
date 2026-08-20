@@ -1619,6 +1619,52 @@ static SDL_GPUTexture *make_r16(int w, int h, SDL_GPUTextureUsageFlags u)
 
 
 /*
+ * CUT-04 / R3 VISUAL prototype (GPU3_R3_MODE=visual). The accumulation target
+ * and its scratch twin hold real colour channels (RGBA8) instead of packed
+ * PIXVAL words, the fragment shaders emit (decoded colour, factor), and the
+ * pipelines' ordinary blend state composes translucency - so no draw ever
+ * READS the target and the snapshot machinery never runs. Research switch:
+ * default OFF leaves every format and pipeline exactly as validated.
+ */
+static bool g_r3_visual = false;
+
+static SDL_GPUTexture *make_target_tex(int w, int h, SDL_GPUTextureUsageFlags u)
+{
+	if(  !g_r3_visual  ) { return make_r16( w, h, u ); }
+	SDL_GPUTextureCreateInfo ci;
+	SDL_zero( ci );
+	ci.type = SDL_GPU_TEXTURETYPE_2D;
+	ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	ci.usage = u;
+	ci.width = (Uint32)w;
+	ci.height = (Uint32)h;
+	ci.layer_count_or_depth = 1;
+	ci.num_levels = 1;
+	ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	SDL_GPUTexture *t = SDL_CreateGPUTexture( g_dev, &ci );
+	if(  t  ) { g_stats.textures_created++; }
+	return t;
+}
+
+/// One place decides what a pipeline that renders into the target looks like:
+/// the format, and - in VISUAL mode - the conventional blend state.
+static void gpu3_target_ct(SDL_GPUColorTargetDescription *ct)
+{
+	ct->format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+	if(  g_r3_visual  ) {
+		ct->format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+		ct->blend_state.enable_blend = true;
+		ct->blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+		ct->blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+		ct->blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+		ct->blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+		ct->blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+		ct->blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+	}
+}
+
+
+/*
  * Q17. The coverage format. R8_UNORM, one byte per texel, holding font_t's
  * alpha 0..32 raw - five bits of range in eight, so the round trip through
  * UNORM is an integer that comes back an integer.
@@ -1665,7 +1711,7 @@ static bool create_solid_pipeline(const char *shader_dir)
 
 	SDL_GPUColorTargetDescription ct;
 	SDL_zero( ct );
-	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+	gpu3_target_ct( &ct );
 
 	SDL_GPUGraphicsPipelineCreateInfo pci;
 	SDL_zero( pci );
@@ -1727,7 +1773,7 @@ static bool create_sprite_batch_pipeline(const char *shader_dir)
 
 	SDL_GPUColorTargetDescription ct;
 	SDL_zero( ct );
-	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+	gpu3_target_ct( &ct );
 
 	SDL_GPUGraphicsPipelineCreateInfo pci;
 	SDL_zero( pci );
@@ -1780,7 +1826,7 @@ static bool create_text_batch_pipeline(const char *shader_dir)
 
 	SDL_GPUColorTargetDescription ct;
 	SDL_zero( ct );
-	ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+	gpu3_target_ct( &ct );
 
 	SDL_GPUGraphicsPipelineCreateInfo pci;
 	SDL_zero( pci );
@@ -2093,7 +2139,7 @@ static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const
 
 static bool make_size_dependent(int w, int h)
 {
-	g_target = make_r16( w, h, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	g_target = make_target_tex( w, h, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
 	if(  !g_target  ) { fail( "target texture %dx%d: %s", w, h, SDL_GetError() ); return false; }
 	g_tw = w; g_th = h;
 	// Q24. A brand new texture, whatever created it. Nothing has written a texel
@@ -2109,7 +2155,7 @@ static bool make_size_dependent(int w, int h)
 		g_stats.transfer_buffers_destroyed++;
 		g_download = NULL;
 	}
-	g_download_bytes = (size_t)w * (size_t)h * sizeof(PIXVAL);
+	g_download_bytes = (size_t)w * (size_t)h * (g_r3_visual ? 4 : sizeof(PIXVAL));
 	return true;
 }
 
@@ -2120,7 +2166,7 @@ static bool ensure_scratch(int w, int h)
 	const int nw = max( w, g_scratch_w );
 	const int nh = max( h, g_scratch_h );
 	release_texture( g_scratch );
-	g_scratch = make_r16( nw, nh, SDL_GPU_TEXTUREUSAGE_SAMPLER );
+	g_scratch = make_target_tex( nw, nh, SDL_GPU_TEXTUREUSAGE_SAMPLER );
 	if(  !g_scratch  ) { fail( "scratch texture %dx%d: %s", nw, nh, SDL_GetError() ); return false; }
 	g_scratch_w = nw; g_scratch_h = nh;
 	return true;
@@ -2138,6 +2184,17 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	g_err[0] = 0;
 	g_n_sprites = 0;
 	g_cur_sprite = -1;
+
+	{
+		// CUT-04 / R3 prototype: GPU3_R3_MODE=visual selects conventional GPU
+		// blending on a colour-format target; anything else (or unset) is the
+		// validated exact path. Parsed before any texture or pipeline exists.
+		const char *r3 = SDL_getenv( "GPU3_R3_MODE" );
+		g_r3_visual = (r3  &&  SDL_strcmp( r3, "visual" ) == 0);
+		if(  g_r3_visual  ) {
+			dbg->message( "gpu3_r3", "VISUAL mode: RGBA8 target, pipeline blending, no snapshots (research prototype)" );
+		}
+	}
 
 	{
 		const char *c = SDL_getenv( "SIMUTRANS_GPU3_CONTROL" );
@@ -2252,6 +2309,12 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		else {
 			fail( "GPU3_COMMAND_PATH=\"%s\" is not \"legacy\" or \"unified\"", cp );
 			return false;
+		}
+		// CUT-04: the VISUAL prototype exists on the unified path only; the
+		// legacy per-draw shaders were not given the visual branch.
+		if(  g_r3_visual  &&  g_cmd_path != GPU3_COMMANDS_UNIFIED  ) {
+			dbg->warning( "gpu3_r3", "VISUAL mode forces the unified command path" );
+			g_cmd_path = GPU3_COMMANDS_UNIFIED;
 		}
 		if(  !g_cmd_path_defaulted  &&  g_cmd_path == GPU3_COMMANDS_UNIFIED  &&  !unified_possible  ) {
 			// The list schedules quads. The single paths do not produce any, and
@@ -2504,7 +2567,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	{
 		SDL_GPUColorTargetDescription ct;
 		SDL_zero( ct );
-		ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+		gpu3_target_ct( &ct );
 		SDL_GPUGraphicsPipelineCreateInfo pci;
 		SDL_zero( pci );
 		pci.vertex_shader = vs;
@@ -2532,7 +2595,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	{
 		SDL_GPUColorTargetDescription ct;
 		SDL_zero( ct );
-		ct.format = SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+		gpu3_target_ct( &ct );
 		SDL_GPUGraphicsPipelineCreateInfo pci;
 		SDL_zero( pci );
 		pci.vertex_shader = vs;
@@ -4470,7 +4533,8 @@ static bool sprite_batch_add(const gpu3_draw_params_t *p)
 	 * Q29 adds the third reason, and it is not optional: trunk's alpha() takes
 	 * *dest as an operand for every texel whose mask value is between 1 and 30.
 	 */
-	const bool reads = (p->blend != 0)  ||  (s->n_transparent > 0)  ||  (p->alpha_mask != 0);
+	// CUT-04 VISUAL: nothing reads the target - the blend state composes.
+	const bool reads = !g_r3_visual  &&  ((p->blend != 0)  ||  (s->n_transparent > 0)  ||  (p->alpha_mask != 0));
 
 	/*
 	 * Q21: under the unified path none of the four reasons below is evaluated
@@ -4934,6 +4998,7 @@ bool gpu3_draw_array(int x, int y, int w, int h, const PIXVAL *px)
 	memset( params, 0, sizeof(params) );
 	params[0] = 0;
 	params[1] = 2;              // MODE_ARRAY
+	params[2] = g_r3_visual ? 4 : 0;   // BRK_T_VISUAL
 	params[4] = x;  params[5] = y;
 	params[6] = w;  params[7] = h;
 	params[8] = x0; params[9] = y0;
@@ -5548,7 +5613,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 	     &&  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
 		q4b_note_append();
 		if(  !q4b_stage_record( Q4B_TEXT, e->page,
-		                        (g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
+		                        (g_r3_visual  ||  g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
 		                        it->qx, it->qy, it->qx + it->qw, it->qy + it->qh,
 		                        it, sizeof(*it) )  ) {
 			return false;
@@ -5568,7 +5633,7 @@ static bool text_batch_add(const gpu3_text_params_t *p, int entry)
 		// then composes against a stale scratch.
 		q4b_note_append();
 		gpu3_cl_add( GPU3_CMD_TEXT, e->page,
-		             (g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
+		             (g_r3_visual  ||  g_control == GPU3_CTL_U_TEXT_NOREAD) ? 0 : GPU3_CF_READS,
 		             it->qx, it->qy, it->qx + it->qw, it->qy + it->qh, (uint32)slot );
 	}
 
@@ -5723,7 +5788,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 		tt.colour = colour;
 		if(  !q4b_replaying  &&  q4b_ctl != Q4B_CTL_DIRECT  ) {
 			q4b_note_append();
-			if(  !q4b_stage_record( Q4B_TINT, 0, GPU3_CF_READS | GPU3_CF_SOLO,
+			if(  !q4b_stage_record( Q4B_TINT, 0, (g_r3_visual ? 0u : (Uint32)GPU3_CF_READS) | GPU3_CF_SOLO,
 			                        x0, y0, x1, y1, &tt, sizeof(tt) )  ) { return false; }
 			return true;
 		}
@@ -5731,7 +5796,7 @@ bool gpu3_draw_tint(int x, int y, int w, int h, PIXVAL colour, int blend_kind,
 		const int slot = g_n_tints;
 		g_tints[g_n_tints++] = tt;
 		q4b_note_append();
-		gpu3_cl_add( GPU3_CMD_TINT, 0, GPU3_CF_READS | GPU3_CF_SOLO, x0, y0, x1, y1, (uint32)slot );
+		gpu3_cl_add( GPU3_CMD_TINT, 0, (g_r3_visual ? 0u : (Uint32)GPU3_CF_READS) | GPU3_CF_SOLO, x0, y0, x1, y1, (uint32)slot );
 		return true;
 	}
 
@@ -6746,7 +6811,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
 			memset( params, 0, sizeof(params) );
 			memcpy( &params[20], g_player_off, sizeof(g_player_off) );
-			params[3]  = g_sprite_breaks;   // cfg.w
+			params[3]  = g_sprite_breaks | (g_r3_visual ? 1 : 0);   // cfg.w (bit0 = VISUAL)
 			params[16] = g_snap_x0;
 			params[17] = g_snap_y0;
 			params[18] = 1;
@@ -6770,7 +6835,8 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			Sint32 params[12];
 			memset( params, 0, sizeof(params) );
 			params[2] = ((g_control == GPU3_CTL_T_COV_SCALE16) ? 1 : 0)
-			            | ((g_control == GPU3_CTL_T_ALPHA_INV) ? 2 : 0);
+			            | ((g_control == GPU3_CTL_T_ALPHA_INV) ? 2 : 0)
+			            | (g_r3_visual ? 4 : 0);
 			params[8] = g_snap_x0;
 			params[9] = g_snap_y0;
 			SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
@@ -6787,7 +6853,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			q21_bind_pipeline( 2, s->group );
 			Sint32 fparams[4];
 			memset( fparams, 0, sizeof(fparams) );
-			fparams[0] = (g_control == GPU3_CTL_P_DOUBLE_CONV) ? 1 : 0;
+			fparams[0] = ((g_control == GPU3_CTL_P_DOUBLE_CONV) ? 1 : 0) | (g_r3_visual ? 4 : 0);
 			SDL_PushGPUVertexUniformData( g_cmd, 0, vcfg, (Uint32)sizeof(vcfg) );
 			SDL_PushGPUFragmentUniformData( g_cmd, 0, fparams, sizeof(fparams) );
 
@@ -6817,6 +6883,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			memset( params, 0, sizeof(params) );
 			params[0] = (Sint32)t->colour;
 			params[1] = 1;                // MODE_TINT
+			params[2] = g_r3_visual ? 4 : 0;   // BRK_T_VISUAL
 			params[8] = g_snap_x0;
 			params[9] = g_snap_y0;
 			params[10] = 2;               // blend50_t
@@ -7146,7 +7213,7 @@ bool gpu3_probe_present_readback()
 	{
 		Sint32 params[4];
 		memset( params, 0, sizeof(params) );
-		params[0] = g_tw; params[1] = g_th;
+		params[0] = g_tw; params[1] = g_th; params[2] = g_r3_visual ? 1 : 0;
 		SDL_GPUColorTargetInfo cti;
 		SDL_zero( cti );
 		cti.texture = sw;
@@ -7318,7 +7385,7 @@ bool gpu3_probe_contract()
 	if(  acq  &&  sw  ) {
 		Sint32 params[4];
 		memset( params, 0, sizeof(params) );
-		params[0] = g_tw; params[1] = g_th;
+		params[0] = g_tw; params[1] = g_th; params[2] = g_r3_visual ? 1 : 0;
 		SDL_GPUColorTargetInfo cti;
 		SDL_zero( cti );
 		cti.texture = sw;
@@ -7705,6 +7772,7 @@ bool gpu3_end_frame()
 		memset( params, 0, sizeof(params) );
 		params[0] = g_tw;
 		params[1] = g_th;
+		params[2] = g_r3_visual ? 1 : 0;
 
 		SDL_GPUColorTargetInfo cti;
 		SDL_zero( cti );
@@ -7892,7 +7960,21 @@ bool gpu3_readback(PIXVAL *out, int *w, int *h)
 
 	const void *px = SDL_MapGPUTransferBuffer( g_dev, g_download, false );
 	if(  !px  ) { fail( "map download: %s", SDL_GetError() ); return false; }
-	memcpy( out, px, g_download_bytes );
+	if(  g_r3_visual  ) {
+		// RGBA8 -> RGB565 with round-to-nearest: capture files keep the
+		// established PIXVAL layout, so every existing comparator still works.
+		const Uint8 *p8 = (const Uint8 *)px;
+		const size_t n = (size_t)g_tw * (size_t)g_th;
+		for(  size_t i = 0;  i < n;  i++  ) {
+			const Uint32 r = p8[i*4+0], g = p8[i*4+1], b = p8[i*4+2];
+			out[i] = (PIXVAL)( (((r * 31u + 127u) / 255u) << 11)
+			                 | (((g * 63u + 127u) / 255u) << 5)
+			                 |  ((b * 31u + 127u) / 255u) );
+		}
+	}
+	else {
+		memcpy( out, px, g_download_bytes );
+	}
 	SDL_UnmapGPUTransferBuffer( g_dev, g_download );
 
 	if(  w  ) { *w = g_tw; }

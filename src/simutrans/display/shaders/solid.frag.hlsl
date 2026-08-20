@@ -26,6 +26,9 @@ cbuffer Params : register(b0, space3)
 // Negative-control bits. Only the ones that can ONLY live in a shader.
 #define BRK_S_DOUBLE_CONVERT (1 << 0)   // control 10: expand to 8:8:8 and back
 #define BRK_S_SWAP_RB        (1 << 1)   // control 22 companion: red and blue swapped
+// CUT-04 / R3 VISUAL prototype: the target holds real colour channels, so the
+// PIXVAL is decoded here (fills stay opaque: alpha 1).
+#define BRK_S_VISUAL         (1 << 2)
 
 float4 main(PSInput input) : SV_Target0
 {
@@ -50,6 +53,12 @@ float4 main(PSInput input) : SV_Target0
 	// backend and not the other.
 	v = v ^ 0x0020u;
 #endif
+
+	if (fcfg.x & BRK_S_VISUAL) {
+		return float4((float)((v >> 11) & 0x1Fu) / 31.0f,
+		              (float)((v >>  5) & 0x3Fu) / 63.0f,
+		              (float)( v        & 0x1Fu) / 31.0f, 1.0f);
+	}
 
 	return float4((float)v / 65535.0f, 0.0f, 0.0f, 0.0f);
 }
