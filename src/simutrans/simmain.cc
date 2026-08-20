@@ -82,6 +82,8 @@
 #include "network/network.h" // must be before any "windows.h" is included via bzlib2.h ...
 #include "dataobj/loadsave.h"
 #include "dataobj/environment.h"
+#include "dataobj/ribi.h"       // Q12_CLIPSHOT (CUT-04)
+#include "ground/grund.h"       // Q12_CLIPSHOT (CUT-04)
 #include "dataobj/tabfile.h"
 #include "dataobj/scenario.h"
 #include "dataobj/settings.h"
@@ -1886,6 +1888,86 @@ int simu_main(int argc, char** argv)
 					if(  (i + 1) % 10 == 0  ) { fprintf(stderr, "Q12: redraw %d/%d\n", i + 1, q12_n); fflush(stderr); }
 				}
 				fprintf(stderr, "Q12: redraw run SURVIVED %d frames\n", q12_n);
+				exit(0);
+			}
+		}
+
+		// Q12_SIMPLE=1 (CUT-04, Phase D): force the load-adaptive threshold to
+		// its post-slow-episode ceiling, so env_t::simple_drawing activates at
+		// every zoom exactly as it would after a real slow episode. This drives
+		// the PRODUCTION quick path (display_obj_all_quick_and_dirty); nothing
+		// else changes.
+		{
+			const char *q12_sp = getenv("Q12_SIMPLE");
+			if(  q12_sp  &&  *q12_sp  &&  *q12_sp != '0'  ) {
+				env_t::simple_drawing_normal = 32767;
+				env_t::simple_drawing = true;
+				fprintf(stderr, "Q12: simple_drawing forced on (threshold=32767)\n");
+				fflush(stderr);
+			}
+		}
+
+		// Q12_CLIPSHOT=1 (CUT-04, Phase E): the directional-clipping contract,
+		// exercised through the PUBLIC gfx-> API with the exact line geometry
+		// grund_t::display_boden installs (4 edges, slope offset dh) and the
+		// activation patterns objlist uses, one cell per combination, captured
+		// once. The captures of the three renderers must match byte for byte.
+		{
+			const char *q12_cs = getenv("Q12_CLIPSHOT");
+			if(  q12_cs  &&  *q12_cs  &&  *q12_cs != '0'  ) {
+				// settle one normal frame first (deterministic base state)
+				welt->set_dirty();
+				intr_refresh_display(true);
+
+				const scr_size scr = gfx->get_screen_size();
+				const grund_t *gr0 = welt->lookup_kartenboden( koord(0,0) );
+				const image_id img = gr0 ? gr0->get_image() : IMG_EMPTY;
+				fprintf(stderr, "Q12: clipshot img=%u screen=%dx%d\n", (unsigned)img, (int)scr.w, (int)scr.h);
+
+#ifdef Q16A_CAPTURE
+				q16a_capture_arm(0);
+#endif
+#ifdef USE_SIMGRAPH_GPU3
+				gpu3_capture_arm(0);
+#endif
+				// the whole capture frame is drawn HERE, then presented once
+				gfx->set_clip_rect( 0, 0, scr.w, scr.h  CLIP_NUM_DEFAULT, false );
+				gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+				gfx->draw_rect( 0, 0, scr.w, scr.h, gfx->palette_lookup(COL_GREY3), true );
+
+				const int raster = 64;
+				const int cell = 80;
+				const int cols = (int)(scr.w / cell);
+				int slot = 0;
+				// section 1: flat (dh=0, convex); section 2: sloped (dh=16, non-convex)
+				for(  int section = 0;  section < 2;  section++  ) {
+					const int dh = section ? 16 : 0;
+					const int nc = section ? 16 : 0;
+					// section 1 walks all 16 activation masks with and without the
+					// non-convex flag; section 2 the 8 single/diagonal directions
+					const int n_combo = section ? 8 : 32;
+					static const int diag8[8] = { 1, 2, 4, 8, 3, 6, 12, 9 };
+					for(  int c = 0;  c < n_combo;  c++  ) {
+						const int act = section ? (diag8[c] | 16)
+						                        : ((c & 15) | ((c & 16) ? 16 : 0));
+						const int cx = (slot % cols) * cell + 8;
+						const int cy = (slot / cols) * cell + 8;
+						slot++;
+						if(  cy + cell > scr.h  ) { break; }
+						gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+						// grund_t::display_boden's four edges, verbatim geometry
+						gfx->add_poly_clip( cx + raster/2 - 1, cy + raster/2 - dh, cx - 1,        cy + 3*raster/4 - dh, ribi_t::west  | nc  CLIP_NUM_DEFAULT );
+						gfx->add_poly_clip( cx + raster,       cy + 3*raster/4 - dh, cx + raster/2, cy + raster/2 - dh, ribi_t::north | nc  CLIP_NUM_DEFAULT );
+						gfx->add_poly_clip( cx + raster/2,     cy + raster - dh,   cx + raster,   cy + 3*raster/4 - dh, ribi_t::east  | 16  CLIP_NUM_DEFAULT );
+						gfx->add_poly_clip( cx - 1,            cy + 3*raster/4 - dh, cx + raster/2 - 1, cy + raster - dh, ribi_t::south | 16  CLIP_NUM_DEFAULT );
+						gfx->activate_ribi_clip( act  CLIP_NUM_DEFAULT );
+						gfx->draw_base_img( img, cx, cy, 0, true, true  CLIP_NUM_DEFAULT );
+					}
+				}
+				gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
+				dr_flush();
+				fprintf(stderr, "Q12: clipshot done cells=%d\n", slot);
+				fflush(stderr);
 				exit(0);
 			}
 		}
