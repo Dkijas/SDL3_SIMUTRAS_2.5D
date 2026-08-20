@@ -3678,16 +3678,44 @@ static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL 
 
 
 /*
- * §8. The worker half of a miss: reserve the rectangle and take a private copy
- * of the texels. No SDL_GPU, no page texture, no upload.
+ * CUT-06 FIX (L9 residual): upload to a rectangle the claim section already
+ * reserved. The reserve used to live in atlas_place_and_upload / defer, AFTER
+ * the entry had been published in the hash - so between publish and placement
+ * every other producer that found the entry staged records with page 0 and
+ * ax/ay (0,0), and the window lasted a whole synchronous upload (fence
+ * included) on the owner path. Measured: 75 such records in one Yoshi L9
+ * capture frame, every run. Now the rect is placed under q5_meta BEFORE
+ * q5_hash_insert, and this function only realizes the page and uploads.
+ */
+static bool atlas_upload_reserved(gpu3_sprite_t *s, int w, int h, const PIXVAL *idx)
+{
+	if(  !q5_realize_page( s->page )  ) { return false; }
+	if(  s->page < 0  ||  s->page >= GPU3_ATLAS_MAX_PAGES  ||  !g_atlas[s->page]  ) {
+		fail( "atlas entry reserved on page %d, which has no texture", s->page );
+		return false;
+	}
+	q5_note( Q5_UPLOAD_R16_SUB );
+	if(  SDL_GetCurrentThreadID() == g_window_thread  ) { q5_owner_uploads++; }
+	else                                               { q5_worker_uploads++; }
+	if(  !upload_r16_sub( g_atlas[s->page], s->ax, s->ay, w, h, idx )  ) { return false; }
+	q5_set_state( s, GPU3_AT_READY );
+	q5_ready_transitions++;
+	g_stats.at_entries++;
+	g_stats.at_used_texels += (long)w * (long)h;
+	return true;
+}
+
+
+/*
+ * §8. The worker half of a miss: take a private copy of the texels and queue
+ * them. No SDL_GPU, no page texture, no upload. CUT-06: the rectangle is
+ * reserved by the CLAIM section (before the hash publish); by the time any
+ * thread can find this entry its coordinates are final.
  */
 static bool q5_defer_upload(gpu3_sprite_t *s, int entry, int w, int h, const PIXVAL *idx)
 {
 	gpu3_atlas_rect_t r;
-	if(  !q5_reserve_rect( w, h, &r )  ) { q5_set_state( s, GPU3_AT_FAILED ); return false; }
-	s->page = r.page; s->ax = r.x; s->ay = r.y;
-	s->tex = NULL;
-	q5_set_state( s, GPU3_AT_RESERVED );
+	r.page = s->page; r.x = s->ax; r.y = s->ay;
 
 	if(  q5_n_req >= q5_cap_req  ) {
 		const int cap = q5_cap_req ? q5_cap_req * 2 : 64;
@@ -3914,6 +3942,7 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 	}
 	int  q5_claimed = -1;
 	bool q5_deferred = false;
+	bool q5_placed = false;
 	if(  q5_found < 0  ) {
 		if(  g_n_sprites >= GPU3_MAX_SPRITES  ) {
 			q5_unlock();
@@ -3927,12 +3956,31 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 		ns->key = real_key; ns->w = w; ns->h = h; ns->rows = rows;
 		ns->up_player = player; ns->up_night = night; ns->up_blend = blend;
 		ns->state = GPU3_AT_MISSING; ns->req_id = -1;
-		q5_hash_insert( real_key, q5_claimed );   // under q5_meta, entry initialised above
+		/*
+		 * CUT-06 FIX (L9 residual): place the atlas rectangle BEFORE the entry
+		 * becomes findable. The reserve is pure CPU and the packer is designed
+		 * to run under q5_meta (§33); what must NOT be inside the lock - the
+		 * page texture and the upload - stays outside. Publishing first and
+		 * placing later left a window (a whole fenced upload long, on the owner
+		 * path) in which other producers staged draws of this entry with
+		 * page 0 / ax,ay (0,0) - the intermittent missing-object residual at
+		 * the most zoomed-out levels.
+		 */
+		if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  idx  ) {
+			gpu3_atlas_rect_t nr;
+			if(  q5_reserve_rect( w, rows, &nr )  ) {
+				ns->page = nr.page; ns->ax = nr.x; ns->ay = nr.y;
+				ns->tex = NULL;
+				q5_set_state( ns, GPU3_AT_RESERVED );
+				q5_placed = true;
+			}
+		}
+		q5_hash_insert( real_key, q5_claimed );   // under q5_meta, entry initialised AND placed above
 		q5_reservations++;
 		q5_sprites_plain++;
 		SDL_AddAtomicInt( &q5_sprites_atomic, 1 );
 		const bool owner = SDL_GetCurrentThreadID() == g_window_thread;
-		if(  g_sprite_path == GPU3_SPRITE_ATLAS  &&  !owner  &&  idx
+		if(  q5_placed  &&  !owner
 		     &&  g_cmd_path == GPU3_COMMANDS_UNIFIED
 		     &&  q5_ctl != Q5_CTL_WORKER_UPLOAD  ) {
 			q5_deferred = q5_defer_upload( ns, q5_claimed, w, rows, idx );
@@ -3948,7 +3996,13 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 			// The owner, the legacy path, or the control that puts the direct
 			// worker upload back: realise it now, outside the lock.
 			if(  g_sprite_path == GPU3_SPRITE_ATLAS  ) {
-				if(  !atlas_place_and_upload( ns, w, rows, idx )  ) { return false; }
+				// CUT-06 FIX: the rect was reserved inside the claim section;
+				// only realize + upload remain out here. The fallback covers a
+				// reserve refusal (atlas pressure) with the old behaviour.
+				if(  q5_placed  ) {
+					if(  !atlas_upload_reserved( ns, w, rows, idx )  ) { return false; }
+				}
+				else if(  !atlas_place_and_upload( ns, w, rows, idx )  ) { return false; }
 			}
 			else {
 				SDL_GPUTexture *t = make_r16( w, rows, SDL_GPU_TEXTUREUSAGE_SAMPLER );
@@ -8623,7 +8677,11 @@ void gpu3_atlas_health(long out[6])
 /// Research only; called between frames from the Q12 harness.
 void gpu3_dump_atlas_pages(const char *dir)
 {
-	if(  !g_dev  ||  g_in_frame  ) { return; }
+	if(  !g_dev  ||  g_in_frame  ) {
+		fprintf( stderr, "gpu3_dump_atlas_pages: refused (dev=%d in_frame=%d)\n",
+		         g_dev ? 1 : 0, g_in_frame ? 1 : 0 );
+		return;
+	}
 	for(  int p = 0;  p < GPU3_ATLAS_MAX_PAGES;  p++  ) {
 		if(  !g_atlas[p]  ) { continue; }
 		const size_t bytes = (size_t)g_atlas_size * (size_t)g_atlas_size * sizeof(PIXVAL);
