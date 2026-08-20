@@ -645,6 +645,7 @@ static long q4b_swaps_done = 0;
 static FILE *q4b_prog = NULL;
 static FILE *q4b_bc   = NULL;    ///< rewritten per chunk: where it died
 static FILE *q4b_ord  = NULL;    ///< CUT-05 §12: the merged chunk order per replay
+static FILE *q4b_rec_dump = NULL; ///< CUT-05 §12b: per-record dump, leftmost strip only
 static long  q4b_frame_no = 0;
 
 /// §14: the owner sealing a chunk a worker still has open. If this is ever
@@ -2502,6 +2503,14 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		if(  !q4b_bc  ) { dbg->error( "q4b", "cannot write breadcrumb file %s", bf ); }
 	}
 	if(  SDL_getenv( "SIMUTRANS_Q26_4B_OVL" )  ) { q4b_ovl_on = 1; }
+	// CUT-05 §12b: per-record dump of the chunks that stay inside the leftmost
+	// screen strip, to name the records one run stages and the other does not.
+	if(  const char *rf = SDL_getenv( "SIMUTRANS_Q4B_RECDUMP" )  ) {
+		q4b_rec_dump = fopen( rf, "w" );
+		if(  q4b_rec_dump  ) {
+			fprintf( q4b_rec_dump, "frame,slot,chunk_id,k,kind,flags,x0,y0,x1,y1,ax,ay,ow,oh\n" );
+		}
+	}
 	// CUT-05 §12: the merged chunk order, one line per chunk per replay, with
 	// the chunk's record bounds - the evidence "WHICH commands reorder" needs.
 	if(  const char *of = SDL_getenv( "SIMUTRANS_Q4B_ORDER" )  ) {
@@ -6569,6 +6578,22 @@ static void q4b_replay_all()
 		last_seq = ch->open_seq;
 
 		last_chunk_id = ch->id; last_slot = (Sint32)slot; last_open_seq = ch->open_seq;
+		if(  q4b_rec_dump  ) {
+			// Every record TOUCHING the leftmost strip (x0 < 120), whatever chunk
+			// carries it - the per-chunk filter hid mis-binned records.
+			for(  int k = 0;  k < ch->count;  k++  ) {
+				const q4b_rec_t *r = &q4b_stage[slot].rec[ch->first + k];
+				if(  r->x0 >= 120  ) { continue; }
+				int ax = -1, ay = -1, ow = -1, oh = -1;
+				if(  r->kind == Q4B_SPRITE  ) {
+					ax = r->p.sprite.ax; ay = r->p.sprite.ay;
+					ow = r->p.sprite.w;  oh = r->p.sprite.h;
+				}
+				fprintf( q4b_rec_dump, "%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+				         q4b_frame_no, slot, (int)ch->id, k, (int)r->kind, (int)r->flags,
+				         (int)r->x0, (int)r->y0, (int)r->x1, (int)r->y1, ax, ay, ow, oh );
+			}
+		}
 		if(  q4b_ord  ) {
 			// CUT-05 §12. One walk over the chunk's records, only when tracing.
 			Sint32 bx0 = INT32_MAX, by0 = INT32_MAX, bx1 = INT32_MIN, by1 = INT32_MIN;
@@ -8412,6 +8437,22 @@ unsigned long long gpu3_cmd_owner()    { return (unsigned long long)g_cmd_owner;
 long gpu3_wrong_thread_uses()          { return SDL_GetAtomicInt( &q26_wrong_total ); }
 
 const gpu3_stats_t *gpu3_stats()      { return &g_stats; }
+
+void gpu3_atlas_health(long out[6])
+{
+	long ready = 0, reserved = 0, pending = 0, failed = 0;
+	for(  int i = 0;  i < g_n_sprites;  i++  ) {
+		switch(  g_sprites[i].state  ) {
+			case GPU3_AT_READY:          ready++;    break;
+			case GPU3_AT_RESERVED:       reserved++; break;
+			case GPU3_AT_PENDING_UPLOAD: pending++;  break;
+			case GPU3_AT_FAILED:         failed++;   break;
+			default: break;
+		}
+	}
+	out[0] = g_n_sprites; out[1] = ready; out[2] = reserved;
+	out[3] = pending; out[4] = failed; out[5] = g_stats.at_place_failures;
+}
 const char *gpu3_driver()             { return g_driver ? g_driver : "(none)"; }
 const char *gpu3_device_name()        { return g_devname; }
 const char *gpu3_shader_format()      { return g_shader_suffix ? g_shader_suffix : "(none)"; }

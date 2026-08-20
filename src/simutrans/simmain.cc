@@ -2054,6 +2054,15 @@ int simu_main(int argc, char** argv)
 					fprintf(stderr, "Q12: forced daynight level %d\n", (int)env_t::daynight_level);
 					fflush(stderr);
 				}
+				// Q12_STATIC pins the content-level nondeterminism vectors CUT-05
+				// found in the captures: the cursor-proximity hiding (the mouse is
+				// part of the picture) and the wall-clock water animation.
+				if(  getenv("Q12_STATIC")  ) {
+					env_t::hide_under_cursor = false;
+					env_t::water_animation = 0;
+					fprintf(stderr, "Q12: static scene (hide_under_cursor off, water animation off)\n");
+					fflush(stderr);
+				}
 				// stress cycles first: walk the whole ladder repeatedly so the
 				// per-level caches fill, refill and (under pressure) flush
 				for(  int cyc = 1;  cyc < q12_cycles;  cyc++  ) {
@@ -2098,6 +2107,17 @@ int simu_main(int argc, char** argv)
 					const scr_size q12_ss = gfx->get_screen_size();
 					gfx->take_screenshot(scr_rect(0, 0, q12_ss.w, q12_ss.h), q12_fn);
 					fprintf(stderr, "Q12: zoomshot level %d -> %s\n", z, q12_fn);
+#ifdef USE_SIMGRAPH_GPU3
+					{
+						// CUT-05: sprite-table health per level - the sticky
+						// per-run invisible-objects forensics needs it before exit().
+						long q12_ah[6];
+						gpu3_atlas_health(q12_ah);
+						fprintf(stderr, "Q12: atlas health L%d entries=%ld ready=%ld reserved=%ld pending=%ld failed=%ld place_failures=%ld\n",
+						        z, q12_ah[0], q12_ah[1], q12_ah[2], q12_ah[3], q12_ah[4], q12_ah[5]);
+						fflush(stderr);
+					}
+#endif
 					{
 						char q12_wf[1024];
 						sprintf(q12_wf, "%s/working-set.txt", q12_zs);

@@ -828,4 +828,9 @@ enum gpu3_prof_stage_t {
 extern bool gpu3_prof_on;
 void gpu3_prof_note(int stage, uint64 ns);
 
+/// CUT-05 forensics: the sprite-table health at a point in time. out[0..5] =
+/// entries, ready, reserved, pending, failed, place_failures. Missing entries
+/// (state 0) are entries-ready-reserved-pending-failed.
+void gpu3_atlas_health(long out[6]);
+
 #endif
