@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <chrono>   // CUT-08: dr_time_ns
 
 #ifdef __HAIKU__
 #include <Message.h>
@@ -1545,4 +1546,17 @@ int sysmain(int const argc, char** const argv)
 	// Cleanup for dynamic allocation, probably unnescescary.
 	delete[] pathname;
 #endif
+}
+
+
+/*
+ * CUT-08 §11. A monotonic nanosecond clock for the measurement harness. It is
+ * deliberately NOT dr_time(): that one is milliseconds and every backend has
+ * its own, so a decomposition built on it would be a different clock per
+ * platform as well as too coarse to see a phase.
+ */
+uint64 dr_time_ns()
+{
+	return (uint64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch() ).count();
 }

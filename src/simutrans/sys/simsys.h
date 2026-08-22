@@ -225,6 +225,33 @@ void GetEvents();
 uint8 dr_get_max_threads();
 
 uint32 dr_time();
+
+/*
+ * CUT-08. dr_time() is milliseconds, which is coarser than the phases this
+ * work has to separate: a software frame at the near zoom takes less than one
+ * of its ticks, so every distribution built on it is an artefact of the clock.
+ * This one is monotonic nanoseconds, and the measurement harness uses it.
+ */
+uint64 dr_time_ns();
+
+/*
+ * CUT-08 §35. What the flush is made of, on whichever backend is compiled in.
+ * Distinct from SIMUTRANS_S3_TIMING, which also changes the upload path it
+ * measures; these only read the clock.
+ */
+enum dr_c8_t {
+	DR_C8_FB_FLUSH = 0,   ///< flush_framebuffer
+	DR_C8_TEX_UPDATE,     ///< the framebuffer -> texture copy (software only)
+	DR_C8_RENDER,         ///< the blit into the render target (software only)
+	DR_C8_PRESENT,        ///< the present call
+	DR_C8_DRIVERS,        ///< resize/input/fullscreen/quit polling
+	DR_C8_N
+};
+void dr_c8_enable(bool on);
+void dr_c8_reset();
+void dr_c8_read(double us[DR_C8_N]);
+const char *dr_c8_name(int i);
+
 void dr_sleep(uint32 millisec);
 
 // error message in case of fatal events

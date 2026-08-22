@@ -221,3 +221,14 @@ int main(int argc, char **argv)
 
 
 
+
+
+/*
+ * CUT-08 §35. This backend is not the one the performance work measures; the
+ * probes exist so the tree still links when it is selected, and they report
+ * nothing rather than pretending to.
+ */
+void dr_c8_enable(bool) {}
+void dr_c8_reset() {}
+void dr_c8_read(double us[DR_C8_N]) { for(  int i = 0;  i < DR_C8_N;  i++  ) { us[i] = 0.0; } }
+const char *dr_c8_name(int) { return "unmeasured"; }

@@ -22,6 +22,8 @@
 #include "../dataobj/environment.h"
 #include "../obj/zeiger.h"
 #include "../utils/simrandom.h"
+#include "../simintr.h"      // CUT-08: the world phase's two sub-buckets
+#include "../sys/simsys.h"   // CUT-08: dr_time_ns
 
 uint16 win_get_statusbar_height(); // simwin.h
 
@@ -448,9 +450,19 @@ void main_view_t::display(bool force_dirty)
 		// the last we can run ourselves, setting clip_wh to the screen edge instead of wh_x (in case disp_width % num_threads != 0)
 		gfx->clear_all_poly_clip( env_t::num_threads - 1 );
 		gfx->set_clip_rect( lt_x, clip_rr.y, clip_rr.w, clip_rr.h, env_t::num_threads - 1, false);
+		// CUT-08 §15: the owner's own strip and the wait for the others are two
+		// different answers to "where did the world phase go", and on the GPU
+		// path they are not interchangeable - the owner is also the only thread
+		// allowed to touch the device.
+		const uint64 c8_o0 = intr_c8_on() ? dr_time_ns() : 0;
 		display_region( koord( lt_x - IMG_SIZE / 2, clip_rr.y ), koord( clip_rr.x + clip_rr.w + IMG_SIZE, clip_rr.h ), y_min, dpy_height + 4 * 4, false, true, env_t::num_threads - 1 );
+		const uint64 c8_o1 = intr_c8_on() ? dr_time_ns() : 0;
 
 		simthread_barrier_wait( &display_barrier_end );
+		if(  intr_c8_on()  ) {
+			intr_c8_add( C8_PH_W_OWN,  c8_o1 - c8_o0 );
+			intr_c8_add( C8_PH_W_WAIT, dr_time_ns() - c8_o1 );
+		}
 
 		gfx->clear_all_poly_clip( CLIP_NUM_DEFAULT_VALUE );
 		gfx->set_clip_rect(clip_rr.x, clip_rr.y, clip_rr.w, clip_rr.h CLIP_NUM_DEFAULT, false);

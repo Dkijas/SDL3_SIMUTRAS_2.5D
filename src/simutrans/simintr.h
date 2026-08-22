@@ -25,6 +25,35 @@ void set_frame_time(uint32 ms);
 
 void intr_refresh_display(bool dirty);
 
+/*
+ * CUT-08. The five phases one displayed frame is made of, measured at the one
+ * place where they mean the same thing on the software renderer and on the GPU
+ * path. Exclusive and exhaustive, so residual = total - sum is meaningful.
+ */
+enum c8_phase_t {
+	C8_PH_WATER = 0,   ///< wasser_t::prepare_for_refresh
+	C8_PH_PREPARE,     ///< dr_prepare_flush: begin the frame
+	C8_PH_WORLD,       ///< main_view->display: the map itself
+	C8_PH_GUI,         ///< win_display_flush: windows, toolbars, ticker
+	C8_PH_FLUSH,       ///< dr_flush: submit and present
+	/*
+	 * The two below are SUB-buckets of C8_PH_WORLD, not siblings. The map is
+	 * drawn by several threads and the window thread draws the last strip
+	 * itself, so "world" is setup + the owner's own strip + waiting at the end
+	 * barrier + overlays. They are reported separately and must NOT be added
+	 * into the frame total, which the first five already tile exactly.
+	 */
+	C8_PH_W_OWN,       ///< the strip the window thread draws itself
+	C8_PH_W_WAIT,      ///< waiting at the display end barrier for the workers
+	C8_PH_N
+};
+void intr_c8_enable(bool on);
+bool intr_c8_on();
+void intr_c8_add(int slot, uint64 ns);
+void intr_c8_reset();
+void intr_c8_read(double us[C8_PH_N]);
+const char *intr_c8_phase_name(int i);
+
 void intr_set_view(main_view_t *view);
 
 void intr_set_last_time(uint32 time);

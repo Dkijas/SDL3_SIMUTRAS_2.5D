@@ -1806,11 +1806,48 @@ static void fullscreen_driver()
 }
 
 
+/*
+ * CUT-08 §35. What dr_flush is made of, for BOTH renderers.
+ *
+ * These are not the existing SIMUTRANS_S3_TIMING probes and must not be
+ * confused with them: that switch also replaces SDL_UpdateTexture with a
+ * hand-written row copy and turns the dirty-tile path off, so it changes the
+ * work as well as measuring it. §14 calls that instrumentation that cannot be
+ * treated as authoritative, and it is the reason this second set exists.
+ */
+static uint64 c8_fl_ns[DR_C8_N];
+static bool   c8_fl_on = false;
+
+void dr_c8_enable(bool on) { c8_fl_on = on; }
+void dr_c8_reset()         { memset( c8_fl_ns, 0, sizeof(c8_fl_ns) ); }
+
+void dr_c8_read(double us[DR_C8_N])
+{
+	for(  int i = 0;  i < DR_C8_N;  i++  ) { us[i] = (double)c8_fl_ns[i] / 1000.0; }
+}
+
+const char *dr_c8_name(int i)
+{
+	static const char *n[DR_C8_N] = { "fb_flush", "tex_update", "render", "present", "drivers" };
+	return (i >= 0 && i < DR_C8_N) ? n[i] : "?";
+}
+
+#define C8_FL(slot, expr)                                                     \
+	do {                                                                      \
+		if(  c8_fl_on  ) {                                                    \
+			const uint64 c8t0 = SDL_GetTicksNS();                             \
+			expr;                                                             \
+			c8_fl_ns[slot] += SDL_GetTicksNS() - c8t0;                        \
+		}                                                                     \
+		else { expr; }                                                        \
+	} while(0)
+
+
 void dr_flush()
 {
 	const uint64 t_frame0 = timing_on ? SDL_GetTicksNS() : 0;
 	frame_no++;
-	gfx->flush_framebuffer();
+	C8_FL( DR_C8_FB_FLUSH, gfx->flush_framebuffer() );
 
 	if(  gpu_mode  ) {
 		// simgraph_gpu3 has already submitted and presented. There is no
@@ -1818,10 +1855,7 @@ void dr_flush()
 		// thing left is the instrumentation that drives resize, input,
 		// fullscreen and quit - which is exactly what makes those Q16a controls
 		// reusable here instead of rewritten.
-		resize_driver();
-		input_driver();
-		fullscreen_driver();
-		quit_driver();
+		C8_FL( DR_C8_DRIVERS, { resize_driver(); input_driver(); fullscreen_driver(); quit_driver(); } );
 		if(  timing_on  ) { timing_add( &t_flush, SDL_GetTicksNS() - t_frame0 ); }
 		return;
 	}
@@ -1858,7 +1892,8 @@ void dr_flush()
 		if(  timing_on  ) { timing_add( &t_copy, SDL_GetTicksNS() - t0 ); }
 	}
 	else if(  !use_dirty_tiles  ) {
-		SDL_UpdateTexture( screen_tx, NULL, framebuffer, fb_pitch * (int)sizeof(PIXVAL) );
+		C8_FL( DR_C8_TEX_UPDATE,
+		       SDL_UpdateTexture( screen_tx, NULL, framebuffer, fb_pitch * (int)sizeof(PIXVAL) ) );
 		stat_full_updates++;
 		stat_bytes_copied += (unsigned long long)fb_bytes;
 	}
@@ -1868,7 +1903,7 @@ void dr_flush()
 	// so the alignment padding never reaches the window.
 	const SDL_FRect src = { 0.0f, 0.0f, (float)cw, (float)ch };
 	const uint64 t_r0 = timing_on ? SDL_GetTicksNS() : 0;
-	SDL_RenderTexture( renderer, screen_tx, &src, NULL );
+	C8_FL( DR_C8_RENDER, SDL_RenderTexture( renderer, screen_tx, &src, NULL ) );
 	if(  timing_on  ) { timing_add( &t_render, SDL_GetTicksNS() - t_r0 ); }
 
 	if(  pattern_control_active()  &&
@@ -1879,14 +1914,11 @@ void dr_flush()
 	}
 
 	const uint64 t_p0 = timing_on ? SDL_GetTicksNS() : 0;
-	SDL_RenderPresent( renderer );
+	C8_FL( DR_C8_PRESENT, SDL_RenderPresent( renderer ) );
 	if(  timing_on  ) { timing_add( &t_present, SDL_GetTicksNS() - t_p0 ); }
 	stat_presents++;
 
-	resize_driver();
-	input_driver();
-	fullscreen_driver();
-	quit_driver();
+	C8_FL( DR_C8_DRIVERS, { resize_driver(); input_driver(); fullscreen_driver(); quit_driver(); } );
 
 	if(  timing_on  ) { timing_add( &t_flush, SDL_GetTicksNS() - t_frame0 ); }
 }

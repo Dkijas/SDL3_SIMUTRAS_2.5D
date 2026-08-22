@@ -851,4 +851,85 @@ long gpu3_lost_commands();
 /// it is the only remaining path where a run outlives a drain.
 long gpu3_emit_drains();
 
+
+/* ------------------------------------------------------------------------ */
+/* CUT-08: frame-time decomposition                                           */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The stages the owner's frame is actually made of. They are all EXCLUSIVE of
+ * one another: every probe subtracts what its children claimed. That matters
+ * here rather than being a formality, because the drain re-enters itself - a
+ * record replayed on the owner can fill the pending window and execute the
+ * whole schedule from inside the replay, so a naive replay timer would contain
+ * an entire execution and the columns would add up to more than the frame.
+ *
+ * Consequence worth stating: at probe level 1 SNAP/PASS/BIND/DRAW are not
+ * measured at all, so their time stays inside EMIT. At level 2 they are split
+ * out and EMIT is what remains of the executor's loop. The same column means
+ * different things at the two levels, so every table names the level.
+ */
+enum gpu3_c8_stage_t {
+	GPU3_C8_REPLAY = 0,   ///< q4b_replay_all: staged producer records -> Q21
+	GPU3_C8_SCHED,        ///< gpu3_cl_flush: dependency scheduling into runs
+	GPU3_C8_VBUILD,       ///< building the vertices for every run
+	GPU3_C8_VUPLOAD,      ///< vertex buffer map/copy/unmap + its copy pass
+	GPU3_C8_SNAP,         ///< background copy passes (the EXACT-mode snapshots)
+	GPU3_C8_PASS,         ///< render pass close/open
+	GPU3_C8_BIND,         ///< pipeline, samplers, uniforms, vertex buffer
+	GPU3_C8_DRAW,         ///< SDL_DrawGPUPrimitives
+	GPU3_C8_EMIT,         ///< the run loop, minus the four above at level 2
+	GPU3_C8_ATLASUP,      ///< sprite/coverage uploads into the atlas
+	GPU3_C8_ACQUIRE,      ///< swapchain acquisition (this is where vsync blocks)
+	GPU3_C8_PRESENT,      ///< recording the presentation pass
+	GPU3_C8_SUBMIT,       ///< SDL_SubmitGPUCommandBuffer
+	GPU3_C8_FENCE,        ///< optional: waiting for the GPU to finish the frame
+	GPU3_C8_N
+};
+
+/*
+ * Counters, cumulative. The caller diffs them across a frame; nothing in the
+ * renderer is reset per frame for CUT-08, so a probe that is off costs the
+ * renderer nothing at all.
+ */
+enum gpu3_c8_counter_t {
+	GPU3_C8C_RUNS = 0, GPU3_C8C_DRAWS, GPU3_C8C_PASSES, GPU3_C8C_PASS_BREAKS,
+	GPU3_C8C_COPY_PASSES, GPU3_C8C_SUBMITS, GPU3_C8C_EXECUTIONS,
+	GPU3_C8C_AT_PAGES, GPU3_C8C_AT_UPLOADS, GPU3_C8C_AT_UPLOAD_BYTES,
+	GPU3_C8C_VERTEX_BYTES, GPU3_C8C_SNAP_CREATED, GPU3_C8C_SNAP_REUSED,
+	GPU3_C8C_SNAP_TEXELS, GPU3_C8C_PAGE_SWITCHES, GPU3_C8C_UPLOADS,
+	GPU3_C8C_UPLOAD_BYTES, GPU3_C8C_SPRITES, GPU3_C8C_TEXTS, GPU3_C8C_SOLIDS,
+	GPU3_C8C_PIPELINE_SWITCHES, GPU3_C8C_XFER_CREATED, GPU3_C8C_TEX_CREATED,
+	GPU3_C8C_PRESENT_DRAWS, GPU3_C8C_CL_COMMANDS, GPU3_C8C_FENCE_WAITS,
+	GPU3_C8C_N
+};
+
+/// 0 = off (one predictable branch per probe), 1 = frame stages, 2 = adds the
+/// per-run stages inside the executor. Set from SIMUTRANS_C8 as well.
+void gpu3_c8_set_level(int lvl);
+int  gpu3_c8_level();
+
+/// §27/§28. Submit with a fence and wait for it, so the frame's GPU execution
+/// is a measured duration instead of an assumption. Serialises the frame: it is
+/// a probe, not a benchmark setting.
+void gpu3_c8_set_fence(bool on);
+bool gpu3_c8_fence();
+
+void gpu3_c8_reset();
+void gpu3_c8_read(double us[GPU3_C8_N], long calls[GPU3_C8_N]);
+void gpu3_c8_counters(long long out[GPU3_C8C_N]);
+const char *gpu3_c8_stage_name(int i);
+const char *gpu3_c8_counter_name(int i);
+
+/// §42 positive controls: deliberate perturbations that must move a specific
+/// metric. Off unless SIMUTRANS_C8_CONTROL names one.
+enum gpu3_c8_control_t {
+	GPU3_C8_CTL_NONE = 0,
+	GPU3_C8_CTL_SPLIT_RUNS,   ///< cap every run at one command -> run count up
+	GPU3_C8_CTL_EXTRA_PASS,   ///< close the pass after every run -> passes up
+	GPU3_C8_CTL_SLEEP_SUBMIT, ///< burn 200us at submit -> submit_ms up
+	GPU3_C8_CTL_REUPLOAD      ///< re-upload the vertex buffer twice -> bytes up
+};
+int gpu3_c8_control();
+
 #endif

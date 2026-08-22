@@ -183,6 +183,10 @@ const gpu3_cmd_t *gpu3_cl_cmd(int i);
 const gpu3_cl_stats_t *gpu3_cl_stats();
 void gpu3_cl_report();
 
+/// CUT-08 §42 control 1: cap every run at one command, so run count becomes a
+/// variable the timing can be tested against. Set once, before any drawing.
+extern bool g_c8_split_runs;
+
 /// §8: the execution trace. Recorded only when asked for, because it is one
 /// line per command and the stress scenes have a million of them.
 void gpu3_cl_trace_enable(bool on);

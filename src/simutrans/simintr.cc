@@ -73,20 +73,67 @@ void set_frame_time(uint32 time)
 }
 
 
+/*
+ * CUT-08 §15/§45. The frame's top-level phases, measured where they are the
+ * same five things for every renderer. This is the only decomposition both the
+ * software renderer and the GPU path can be held to side by side, which is
+ * what §9 and §35 require - a GPU-only breakdown cannot explain a gap against
+ * a baseline it never measures.
+ *
+ * The five buckets are mutually exclusive and they tile the call, so
+ * accounted = sum and residual = total - sum is a real number rather than a
+ * hopeful one.
+ */
+static uint64 c8_ph_ns[C8_PH_N];
+static bool   c8_ph_on = false;
+
+void intr_c8_enable(bool on) { c8_ph_on = on; }
+bool intr_c8_on()            { return c8_ph_on; }
+void intr_c8_reset()         { memset( c8_ph_ns, 0, sizeof(c8_ph_ns) ); }
+
+/// For the two sub-buckets, which have to be measured where the work is - in
+/// the view's threaded dispatch - rather than around the call from here.
+void intr_c8_add(int slot, uint64 ns)
+{
+	if(  c8_ph_on  &&  slot >= 0  &&  slot < C8_PH_N  ) { c8_ph_ns[slot] += ns; }
+}
+
+void intr_c8_read(double us[C8_PH_N])
+{
+	for(  int i = 0;  i < C8_PH_N;  i++  ) { us[i] = (double)c8_ph_ns[i] / 1000.0; }
+}
+
+const char *intr_c8_phase_name(int i)
+{
+	static const char *n[C8_PH_N] = { "water", "prepare", "world", "gui", "flush",
+	                                  "w_own", "w_wait" };
+	return (i >= 0 && i < C8_PH_N) ? n[i] : "?";
+}
+
+#define C8_PH(slot, expr)                                                     \
+	do {                                                                      \
+		if(  c8_ph_on  ) {                                                    \
+			const uint64 c8t0 = dr_time_ns();                                 \
+			expr;                                                             \
+			c8_ph_ns[slot] += dr_time_ns() - c8t0;                            \
+		}                                                                     \
+		else { expr; }                                                        \
+	} while(0)
+
 void intr_refresh_display(bool dirty)
 {
 #if COLOUR_DEPTH != 0
-	wasser_t::prepare_for_refresh();
-	dr_prepare_flush();
-	main_view->display( dirty );
+	C8_PH( C8_PH_WATER,   wasser_t::prepare_for_refresh() );
+	C8_PH( C8_PH_PREPARE, dr_prepare_flush() );
+	C8_PH( C8_PH_WORLD,   main_view->display( dirty ) );
 	if(  env_t::player_finance_display_account  ) {
-		win_display_flush( (double)world()->get_active_player()->get_finance()->get_account_balance()/100.0 );
+		C8_PH( C8_PH_GUI, win_display_flush( (double)world()->get_active_player()->get_finance()->get_account_balance()/100.0 ) );
 	}
 	else {
-		win_display_flush( (double)world()->get_active_player()->get_finance()->get_netwealth()/100.0 );
+		C8_PH( C8_PH_GUI, win_display_flush( (double)world()->get_active_player()->get_finance()->get_netwealth()/100.0 ) );
 	}
 	// with a switch statement more types could be supported ...
-	dr_flush();
+	C8_PH( C8_PH_FLUSH, dr_flush() );
 #else
 	(void)dirty;
 #endif

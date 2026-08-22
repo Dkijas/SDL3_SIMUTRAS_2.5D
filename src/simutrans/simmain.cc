@@ -2041,6 +2041,14 @@ int simu_main(int argc, char** argv)
 		{
 			const char *q12_zs = getenv("Q12_ZOOMSHOT");
 			if(  q12_zs  &&  *q12_zs  ) {
+				// CUT-08 §14. One switch, three states, and the renderer reads
+				// the same variable for its own probes: a campaign cannot end up
+				// with the frame phases on and the GPU stages off.
+				if(  const char *c8lv = getenv( "SIMUTRANS_C8" )  ) {
+					const bool c8_on = atoi( c8lv ) > 0;
+					intr_c8_enable( c8_on );
+					dr_c8_enable( c8_on );
+				}
 				const bool q12_cap = getenv("Q12_CAPTURE") != NULL;
 				int q12_cycles = 1;
 				if(  const char *cy = getenv("Q12_ZOOM_CYCLES")  ) { q12_cycles = atoi(cy); if(q12_cycles < 1) q12_cycles = 1; }
@@ -2160,6 +2168,84 @@ int simu_main(int argc, char** argv)
 							fclose(q12_w);
 						}
 					}
+					/*
+					 * CUT-08 §11/§15/§16. The frame-time distribution and the
+					 * decomposition, one row per frame.
+					 *
+					 * The block above reports thirty frames through dr_time(),
+					 * which is milliseconds: at the near zoom levels a software
+					 * frame is under one tick, so its "distribution" is an
+					 * artefact of the clock. This one uses the nanosecond clock,
+					 * takes the sample count from the caller, discards a warm-up
+					 * window, and writes every frame out instead of a mean - a
+					 * mean cannot answer a p99 and §11 asks for one.
+					 */
+					if(  const char *c8b = getenv( "SIMUTRANS_C8_BENCH" )  ) {
+						const char *c8lv = getenv( "SIMUTRANS_C8_LEVEL" );
+						if(  !c8lv  ||  atoi( c8lv ) == z  ) {
+							const int c8_n    = max( 1, atoi( c8b ) );
+							const char *c8w   = getenv( "SIMUTRANS_C8_WARM" );
+							const int c8_warm = c8w ? atoi( c8w ) : 30;
+
+							// §13: first-use pipeline and shader creation, and the
+							// upload of everything this level newly sees, must not
+							// land in the steady-state window.
+							for(  int i = 0;  i < c8_warm;  i++  ) {
+								welt->set_dirty();
+								intr_refresh_display( true );
+							}
+
+							char c8_fn[1024];
+							sprintf( c8_fn, "%s/c8-frames-L%d.csv", q12_zs, z );
+							FILE *c8_f = fopen( c8_fn, "w" );
+							if(  c8_f  ) {
+								fprintf( c8_f, "frame,total_us" );
+								for(  int i = 0;  i < C8_PH_N;  i++  ) { fprintf( c8_f, ",ph_%s", intr_c8_phase_name( i ) ); }
+								for(  int i = 0;  i < DR_C8_N;  i++  ) { fprintf( c8_f, ",fl_%s", dr_c8_name( i ) ); }
+#ifdef USE_SIMGRAPH_GPU3
+								for(  int i = 0;  i < GPU3_C8_N;  i++  )  { fprintf( c8_f, ",g_%s", gpu3_c8_stage_name( i ) ); }
+								for(  int i = 0;  i < GPU3_C8_N;  i++  )  { fprintf( c8_f, ",n_%s", gpu3_c8_stage_name( i ) ); }
+								for(  int i = 0;  i < GPU3_C8C_N;  i++  ) { fprintf( c8_f, ",c_%s", gpu3_c8_counter_name( i ) ); }
+#endif
+								fprintf( c8_f, "\n" );
+
+								for(  int i = 0;  i < c8_n;  i++  ) {
+									intr_c8_reset();
+									dr_c8_reset();
+#ifdef USE_SIMGRAPH_GPU3
+									long long c8_c0[GPU3_C8C_N], c8_c1[GPU3_C8C_N];
+									gpu3_c8_reset();
+									gpu3_c8_counters( c8_c0 );
+#endif
+									welt->set_dirty();
+									const uint64 c8_t0 = dr_time_ns();
+									intr_refresh_display( true );
+									const uint64 c8_t1 = dr_time_ns();
+
+									double c8_ph[C8_PH_N], c8_fl[DR_C8_N];
+									intr_c8_read( c8_ph );
+									dr_c8_read( c8_fl );
+									fprintf( c8_f, "%d,%.3f", i, (double)(c8_t1 - c8_t0) / 1000.0 );
+									for(  int k = 0;  k < C8_PH_N;  k++  ) { fprintf( c8_f, ",%.3f", c8_ph[k] ); }
+									for(  int k = 0;  k < DR_C8_N;  k++  ) { fprintf( c8_f, ",%.3f", c8_fl[k] ); }
+#ifdef USE_SIMGRAPH_GPU3
+									double c8_gs[GPU3_C8_N];
+									long   c8_gc[GPU3_C8_N];
+									gpu3_c8_read( c8_gs, c8_gc );
+									gpu3_c8_counters( c8_c1 );
+									for(  int k = 0;  k < GPU3_C8_N;  k++  )  { fprintf( c8_f, ",%.3f", c8_gs[k] ); }
+									for(  int k = 0;  k < GPU3_C8_N;  k++  )  { fprintf( c8_f, ",%ld", c8_gc[k] ); }
+									for(  int k = 0;  k < GPU3_C8C_N;  k++  ) { fprintf( c8_f, ",%lld", c8_c1[k] - c8_c0[k] ); }
+#endif
+									fprintf( c8_f, "\n" );
+								}
+								fclose( c8_f );
+								fprintf( stderr, "C8: bench L%d frames=%d warm=%d -> %s\n", z, c8_n, c8_warm, c8_fn );
+								fflush( stderr );
+							}
+						}
+					}
+
 					if(  z == MAX_ZOOM_FACTOR  ) { break; }
 					win_change_zoom_factor(false);
 				}

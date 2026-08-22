@@ -46,6 +46,9 @@ long gpu3_cl_adds_atomic() { return (long)SDL_GetAtomicInt( &q4b_add_atomic ); }
 /// Per kind, matching the batch item caps the three phases already measured.
 static const int cl_run_cap[GPU3_CMD_TYPES] = { 16384, 16384, 65536, 1, 1, 1 };
 
+/// CUT-08 §42 control 1. Set once at creation from SIMUTRANS_C8_CONTROL.
+bool g_c8_split_runs = false;
+
 
 struct cl_run_t {
 	bool   used;
@@ -510,10 +513,18 @@ int gpu3_cl_add(int type, int group, int flags, sint32 x0, sint32 y0, sint32 x1,
 		if(  !g_run[i].used  ) { continue; }
 		cl_run_t *r = &g_run[i];
 
+		/*
+		 * CUT-08 control 1 (§42). One command per run, and nothing else touched:
+		 * the same commands, in the same order, on the same pages. Runs, draws
+		 * and passes must all rise together and the picture must not change. If
+		 * frame time does not follow the run count here, H1 has no legs.
+		 */
+		const int cap = g_c8_split_runs ? 1 : cl_run_cap[type];
+
 		const bool compatible = !solo
 		                     && r->type == type
 		                     && r->group == group
-		                     && r->count < cl_run_cap[type];
+		                     && r->count < cap;
 
 		// Control 5: the legacy rule, put back inside the new scheduler. A change
 		// of kind closes everything, whether or not anything overlaps. The picture

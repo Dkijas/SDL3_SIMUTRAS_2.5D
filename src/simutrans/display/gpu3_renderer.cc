@@ -853,6 +853,124 @@ struct gpu3_prof_owner_scope_t {
 };
 
 
+/*
+ * CUT-08. The frame's decomposition.
+ *
+ * Two levels rather than one: the frame stages cost a handful of clock reads
+ * per frame and can be left on, the per-run stages cost four per run and at
+ * three thousand runs that is a number worth measuring before trusting it
+ * (§41). Level 0 is a single predictable branch on a hot static.
+ *
+ * Everything here is owner-side. The producers are parked at the display
+ * barrier whenever these accumulate, which is the same assumption the CUT-05
+ * profiler already makes about the arenas.
+ */
+static int    g_c8 = 0;
+static bool   g_c8_fence = false;
+static int    g_c8_ctl = GPU3_C8_CTL_NONE;
+static Uint64 g_c8_ns[GPU3_C8_N];
+static long   g_c8_calls[GPU3_C8_N];
+static long long g_c8_fence_waits = 0;
+
+/*
+ * §17. The buckets have to be EXCLUSIVE, and in this renderer that is not a
+ * formality: the drain re-enters itself. A record replayed on the owner can
+ * fill the pending window, and the barrier that follows executes the whole
+ * schedule from inside the replay - so a naive replay timer contains an entire
+ * execution, and the columns then add up to more than the frame.
+ *
+ * The measured evidence: replay 32.1 ms and emit 22.9 ms in a 54.8 ms frame.
+ * Adding those two to the rest gives 56.3 ms, which is 1.5 ms more wall clock
+ * than the frame had. That is how the nesting was found rather than assumed.
+ *
+ * So every scope subtracts the time its children claimed, and hands its own
+ * total up to its parent. Leaves - the calls that contain no other probe -
+ * only have to declare themselves to the parent.
+ */
+static Uint64 g_c8_child = 0;   ///< time claimed by children of the open scope
+
+static inline Uint64 c8_now()  { return g_c8      ? SDL_GetTicksNS() : 0; }
+static inline Uint64 c8_now2() { return g_c8 >= 2 ? SDL_GetTicksNS() : 0; }
+
+/// A probe with nothing else measured inside it.
+static inline void c8_leaf(int s, Uint64 t0, int need)
+{
+	if(  g_c8 >= need  ) {
+		const Uint64 el = SDL_GetTicksNS() - t0;
+		g_c8_ns[s] += el;
+		g_c8_calls[s]++;
+		g_c8_child += el;
+	}
+}
+
+static inline void c8_add(int s, Uint64 t0)  { c8_leaf( s, t0, 1 ); }
+static inline void c8_add2(int s, Uint64 t0) { c8_leaf( s, t0, 2 ); }
+
+/// Scope form, for the two phases that nest and for blocks with more than one
+/// exit: the executor returns early on any allocation failure, and a phase
+/// that only stopped its clock on the happy path would report failures as free.
+struct c8_scope_t {
+	Uint64 t0, saved;
+	int    st;
+	bool   on;
+	c8_scope_t(int s, int need = 1) : t0(0), saved(0), st(s), on(g_c8 >= need)
+	{
+		if(  on  ) { t0 = SDL_GetTicksNS(); saved = g_c8_child; g_c8_child = 0; }
+	}
+	~c8_scope_t()
+	{
+		if(  on  ) {
+			const Uint64 el = SDL_GetTicksNS() - t0;
+			g_c8_ns[st] += (el > g_c8_child) ? (el - g_c8_child) : 0;
+			g_c8_calls[st]++;
+			g_c8_child = saved + el;
+		}
+	}
+};
+
+void gpu3_c8_set_level(int lvl) { g_c8 = (lvl < 0) ? 0 : (lvl > 2 ? 2 : lvl); }
+int  gpu3_c8_level()            { return g_c8; }
+void gpu3_c8_set_fence(bool on) { g_c8_fence = on; }
+bool gpu3_c8_fence()            { return g_c8_fence; }
+int  gpu3_c8_control()          { return g_c8_ctl; }
+
+void gpu3_c8_reset()
+{
+	memset( g_c8_ns, 0, sizeof(g_c8_ns) );
+	memset( g_c8_calls, 0, sizeof(g_c8_calls) );
+	g_c8_child = 0;
+}
+
+void gpu3_c8_read(double us[GPU3_C8_N], long calls[GPU3_C8_N])
+{
+	for(  int i = 0;  i < GPU3_C8_N;  i++  ) {
+		us[i]    = (double)g_c8_ns[i] / 1000.0;
+		calls[i] = g_c8_calls[i];
+	}
+}
+
+const char *gpu3_c8_stage_name(int i)
+{
+	static const char *n[GPU3_C8_N] = {
+		"replay", "sched", "vbuild", "vupload", "snap", "pass", "bind", "draw",
+		"emit_incl", "atlas_upload", "acquire", "present", "submit", "fence"
+	};
+	return (i >= 0 && i < GPU3_C8_N) ? n[i] : "?";
+}
+
+const char *gpu3_c8_counter_name(int i)
+{
+	static const char *n[GPU3_C8C_N] = {
+		"runs", "draws", "passes", "pass_breaks", "copy_passes", "submits",
+		"executions", "atlas_pages", "atlas_uploads", "atlas_upload_bytes",
+		"vertex_bytes", "snap_created", "snap_reused", "snap_texels",
+		"page_switches", "uploads", "upload_bytes", "sprites", "texts",
+		"solids", "pipeline_switches", "xfer_created", "tex_created",
+		"present_draws", "cl_commands", "fence_waits"
+	};
+	return (i >= 0 && i < GPU3_C8C_N) ? n[i] : "?";
+}
+
 /// Opens a chunk and takes its place in the global order. This is the ONLY
 /// synchronised operation on the producer path, and it happens once per chunk.
 static bool q4b_open_chunk(q4b_stage_t *st, int slot, int reason)
@@ -2131,6 +2249,7 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	g_stats.f_upload_bytes += bytes;
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
+	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2201,6 +2320,7 @@ static bool upload_r16_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, cons
 	g_stats.at_upload_bytes += bytes;
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
+	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2258,6 +2378,7 @@ static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
 	g_stats.tx_uploads++;
 	g_stats.tx_upload_bytes += bytes;
 	t_add( &t_tx_up, t1 - t0 );
+	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2320,6 +2441,7 @@ static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const
 	g_stats.tb_uploads++;
 	g_stats.tb_upload_bytes += bytes;
 	t_add( &t_tx_up, t1 - t0 );
+	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2454,6 +2576,29 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 		}
 	}
 	memset( g_atlas, 0, sizeof(g_atlas) );
+
+	/*
+	 * CUT-08. The decomposition probes and the four positive controls. All of
+	 * them are opt-in by name: a run with none of these set is the production
+	 * path with one never-taken branch per probe site, which is what §14 and
+	 * §60 ask for and what PROBE-OVERHEAD.md then has to demonstrate.
+	 */
+	{
+		if(  const char *lv = SDL_getenv( "SIMUTRANS_C8" )  ) { gpu3_c8_set_level( SDL_atoi( lv ) ); }
+		if(  const char *fe = SDL_getenv( "SIMUTRANS_C8_FENCE" )  ) { g_c8_fence = (SDL_atoi( fe ) != 0); }
+		if(  const char *ct = SDL_getenv( "SIMUTRANS_C8_CONTROL" )  ) {
+			if(       SDL_strcmp( ct, "split_runs" )   == 0  ) { g_c8_ctl = GPU3_C8_CTL_SPLIT_RUNS; }
+			else if(  SDL_strcmp( ct, "extra_pass" )   == 0  ) { g_c8_ctl = GPU3_C8_CTL_EXTRA_PASS; }
+			else if(  SDL_strcmp( ct, "sleep_submit" ) == 0  ) { g_c8_ctl = GPU3_C8_CTL_SLEEP_SUBMIT; }
+			else if(  SDL_strcmp( ct, "reupload" )     == 0  ) { g_c8_ctl = GPU3_C8_CTL_REUPLOAD; }
+			else { fail( "SIMUTRANS_C8_CONTROL=\"%s\" is not a control", ct ); return false; }
+			g_c8_split_runs = (g_c8_ctl == GPU3_C8_CTL_SPLIT_RUNS);
+		}
+		if(  g_c8  ||  g_c8_ctl  ||  g_c8_fence  ) {
+			dbg->message( "gpu3_c8", "probes level=%d fence=%d control=%d",
+			              g_c8, (int)g_c8_fence, g_c8_ctl );
+		}
+	}
 
 	/*
 	 * Q20 §22. Same contract as the sprite path: two values, both selectable,
@@ -7117,7 +7262,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 	 * opening-sequence order, on the owner. This is the only place the staged
 	 * work reaches Q21, and Q21 therefore still sees a single-threaded stream.
 	 */
-	q4b_replay_all();
+	{ c8_scope_t c8_rep( GPU3_C8_REPLAY ); q4b_replay_all(); }
 
 	{
 		const int w = (SDL_GetCurrentThreadID() == g_window_thread) ? 0 : 1;
@@ -7148,6 +7293,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		const Uint64 dt = SDL_GetTicksNS() - ts0;
 		t_add( &t_cl_sched, dt );
 		if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_SCHED] += dt; }
+		if(  g_c8  ) { g_c8_ns[GPU3_C8_SCHED] += dt; g_c8_calls[GPU3_C8_SCHED]++; g_c8_child += dt; }
 	}
 
 	if(  g_n_sched == 0  ) {
@@ -7226,9 +7372,12 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		const Uint64 dt = SDL_GetTicksNS() - tb0;
 		t_add( &t_cl_exec, dt );
 		if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_VBUILD] += dt; }
+		if(  g_c8  ) { g_c8_ns[GPU3_C8_VBUILD] += dt; g_c8_calls[GPU3_C8_VBUILD]++; g_c8_child += dt; }
 	}
 
 	// --- one copy pass per kind that has anything, BEFORE any render pass --
+	{
+	c8_scope_t c8_vup( GPU3_C8_VUPLOAD );
 	q21_pass_yield();
 	if(  n_sq > 0  ) {
 		const Uint32 bytes = (Uint32)(sizeof(gpu3_svertex_t) * (size_t)n_sq * 6);
@@ -7246,10 +7395,19 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		const Uint32 bytes = (Uint32)(sizeof(gpu3_vertex_t) * (size_t)n_pq * 6);
 		if(  !q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes )  ) { return; }
 		g_stats.pr_buffer_bytes += bytes;
+		// Control 4 (§42): upload the same bytes a second time. Nothing about the
+		// picture changes; vertex_bytes and vupload_ms must both move, or the
+		// upload probe is not measuring uploads.
+		if(  g_c8_ctl == GPU3_C8_CTL_REUPLOAD  ) {
+			q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes );
+			g_stats.pr_buffer_bytes += bytes;
+		}
+	}
 	}
 
 	// --- the runs, in order ----------------------------------------------
 	gpu3_prof_owner_scope_t prof_emit( GPU3_PFO_EMIT );
+	c8_scope_t c8_emit( GPU3_C8_EMIT );
 	const Sint32 vcfg[4] = { g_tw, g_th, 0, 0 };
 
 	for(  int i = 0;  i < g_n_sched;  i++  ) {
@@ -7260,7 +7418,9 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		if(  s->reads  &&  !q21_snap_ok( s )  ) {
 			q7_snapnew = true;
 			// The only reason this path ends a render pass.
+			const Uint64 tpc0 = c8_now2();
 			q21_pass_close( 0 );
+			c8_add2( GPU3_C8_PASS, tpc0 );
 			Sint32 sx0, sy0, sx1, sy1;
 			q21_snap_rect( i, &sx0, &sy0, &sx1, &sy1 );
 			const Uint64 tc0 = SDL_GetTicksNS();
@@ -7269,6 +7429,7 @@ void gpu3_execute_pending_at(int cut, const char *site)
 				const Uint64 dt = SDL_GetTicksNS() - tc0;
 				t_add( &t_cl_snap, dt );
 				if(  gpu3_prof_on  ) { g_pf_owner[GPU3_PFO_SNAP] += dt; }
+				if(  g_c8 >= 2  ) { g_c8_ns[GPU3_C8_SNAP] += dt; g_c8_calls[GPU3_C8_SNAP]++; g_c8_child += dt; }
 			}
 			g_snap_valid = true;
 			// Control 21: tell the shader the snapshot starts one pixel from where
@@ -7285,7 +7446,13 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			g_stats.u_snap_reused++;
 		}
 
-		if(  !q21_pass_open()  ) { return; }
+		{
+			const Uint64 tpo0 = c8_now2();
+			const bool opened = q21_pass_open();
+			c8_add2( GPU3_C8_PASS, tpo0 );
+			if(  !opened  ) { return; }
+		}
+		const Uint64 c8_r0 = c8_now2();
 
 		for(  int k = 0;  k < s->count;  k++  ) { gpu3_cl_trace_note_exec( g_sseq[s->first + k] ); }
 
@@ -7352,7 +7519,10 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			SDL_zero( vb );
 			vb.buffer = g_sbuf; vb.offset = 0;
 			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
-			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			c8_add2( GPU3_C8_BIND, c8_r0 );
+			{ const Uint64 td0 = c8_now2();
+			  SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			  c8_add2( GPU3_C8_DRAW, td0 ); }
 			g_stats.sb_draws++; g_stats.sb_vertices += s->count * 6;
 		}
 		else if(  s->type == GPU3_CMD_TEXT  ) {
@@ -7376,7 +7546,10 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			SDL_zero( vb );
 			vb.buffer = g_tbuf; vb.offset = 0;
 			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
-			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			c8_add2( GPU3_C8_BIND, c8_r0 );
+			{ const Uint64 td0 = c8_now2();
+			  SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			  c8_add2( GPU3_C8_DRAW, td0 ); }
 			g_stats.tb_draws++; g_stats.tb_vertices += s->count * 6;
 		}
 		else if(  s->type == GPU3_CMD_SOLID  ) {
@@ -7391,7 +7564,10 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			SDL_zero( vb );
 			vb.buffer = g_vbuf; vb.offset = 0;
 			SDL_BindGPUVertexBuffers( g_pass, 0, &vb, 1 );
-			SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			c8_add2( GPU3_C8_BIND, c8_r0 );
+			{ const Uint64 td0 = c8_now2();
+			  SDL_DrawGPUPrimitives( g_pass, s->count * 6, 1, s->voff * 6, 0 );
+			  c8_add2( GPU3_C8_DRAW, td0 ); }
 			g_stats.pr_draws++; g_stats.pr_vertices += (long)s->count * 6;
 		}
 		else if(  s->type == GPU3_CMD_TINT  ) {
@@ -7418,7 +7594,10 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			params[9] = g_snap_y0;
 			params[10] = 2;               // blend50_t
 			SDL_PushGPUFragmentUniformData( g_cmd, 0, params, (Uint32)sizeof(params) );
-			SDL_DrawGPUPrimitives( g_pass, 3, 1, 0, 0 );
+			c8_add2( GPU3_C8_BIND, c8_r0 );
+			{ const Uint64 td0 = c8_now2();
+			  SDL_DrawGPUPrimitives( g_pass, 3, 1, 0, 0 );
+			  c8_add2( GPU3_C8_DRAW, td0 ); }
 			g_stats.tint_draws++;
 
 			SDL_Rect full = { 0, 0, g_tw, g_th };
@@ -7428,6 +7607,15 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		g_stats.draws++; g_stats.f_draws++; g_stats.u_draws++;
 		q21_note_writes( s );
 		g_target_loaded = true;
+
+		// Control 2 (§42): close the render pass after every single run. The
+		// picture must not change; passes/frame and pass_ms must. A probe that
+		// cannot see a pass count triple is not measuring passes.
+		if(  g_c8_ctl == GPU3_C8_CTL_EXTRA_PASS  ) {
+			const Uint64 tpx0 = c8_now2();
+			q21_pass_close( 0 );
+			c8_add2( GPU3_C8_PASS, tpx0 );
+		}
 	}
 
 	if(  q7_plan  &&  q7_plan_on  ) {
@@ -8284,6 +8472,7 @@ bool gpu3_end_frame()
 		 */
 		const Uint64 wait = SDL_GetTicksNS() - ta0;
 		t_add( &t_acquire, wait );
+		if(  g_c8  ) { g_c8_ns[GPU3_C8_ACQUIRE] += wait; g_c8_calls[GPU3_C8_ACQUIRE]++; g_c8_child += wait; }
 		g_frame_wait_ns += wait;
 		g_stats.w_late_acquires++;
 		if(  !g_swap_tx  ) {
@@ -8303,6 +8492,7 @@ bool gpu3_end_frame()
 	}
 
 	if(  g_swap_tx  ) {
+		c8_scope_t c8_pres( GPU3_C8_PRESENT );
 		Sint32 params[4];
 		memset( params, 0, sizeof(params) );
 		params[0] = g_tw;
@@ -8395,9 +8585,37 @@ bool gpu3_end_frame()
 	// passes, the render passes and the draws. Nothing has executed yet.
 	t_add( &t_record, t0 - g_frame_t0 );
 
+	// Control 3 (§42): burn 200 us of CPU right where the submit is measured.
+	// submit_ms must move by 200 us per frame and nothing else may move.
+	if(  g_c8_ctl == GPU3_C8_CTL_SLEEP_SUBMIT  ) {
+		const Uint64 tb = SDL_GetTicksNS();
+		while(  SDL_GetTicksNS() - tb < 200000  ) { /* spin: a sleep would not be CPU */ }
+	}
+
 	const Uint64 ts0 = SDL_GetTicksNS();
 	bool ok;
-	if(  want_fence  ) {
+	if(  g_c8_fence  &&  !want_fence  ) {
+		/*
+		 * §27/§28. SDL_GPU exposes no timestamp query, so the GPU's own duration
+		 * is measured the only way the API allows: submit, then block until the
+		 * fence signals. That serialises CPU and GPU, so the frame time of a run
+		 * with this on is NOT a benchmark - the number it produces is the GPU
+		 * execution duration, and the frame total it belongs to is reported with
+		 * the probe named. A wait near zero means the GPU had already finished,
+		 * which is itself the answer to H4.
+		 */
+		SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( g_cmd );
+		ok = (f != NULL);
+		if(  f  ) {
+			const Uint64 tf0 = SDL_GetTicksNS();
+			SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+			g_c8_ns[GPU3_C8_FENCE] += SDL_GetTicksNS() - tf0;
+			g_c8_calls[GPU3_C8_FENCE]++;
+			g_c8_fence_waits++;
+			SDL_ReleaseGPUFence( g_dev, f );
+		}
+	}
+	else if(  want_fence  ) {
 		/*
 		 * §38/§39. The fence turns a pipelined frame into a synchronous one, which
 		 * is exactly why the readback is off by default and why a run with it on is
@@ -8421,6 +8639,14 @@ bool gpu3_end_frame()
 	}
 	const Uint64 ts1 = SDL_GetTicksNS();
 	t_add( &t_submit, ts1 - ts0 );
+	if(  g_c8  ) {
+		// The fence wait, when it happened, sits inside this window; it is
+		// subtracted so submit stays the cost of submitting.
+		const Uint64 sub = ts1 - ts0;
+		const Uint64 fen = g_c8_ns[GPU3_C8_FENCE];
+		g_c8_ns[GPU3_C8_SUBMIT] += (sub > fen) ? (sub - fen) : 0;
+		g_c8_calls[GPU3_C8_SUBMIT]++;
+	}
 	if(  !ok  ) { fail( "SDL_SubmitGPUCommandBuffer: %s", SDL_GetError() ); }
 	g_stats.submits++; g_stats.f_submits++;
 	if(  !g_swap_tx  ) { g_stats.w_offscreen_submits++; }
@@ -8856,6 +9082,40 @@ void gpu3_atlas_health(long out[7])
 /// CUT-06 §10: physical evidence - what the sampler actually sees. Downloads
 /// every realized sprite-atlas page into <dir>/atlas-p<N>.bin (raw R16 rows).
 /// Research only; called between frames from the Q12 harness.
+void gpu3_c8_counters(long long out[GPU3_C8C_N])
+{
+	const gpu3_cl_stats_t *c = gpu3_cl_stats();
+	out[GPU3_C8C_RUNS]              = g_stats.u_runs;
+	out[GPU3_C8C_DRAWS]             = g_stats.draws;
+	out[GPU3_C8C_PASSES]            = g_stats.render_passes;
+	out[GPU3_C8C_PASS_BREAKS]       = g_stats.u_pass_breaks;
+	out[GPU3_C8C_COPY_PASSES]       = g_stats.copy_passes;
+	out[GPU3_C8C_SUBMITS]           = g_stats.submits;
+	out[GPU3_C8C_EXECUTIONS]        = g_stats.u_executions;
+	out[GPU3_C8C_AT_PAGES]          = g_stats.at_pages;
+	out[GPU3_C8C_AT_UPLOADS]        = g_stats.at_uploads;
+	out[GPU3_C8C_AT_UPLOAD_BYTES]   = (long long)g_stats.at_upload_bytes;
+	out[GPU3_C8C_VERTEX_BYTES]      = (long long)(g_stats.sb_buffer_bytes
+	                                              + g_stats.tb_buffer_bytes
+	                                              + g_stats.pr_buffer_bytes);
+	out[GPU3_C8C_SNAP_CREATED]      = g_stats.u_snap_created;
+	out[GPU3_C8C_SNAP_REUSED]       = g_stats.u_snap_reused;
+	out[GPU3_C8C_SNAP_TEXELS]       = (long long)g_stats.u_snap_texels;
+	out[GPU3_C8C_PAGE_SWITCHES]     = g_stats.sb_page_switches;
+	out[GPU3_C8C_UPLOADS]           = g_stats.uploads + g_stats.tx_uploads;
+	out[GPU3_C8C_UPLOAD_BYTES]      = (long long)(g_stats.upload_bytes + g_stats.tx_upload_bytes);
+	out[GPU3_C8C_SPRITES]           = g_stats.sb_logical;
+	out[GPU3_C8C_TEXTS]             = g_stats.tb_logical;
+	out[GPU3_C8C_SOLIDS]            = g_stats.pr_logical;
+	out[GPU3_C8C_PIPELINE_SWITCHES] = g_stats.u_pipeline_switches;
+	out[GPU3_C8C_XFER_CREATED]      = g_stats.transfer_buffers_created;
+	out[GPU3_C8C_TEX_CREATED]       = g_stats.textures_created;
+	out[GPU3_C8C_PRESENT_DRAWS]     = g_stats.x_present_draws;
+	out[GPU3_C8C_CL_COMMANDS]       = c ? c->commands : 0;
+	out[GPU3_C8C_FENCE_WAITS]       = g_c8_fence_waits;
+}
+
+
 long gpu3_lost_commands() { return q7_lost_cmds; }
 long gpu3_emit_drains() { return q7_emit_drains; }
 
