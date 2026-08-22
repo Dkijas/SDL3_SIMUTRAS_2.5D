@@ -2091,17 +2091,70 @@ int simu_main(int argc, char** argv)
 				// walk to the most magnified level first
 				for(  int i = 0;  i < MAX_ZOOM_FACTOR;  i++  ) { win_change_zoom_factor(true); }
 				for(  int z = 0;  ;  z++  ) {
-					// the FIRST refresh after the level change carries the cold
-					// cost: kernel runs and uploads for everything visible
+					/*
+					 * The FIRST refresh after the level change carries the cold cost:
+					 * kernel runs and uploads for everything newly visible.
+					 *
+					 * CUT-09A measures it properly instead of with dr_time():
+					 * nanoseconds, the same exclusive phases the warm bench uses, and
+					 * the transfer counters leg by leg - uploads, maps, submits, fence
+					 * waits and, crucially, READBACKS, so the CUT-08 claim of a
+					 * CPU->GPU->CPU round trip can be checked instead of inherited.
+					 *
+					 * The frame is cold by construction: the zoom level just changed, so
+					 * the sprites it needs at this scale have never been admitted, and
+					 * nothing is pre-warmed.
+					 */
 					{
 						welt->set_dirty();
-						const uint32 q12_c0 = dr_time();
+						intr_c8_reset();
+						dr_c8_reset();
+#ifdef USE_SIMGRAPH_GPU3
+						long long c9_a[GPU3_C9C_N], c9_b[GPU3_C9C_N];
+						double c9_gs[GPU3_C8_N];
+						long   c9_gc[GPU3_C8_N];
+						gpu3_c8_reset();
+						gpu3_c9_counters(c9_a);
+#endif
+						const uint64 q12_n0 = dr_time_ns();
 						intr_refresh_display(true);
-						const uint32 q12_c1 = dr_time();
+						const uint64 q12_n1 = dr_time_ns();
 						char q12_cf[1024];
 						sprintf(q12_cf, "%s/cold-times.txt", q12_zs);
 						FILE *q12_cw = fopen(q12_cf, z == 0 ? "w" : "a");
-						if(  q12_cw  ) { fprintf(q12_cw, "COLD level=%d first_frame_ms=%lu\n", z, (unsigned long)(q12_c1 - q12_c0)); fclose(q12_cw); }
+						if(  q12_cw  ) {
+							fprintf(q12_cw, "COLD level=%d first_frame_ms=%.3f\n",
+							        z, (double)(q12_n1 - q12_n0) / 1e6);
+							fclose(q12_cw);
+						}
+						sprintf(q12_cf, "%s/cold-frames.csv", q12_zs);
+						FILE *q12_cc = fopen(q12_cf, z == 0 ? "w" : "a");
+						if(  q12_cc  ) {
+							double c9_ph[C8_PH_N], c9_fl[DR_C8_N];
+							intr_c8_read(c9_ph);
+							dr_c8_read(c9_fl);
+							if(  z == 0  ) {
+								fprintf(q12_cc, "level,total_us");
+								for(  int i = 0;  i < C8_PH_N;  i++  ) { fprintf(q12_cc, ",ph_%s", intr_c8_phase_name(i)); }
+								for(  int i = 0;  i < DR_C8_N;  i++  ) { fprintf(q12_cc, ",fl_%s", dr_c8_name(i)); }
+#ifdef USE_SIMGRAPH_GPU3
+								for(  int i = 0;  i < GPU3_C8_N;  i++  )  { fprintf(q12_cc, ",g_%s", gpu3_c8_stage_name(i)); }
+								for(  int i = 0;  i < GPU3_C9C_N;  i++  ) { fprintf(q12_cc, ",c9_%s", gpu3_c9_counter_name(i)); }
+#endif
+								fprintf(q12_cc, "\n");
+							}
+							fprintf(q12_cc, "%d,%.3f", z, (double)(q12_n1 - q12_n0) / 1000.0);
+							for(  int k = 0;  k < C8_PH_N;  k++  ) { fprintf(q12_cc, ",%.3f", c9_ph[k]); }
+							for(  int k = 0;  k < DR_C8_N;  k++  ) { fprintf(q12_cc, ",%.3f", c9_fl[k]); }
+#ifdef USE_SIMGRAPH_GPU3
+							gpu3_c8_read(c9_gs, c9_gc);
+							gpu3_c9_counters(c9_b);
+							for(  int k = 0;  k < GPU3_C8_N;  k++  )  { fprintf(q12_cc, ",%.3f", c9_gs[k]); }
+							for(  int k = 0;  k < GPU3_C9C_N;  k++  ) { fprintf(q12_cc, ",%lld", c9_b[k] - c9_a[k]); }
+#endif
+							fprintf(q12_cc, "\n");
+							fclose(q12_cc);
+						}
 					}
 					if(  q12_cap  ) {
 						// warm frame drawn above; arm and capture the NEXT one

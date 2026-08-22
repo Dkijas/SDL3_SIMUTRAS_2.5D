@@ -479,6 +479,11 @@ static int             g_sverts_cap = 0;
 static SDL_GPUBuffer  *g_sbuf = NULL;
 static Uint32          g_sbuf_bytes = 0;
 static SDL_GPUTransferBuffer *g_sxfer = NULL;
+/// CUT-09A: the staging buffer the drained atlas uploads share. Declared here
+/// so the device teardown, which runs earlier in this file, can release it.
+static SDL_GPUTransferBuffer *g_c9_xfer = NULL;
+static Uint32 g_c9_xfer_cap = 0;
+static Uint32 g_c9_xfer_high_water = 0;
 static Uint32          g_sxfer_bytes = 0;
 
 /* ------------------------------------------------------------------------ */
@@ -872,6 +877,19 @@ static int    g_c8_ctl = GPU3_C8_CTL_NONE;
 static Uint64 g_c8_ns[GPU3_C8_N];
 static long   g_c8_calls[GPU3_C8_N];
 static long long g_c8_fence_waits = 0;
+
+/*
+ * CUT-09A. The cold sprite-transfer path, counted leg by leg.
+ *
+ * These are unconditional: they are increments on paths that already do a
+ * fenced GPU submit, so their cost is not measurable next to what they count,
+ * and a counter that only exists when a probe is on cannot be used to prove
+ * that something never happens.
+ */
+static long long g_c9[GPU3_C9C_N];
+
+static inline void c9_add(int k, long long v) { g_c9[k] += v; }
+
 /// §52: the descriptor-rewrite predictor. See c8_note_bind, further down.
 static long long g_c8_bind_writes = 0;
 static const SDL_GPUTexture *g_c8_bt[3] = { NULL, NULL, NULL };
@@ -2211,6 +2229,7 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	g_stats.transfer_buffers_created++;
 
 	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
 	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
 	if(  !map  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
@@ -2238,9 +2257,18 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
 	SDL_UploadToGPUTexture( cp, &si, &dr, false );
 	SDL_EndGPUCopyPass( cp );
+	/*
+	 * CUT-09A. This is the leg the cold frame is made of: one command
+	 * buffer, one submit and one blocking fence per uploaded sprite. The
+	 * wait is timed separately from the copy so the two can be told apart.
+	 */
 	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	c9_add( GPU3_C9C_SUBMITS, 1 );
 	if(  f  ) {
+		const Uint64 c9w = SDL_GetTicksNS();
 		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		c9_add( GPU3_C9C_FENCE_NS, (long long)(SDL_GetTicksNS() - c9w) );
+		c9_add( GPU3_C9C_FENCE_WAITS, 1 );
 		SDL_ReleaseGPUFence( g_dev, f );
 	}
 	const Uint64 t1 = SDL_GetTicksNS();
@@ -2255,6 +2283,9 @@ static bool upload_r16(SDL_GPUTexture *tex, int w, int h, const PIXVAL *data)
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
 	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
+	c9_add( GPU3_C9C_UPLOAD_CALLS, 1 );
+	c9_add( GPU3_C9C_UPLOAD_BYTES, (long long)bytes );
+	c9_add( GPU3_C9C_XFER_CREATED, 1 );
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2283,6 +2314,7 @@ static bool upload_r16_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, cons
 	g_stats.transfer_buffers_created++;
 
 	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
 	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
 	if(  !map  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
@@ -2307,9 +2339,18 @@ static bool upload_r16_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, cons
 	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
 	SDL_UploadToGPUTexture( cp, &si, &dr, false );
 	SDL_EndGPUCopyPass( cp );
+	/*
+	 * CUT-09A. This is the leg the cold frame is made of: one command
+	 * buffer, one submit and one blocking fence per uploaded sprite. The
+	 * wait is timed separately from the copy so the two can be told apart.
+	 */
 	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	c9_add( GPU3_C9C_SUBMITS, 1 );
 	if(  f  ) {
+		const Uint64 c9w = SDL_GetTicksNS();
 		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		c9_add( GPU3_C9C_FENCE_NS, (long long)(SDL_GetTicksNS() - c9w) );
+		c9_add( GPU3_C9C_FENCE_WAITS, 1 );
 		SDL_ReleaseGPUFence( g_dev, f );
 	}
 	const Uint64 t1 = SDL_GetTicksNS();
@@ -2326,6 +2367,9 @@ static bool upload_r16_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, cons
 	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
 	t_add( &t_up, t1 - t0 );
 	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
+	c9_add( GPU3_C9C_UPLOAD_CALLS, 1 );
+	c9_add( GPU3_C9C_UPLOAD_BYTES, (long long)bytes );
+	c9_add( GPU3_C9C_XFER_CREATED, 1 );
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2347,6 +2391,7 @@ static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
 	g_stats.transfer_buffers_created++;
 
 	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
 	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
 	if(  !map  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
@@ -2370,9 +2415,18 @@ static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
 	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
 	SDL_UploadToGPUTexture( cp, &si, &dr, false );
 	SDL_EndGPUCopyPass( cp );
+	/*
+	 * CUT-09A. This is the leg the cold frame is made of: one command
+	 * buffer, one submit and one blocking fence per uploaded sprite. The
+	 * wait is timed separately from the copy so the two can be told apart.
+	 */
 	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	c9_add( GPU3_C9C_SUBMITS, 1 );
 	if(  f  ) {
+		const Uint64 c9w = SDL_GetTicksNS();
 		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		c9_add( GPU3_C9C_FENCE_NS, (long long)(SDL_GetTicksNS() - c9w) );
+		c9_add( GPU3_C9C_FENCE_WAITS, 1 );
 		SDL_ReleaseGPUFence( g_dev, f );
 	}
 	const Uint64 t1 = SDL_GetTicksNS();
@@ -2384,6 +2438,9 @@ static bool upload_r8(SDL_GPUTexture *tex, int w, int h, const uint8 *data)
 	g_stats.tx_upload_bytes += bytes;
 	t_add( &t_tx_up, t1 - t0 );
 	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
+	c9_add( GPU3_C9C_UPLOAD_CALLS, 1 );
+	c9_add( GPU3_C9C_UPLOAD_BYTES, (long long)bytes );
+	c9_add( GPU3_C9C_XFER_CREATED, 1 );
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -2407,6 +2464,7 @@ static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const
 	g_stats.transfer_buffers_created++;
 
 	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
 	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
 	if(  !map  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
@@ -2431,9 +2489,18 @@ static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const
 	dr.w = (Uint32)w; dr.h = (Uint32)h; dr.d = 1;
 	SDL_UploadToGPUTexture( cp, &si, &dr, false );
 	SDL_EndGPUCopyPass( cp );
+	/*
+	 * CUT-09A. This is the leg the cold frame is made of: one command
+	 * buffer, one submit and one blocking fence per uploaded sprite. The
+	 * wait is timed separately from the copy so the two can be told apart.
+	 */
 	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	c9_add( GPU3_C9C_SUBMITS, 1 );
 	if(  f  ) {
+		const Uint64 c9w = SDL_GetTicksNS();
 		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		c9_add( GPU3_C9C_FENCE_NS, (long long)(SDL_GetTicksNS() - c9w) );
+		c9_add( GPU3_C9C_FENCE_WAITS, 1 );
 		SDL_ReleaseGPUFence( g_dev, f );
 	}
 	const Uint64 t1 = SDL_GetTicksNS();
@@ -2447,6 +2514,9 @@ static bool upload_r8_sub(SDL_GPUTexture *tex, int x, int y, int w, int h, const
 	g_stats.tb_upload_bytes += bytes;
 	t_add( &t_tx_up, t1 - t0 );
 	if(  g_c8  ) { g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0; g_c8_calls[GPU3_C8_ATLASUP]++; g_c8_child += t1 - t0; }
+	c9_add( GPU3_C9C_UPLOAD_CALLS, 1 );
+	c9_add( GPU3_C9C_UPLOAD_BYTES, (long long)bytes );
+	c9_add( GPU3_C9C_XFER_CREATED, 1 );
 
 	SDL_ReleaseGPUTransferBuffer( g_dev, tb );
 	g_stats.transfer_buffers_destroyed++;
@@ -3214,6 +3284,15 @@ void gpu3_destroy()
 		g_stats.transfer_buffers_destroyed++;
 	}
 	free( g_sverts );  g_sverts = NULL;  g_sverts_cap = 0;
+	// CUT-09A: the shared staging buffer for the drained atlas uploads. It is
+	// created once and lives as long as the device, so this is the only place
+	// it can be given back.
+	if(  g_c9_xfer  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_c9_xfer );
+		g_c9_xfer = NULL;
+		g_c9_xfer_cap = 0;
+		g_stats.transfer_buffers_destroyed++;
+	}
 	gpu3_atlas_reset( GPU3_ATLAS_SPRITES, g_atlas_size );
 
 	// Q20 control 21: keep the text batch buffer alive on purpose.
@@ -3508,6 +3587,7 @@ static bool upload_r16_into(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *tex, int w
 	g_stats.transfer_buffers_created++;
 
 	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
 	void *map = SDL_MapGPUTransferBuffer( g_dev, tb, false );
 	if(  !map  ) {
 		SDL_ReleaseGPUTransferBuffer( g_dev, tb );
@@ -3871,6 +3951,7 @@ static bool q5_realize_page(int page)
 	}
 	if(  owner  ) { q5_pages_gpu_owner++; } else { q5_pages_gpu_worker++; }
 	g_stats.at_page_allocs++;
+	c9_add( GPU3_C9C_PAGE_ALLOCS, 1 );
 	return true;
 }
 
@@ -3898,6 +3979,7 @@ static bool atlas_place_and_upload(gpu3_sprite_t *s, int w, int h, const PIXVAL 
 	// the RLE left empty. The mistake worth modelling is the packer forgetting
 	// to advance, not a corner nudged.
 	q5_note( Q5_UPLOAD_R16_SUB );
+	c9_add( GPU3_C9C_UP_DIRECT, 1 );
 	if(  SDL_GetCurrentThreadID() == g_window_thread  ) { q5_owner_uploads++; }
 	else                                               { q5_worker_uploads++; }
 	if(  !upload_r16_sub( g_atlas[r.page], r.x, r.y, w, h, idx )  ) { return false; }
@@ -3931,6 +4013,7 @@ static bool atlas_upload_reserved(gpu3_sprite_t *s, int w, int h, const PIXVAL *
 		return false;
 	}
 	q5_note( Q5_UPLOAD_R16_SUB );
+	c9_add( GPU3_C9C_UP_DIRECT, 1 );
 	if(  SDL_GetCurrentThreadID() == g_window_thread  ) { q5_owner_uploads++; }
 	else                                               { q5_worker_uploads++; }
 	if(  !upload_r16_sub( g_atlas[s->page], s->ax, s->ay, w, h, idx )  ) { return false; }
@@ -4011,6 +4094,145 @@ static bool q5_defer_upload(gpu3_sprite_t *s, int entry, int w, int h, const PIX
 
 
 /*
+ * CUT-09A. The staging buffer the drained uploads share.
+ *
+ * Before: one SDL transfer buffer, one command buffer, one submit and one
+ * blocking fence PER NEW SPRITE. At the most zoomed-out level that was 803
+ * of each in a single frame, for 88 KiB of texels in total - the cost was
+ * never the bytes, it was doing the round trip 803 times.
+ *
+ * The buffer is created once, grows by doubling and is reused for the life of
+ * the device, so a warm frame pays nothing for it.
+ */
+
+/// D3D12 wants 512-byte aligned offsets; SDL will silently copy through a
+/// temporary buffer to fix an unaligned one, which is exactly the per-upload
+/// allocation this change exists to remove.
+#define Q5_XFER_ALIGN 512u
+
+static bool q5_xfer_room(Uint32 bytes)
+{
+	if(  bytes <= g_c9_xfer_cap  ) { return true; }
+	Uint32 cap = g_c9_xfer_cap ? g_c9_xfer_cap : 65536u;
+	while(  cap < bytes  ) { cap *= 2u; }
+	if(  g_c9_xfer  ) {
+		SDL_ReleaseGPUTransferBuffer( g_dev, g_c9_xfer );
+		g_stats.transfer_buffers_destroyed++;
+		g_c9_xfer = NULL;
+	}
+	SDL_GPUTransferBufferCreateInfo tci;
+	SDL_zero( tci );
+	tci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	tci.size  = cap;
+	g_c9_xfer = SDL_CreateGPUTransferBuffer( g_dev, &tci );
+	if(  !g_c9_xfer  ) {
+		g_c9_xfer_cap = 0;
+		fail( "batched atlas transfer buffer (%u bytes): %s", cap, SDL_GetError() );
+		return false;
+	}
+	g_stats.transfer_buffers_created++;
+	c9_add( GPU3_C9C_XFER_CREATED, 1 );
+	g_c9_xfer_cap = cap;
+	if(  cap > g_c9_xfer_high_water  ) { g_c9_xfer_high_water = cap; }
+	return true;
+}
+
+
+/*
+ * One copy pass for every queued upload, then one submit and one fence.
+ *
+ * The single wait keeps exactly the guarantee the per-sprite waits gave: when
+ * this returns, every one of these texels is on the GPU, so the replay that
+ * follows cannot reference an entry whose pixels have not landed. What is gone
+ * is doing that N times instead of once.
+ */
+static bool q5_upload_batch(const int *idx, int count)
+{
+	if(  count <= 0  ) { return true; }
+
+	// 1. lay the requests out in the staging buffer, aligned
+	Uint32 total = 0;
+	for(  int i = 0;  i < count;  i++  ) {
+		const q5_req_t *q = &q5_req[idx[i]];
+		total += (Uint32)((size_t)q->w * (size_t)q->h * sizeof(PIXVAL));
+		total = (total + Q5_XFER_ALIGN - 1u) & ~(Q5_XFER_ALIGN - 1u);
+	}
+	if(  !q5_xfer_room( total )  ) { return false; }
+
+	const Uint64 t0 = SDL_GetTicksNS();
+	c9_add( GPU3_C9C_MAPS, 1 );
+	Uint8 *map = (Uint8 *)SDL_MapGPUTransferBuffer( g_dev, g_c9_xfer, true );
+	if(  !map  ) { fail( "map batched transfer buffer: %s", SDL_GetError() ); return false; }
+	Uint32 off = 0;
+	for(  int i = 0;  i < count;  i++  ) {
+		const q5_req_t *q = &q5_req[idx[i]];
+		const size_t nb = (size_t)q->w * (size_t)q->h * sizeof(PIXVAL);
+		memcpy( map + off, q->alias ? q->alias : q->bytes, nb );
+		off += (Uint32)nb;
+		off = (off + Q5_XFER_ALIGN - 1u) & ~(Q5_XFER_ALIGN - 1u);
+	}
+	SDL_UnmapGPUTransferBuffer( g_dev, g_c9_xfer );
+
+	// 2. one command buffer, one copy pass, every region
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer( g_dev );
+	if(  !cmd  ) { fail( "batched upload command buffer: %s", SDL_GetError() ); return false; }
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass( cmd );
+	off = 0;
+	for(  int i = 0;  i < count;  i++  ) {
+		const q5_req_t *q = &q5_req[idx[i]];
+		const size_t nb = (size_t)q->w * (size_t)q->h * sizeof(PIXVAL);
+		SDL_GPUTextureTransferInfo si;
+		SDL_zero( si );
+		si.transfer_buffer = g_c9_xfer;
+		si.offset          = off;
+		si.pixels_per_row  = (Uint32)q->w;
+		si.rows_per_layer  = (Uint32)q->h;
+		SDL_GPUTextureRegion dr;
+		SDL_zero( dr );
+		dr.texture = g_atlas[q->page];
+		dr.x = (Uint32)q->x; dr.y = (Uint32)q->y;
+		dr.w = (Uint32)q->w; dr.h = (Uint32)q->h; dr.d = 1;
+		SDL_UploadToGPUTexture( cp, &si, &dr, false );
+		off += (Uint32)nb;
+		off = (off + Q5_XFER_ALIGN - 1u) & ~(Q5_XFER_ALIGN - 1u);
+		g_stats.uploads++;
+		g_stats.f_uploads++;
+		g_stats.upload_bytes += nb;
+		g_stats.f_upload_bytes += nb;
+		g_stats.at_uploads++;
+		g_stats.at_upload_bytes += nb;
+		c9_add( GPU3_C9C_UPLOAD_CALLS, 1 );
+		c9_add( GPU3_C9C_UPLOAD_BYTES, (long long)nb );
+	}
+	SDL_EndGPUCopyPass( cp );
+
+	// 3. one submit, one fence, for all of them
+	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+	c9_add( GPU3_C9C_SUBMITS, 1 );
+	if(  f  ) {
+		const Uint64 w0 = SDL_GetTicksNS();
+		SDL_WaitForGPUFences( g_dev, true, &f, 1 );
+		c9_add( GPU3_C9C_FENCE_NS, (long long)(SDL_GetTicksNS() - w0) );
+		c9_add( GPU3_C9C_FENCE_WAITS, 1 );
+		SDL_ReleaseGPUFence( g_dev, f );
+	}
+	const Uint64 t1 = SDL_GetTicksNS();
+
+	g_stats.command_buffers++;
+	g_stats.copy_passes++;
+	g_stats.submits++;
+	g_stats.t_upload_us += (double)(t1 - t0) / 1000.0;
+	t_add( &t_up, t1 - t0 );
+	if(  g_c8  ) {
+		g_c8_ns[GPU3_C8_ATLASUP] += t1 - t0;
+		g_c8_calls[GPU3_C8_ATLASUP]++;
+		g_c8_child += t1 - t0;
+	}
+	return true;
+}
+
+
+/*
  * §19/§21. The owner drains the queue at the top of the replay, so every upload
  * is on the GPU before the first staged record that could reference it reaches
  * Q21. That is why §22 and §24 need no arranging: the dependent draw cannot
@@ -4028,18 +4250,52 @@ static void q5_process_requests()
 
 	SDL_SetAtomicInt( &q5_drain_active, 1 );
 	q5_req_t *const q5_req_at_entry = q5_req;   // CUT-06 §10: UAF witness
+
+	/*
+	 * CUT-09A. Two passes instead of one.
+	 *
+	 * The first decides which requests are going to be uploaded and realises
+	 * their pages - both pure bookkeeping. The second hands the whole list to
+	 * one staging buffer, one command buffer, one submit and one fence.
+	 *
+	 * The controls keep working: a dropped request never enters the list, and a
+	 * duplicated one enters it twice, which is exactly what they did before.
+	 */
+	static int  *q5_batch = NULL;
+	static int   q5_batch_cap = 0;
+	int          q5_batch_n = 0;
+	if(  q5_batch_cap < n * 2  ) {
+		const int cap = (n * 2 > 64) ? n * 2 : 64;
+		int *nb = (int *)realloc( q5_batch, sizeof(int) * (size_t)cap );
+		if(  nb  ) { q5_batch = nb; q5_batch_cap = cap; }
+	}
+	bool q5_page_ok[GPU3_ATLAS_MAX_PAGES];
+	for(  int i = 0;  i < GPU3_ATLAS_MAX_PAGES;  i++  ) { q5_page_ok[i] = false; }
+	for(  int i = 0;  i < n  &&  q5_batch_n + 2 <= q5_batch_cap;  i++  ) {
+		q5_req_t *q = &q5_req[i];
+		if(  q5_ctl == Q5_CTL_DROP_REQUEST  &&  (q->id % 13) == 5  ) { continue; }
+		if(  q->page < 0  ||  q->page >= GPU3_ATLAS_MAX_PAGES  ) { continue; }
+		if(  !q5_page_ok[q->page]  ) {
+			if(  !q5_realize_page( q->page )  ) { continue; }
+			q5_page_ok[q->page] = true;
+		}
+		const int passes = (q5_ctl == Q5_CTL_DUP_REQUEST  &&  (q->id % 11) == 3) ? 2 : 1;
+		for(  int r = 0;  r < passes;  r++  ) {
+			q5_note( Q5_UPLOAD_R16_SUB );
+			c9_add( GPU3_C9C_UP_DRAINED, 1 );
+			q5_owner_uploads++;
+			q5_batch[q5_batch_n++] = i;
+		}
+	}
+	const bool q5_batch_ok = q5_upload_batch( q5_batch, q5_batch_n );
+
 	for(  int i = 0;  i < n;  i++  ) {
 		q5_req_t *q = &q5_req[i];
 		if(  q5_ctl == Q5_CTL_DROP_REQUEST  &&  (q->id % 13) == 5  ) { continue; }
-		const int passes = (q5_ctl == Q5_CTL_DUP_REQUEST  &&  (q->id % 11) == 3) ? 2 : 1;
 		gpu3_sprite_t *e = (q->entry >= 0  &&  q->entry < g_n_sprites) ? &g_sprites[q->entry] : NULL;
-		bool ok = q5_realize_page( q->page );
-		for(  int r = 0;  ok  &&  r < passes;  r++  ) {
-			q5_note( Q5_UPLOAD_R16_SUB );
-			q5_owner_uploads++;
-			ok = upload_r16_sub( g_atlas[q->page], q->x, q->y, q->w, q->h,
-			                     q->alias ? q->alias : q->bytes );
-		}
+		bool ok = q5_batch_ok
+		          &&  q->page >= 0  &&  q->page < GPU3_ATLAS_MAX_PAGES
+		          &&  q5_page_ok[q->page];
 		q5_req_processed++;
 		if(  q6_uplog  ) {
 			Uint64 ck = 1469598103934665603ULL;
@@ -4213,6 +4469,7 @@ bool gpu3_bind_sprite_ex(uint32 key, int player, int night, int blend, int w, in
 		}
 		q5_hash_insert( real_key, q5_claimed );   // under q5_meta, entry initialised AND placed above
 		q5_reservations++;
+		c9_add( GPU3_C9C_ADMISSIONS, 1 );
 		q5_sprites_plain++;
 		SDL_AddAtomicInt( &q5_sprites_atomic, 1 );
 		const bool owner = SDL_GetCurrentThreadID() == g_window_thread;
@@ -7889,6 +8146,8 @@ static bool q23_record_readback(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *swap, 
 	// shifted, which is what a wrong pitch actually looks like.
 	di.pixels_per_row = (g_control == GPU3_CTL_X_PITCH  &&  w > 1) ? w - 1 : w;
 	di.rows_per_layer = h;
+	c9_add( GPU3_C9C_READBACK_CALLS, 1 );
+	c9_add( GPU3_C9C_READBACK_BYTES, (long long)reg.w * reg.h * sizeof(PIXVAL) );
 	SDL_DownloadFromGPUTexture( cp, &reg, &di );
 	SDL_EndGPUCopyPass( cp );
 
@@ -8846,6 +9105,8 @@ bool gpu3_readback(PIXVAL *out, int *w, int *h)
 	di.transfer_buffer = g_download;
 	di.pixels_per_row = (Uint32)g_tw;
 	di.rows_per_layer = (Uint32)g_th;
+	c9_add( GPU3_C9C_READBACK_CALLS, 1 );
+	c9_add( GPU3_C9C_READBACK_BYTES, (long long)reg.w * reg.h * sizeof(PIXVAL) );
 	SDL_DownloadFromGPUTexture( cp, &reg, &di );
 	SDL_EndGPUCopyPass( cp );
 	SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
@@ -9174,6 +9435,23 @@ void gpu3_c8_counters(long long out[GPU3_C8C_N])
 }
 
 
+void gpu3_c9_counters(long long out[GPU3_C9C_N])
+{
+	for(  int i = 0;  i < GPU3_C9C_N;  i++  ) { out[i] = g_c9[i]; }
+}
+
+
+const char *gpu3_c9_counter_name(int i)
+{
+	static const char *n[GPU3_C9C_N] = {
+		"upload_calls", "upload_bytes", "xfer_created", "maps", "submits",
+		"fence_waits", "fence_ns", "readback_calls", "readback_bytes",
+		"page_allocs", "admissions", "up_direct", "up_drained"
+	};
+	return (i >= 0 && i < GPU3_C9C_N) ? n[i] : "?";
+}
+
+
 long gpu3_lost_commands() { return q7_lost_cmds; }
 long gpu3_emit_drains() { return q7_emit_drains; }
 
@@ -9212,7 +9490,9 @@ void gpu3_dump_atlas_pages(const char *dir)
 		di.transfer_buffer = tb;
 		di.pixels_per_row = (Uint32)g_atlas_size;
 		di.rows_per_layer = (Uint32)g_atlas_size;
-		SDL_DownloadFromGPUTexture( cp, &reg, &di );
+		c9_add( GPU3_C9C_READBACK_CALLS, 1 );
+	c9_add( GPU3_C9C_READBACK_BYTES, (long long)reg.w * reg.h * sizeof(PIXVAL) );
+	SDL_DownloadFromGPUTexture( cp, &reg, &di );
 		SDL_EndGPUCopyPass( cp );
 		SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
 		if(  f  ) { SDL_WaitForGPUFences( g_dev, true, &f, 1 ); SDL_ReleaseGPUFence( g_dev, f ); }

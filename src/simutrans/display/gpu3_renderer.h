@@ -951,4 +951,37 @@ enum gpu3_c8_control_t {
 };
 int gpu3_c8_control();
 
+
+/* ------------------------------------------------------------------------ */
+/* CUT-09A: the cold sprite-transfer path                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * CUT-08 attributed the ~517 ms cold frame to a per-new-sprite
+ * "CPU -> GPU -> CPU" path. These counters exist to CHECK that claim rather
+ * than inherit it: the two legs are counted separately, and the readback leg is
+ * counted wherever it happens in the renderer, so that a zero is a measurement
+ * and not an absence of instrumentation.
+ *
+ * Cumulative; the caller diffs them across a frame.
+ */
+enum gpu3_c9_counter_t {
+	GPU3_C9C_UPLOAD_CALLS = 0,  ///< upload_r16 / _sub / r8 / _sub invocations
+	GPU3_C9C_UPLOAD_BYTES,      ///< CPU -> GPU texels
+	GPU3_C9C_XFER_CREATED,      ///< transfer buffers those uploads create
+	GPU3_C9C_MAPS,              ///< map/unmap pairs on the upload path
+	GPU3_C9C_SUBMITS,           ///< command buffers the upload path submits
+	GPU3_C9C_FENCE_WAITS,       ///< fence waits the upload path performs
+	GPU3_C9C_FENCE_NS,          ///< nanoseconds spent inside those waits
+	GPU3_C9C_READBACK_CALLS,    ///< SDL_DownloadFromGPUTexture, anywhere
+	GPU3_C9C_READBACK_BYTES,    ///< GPU -> CPU bytes, anywhere
+	GPU3_C9C_PAGE_ALLOCS,       ///< atlas page textures realised
+	GPU3_C9C_ADMISSIONS,        ///< sprites admitted to the atlas
+	GPU3_C9C_UP_DIRECT,         ///< uploads the owner performs inline, on the spot
+	GPU3_C9C_UP_DRAINED,        ///< uploads the owner drains from the deferred queue
+	GPU3_C9C_N
+};
+void gpu3_c9_counters(long long out[GPU3_C9C_N]);
+const char *gpu3_c9_counter_name(int i);
+
 #endif
