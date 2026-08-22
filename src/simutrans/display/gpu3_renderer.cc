@@ -1264,6 +1264,8 @@ static long  q7_plan_exec = 0;          ///< executions seen while armed
 /// emitted. Must be 0; anything else is a command silently replaced by
 /// payload 0. Always counted - it costs one predictable branch.
 static long  q7_lost_cmds = 0;
+/// CUT-07: times the emitter had to drain to make room for the plan. Expected 0.
+static long  q7_emit_drains = 0;
 /// CUT-07 §11: the run's commands, read before anything can drain.
 static Uint32 *q7_pull_pay = NULL, *q7_pull_seq = NULL;
 static int     q7_pull_cap = 0;
@@ -3020,6 +3022,12 @@ void gpu3_destroy()
 	free( g_spay ); g_spay = NULL;
 	free( g_sseq ); g_sseq = NULL;
 	g_spay_cap = 0;
+	// CUT-07: the plan and the emitter's read buffer live on the heap now, so
+	// they are released here with everything else the schedule owns.
+	free( g_sched ); g_sched = NULL; g_sched_cap = 0;
+	free( q7_pull_pay ); q7_pull_pay = NULL;
+	free( q7_pull_seq ); q7_pull_seq = NULL;
+	q7_pull_cap = 0;
 
 	// Control 14: keep one sprite texture alive on purpose. The counters at the
 	// end must show it; if resources_alive still reads 0, the counters are the
@@ -6543,8 +6551,18 @@ static void q21_emit(const gpu3_run_out_t *run)
 	}
 
 	if(  !q21_sched_room( g_n_sched + 1 )  ) {
-		// The §43 cap, or out of memory for the plan. Draining is the only way
-		// forward, and the commands are already read, so this run survives it.
+		/*
+		 * The §43 cap, or out of memory for the plan. Draining is the only way
+		 * forward, and the commands are already read, so this run survives it
+		 * with the right identity.
+		 *
+		 * It is still the one place where a run outlives a drain, and a drain
+		 * resets the per-kind item arrays this run's payloads index into. The
+		 * counter says whether that path is ever taken at all: it is 0 in every
+		 * CUT-07 campaign cell, so the exposure is theoretical rather than
+		 * measured, and it is declared rather than assumed away.
+		 */
+		q7_emit_drains++;
 		gpu3_execute_pending( GPU3_CUT_CAPACITY );
 		if(  !q21_sched_room( g_n_sched + 1 )  ) { return; }
 	}
@@ -8817,7 +8835,7 @@ long gpu3_wrong_thread_uses()          { return SDL_GetAtomicInt( &q26_wrong_tot
 
 const gpu3_stats_t *gpu3_stats()      { return &g_stats; }
 
-void gpu3_atlas_health(long out[6])
+void gpu3_atlas_health(long out[7])
 {
 	long ready = 0, reserved = 0, pending = 0, failed = 0;
 	for(  int i = 0;  i < g_n_sprites;  i++  ) {
@@ -8831,11 +8849,15 @@ void gpu3_atlas_health(long out[6])
 	}
 	out[0] = g_n_sprites; out[1] = ready; out[2] = reserved;
 	out[3] = pending; out[4] = failed; out[5] = g_stats.at_place_failures;
+	// CUT-07 §29: the multi-page matrix has to record the topology it forced,
+	// and "how many pages does this workload actually use" was not observable.
+	out[6] = g_stats.at_pages;
 }
 /// CUT-06 §10: physical evidence - what the sampler actually sees. Downloads
 /// every realized sprite-atlas page into <dir>/atlas-p<N>.bin (raw R16 rows).
 /// Research only; called between frames from the Q12 harness.
 long gpu3_lost_commands() { return q7_lost_cmds; }
+long gpu3_emit_drains() { return q7_emit_drains; }
 
 
 void gpu3_plan_arm(int level)

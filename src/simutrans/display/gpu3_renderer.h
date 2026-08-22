@@ -833,7 +833,7 @@ void gpu3_prof_note(int stage, uint64 ns);
 /// CUT-05 forensics: the sprite-table health at a point in time. out[0..5] =
 /// entries, ready, reserved, pending, failed, place_failures. Missing entries
 /// (state 0) are entries-ready-reserved-pending-failed.
-void gpu3_atlas_health(long out[6]);
+void gpu3_atlas_health(long out[7]);
 
 /// CUT-06 §10: dump every realized sprite-atlas page as raw R16 rows into
 /// <dir>/atlas-p<N>.bin. Research only; call between frames.
@@ -846,5 +846,9 @@ void gpu3_plan_arm(int level);
 /// CUT-07 §11: commands that were unreadable when their run was emitted and got
 /// silently replaced by payload 0. Must stay 0.
 long gpu3_lost_commands();
+
+/// CUT-07: times the emitter had to drain to make room for the plan. Expected 0;
+/// it is the only remaining path where a run outlives a drain.
+long gpu3_emit_drains();
 
 #endif

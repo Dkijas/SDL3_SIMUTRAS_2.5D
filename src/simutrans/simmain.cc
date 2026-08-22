@@ -2116,11 +2116,11 @@ int simu_main(int argc, char** argv)
 					{
 						// CUT-05: sprite-table health per level - the sticky
 						// per-run invisible-objects forensics needs it before exit().
-						long q12_ah[6];
+						long q12_ah[7];
 						gpu3_atlas_health(q12_ah);
-						fprintf(stderr, "Q12: atlas health L%d entries=%ld ready=%ld reserved=%ld pending=%ld failed=%ld place_failures=%ld lost_commands=%ld\n",
-						        z, q12_ah[0], q12_ah[1], q12_ah[2], q12_ah[3], q12_ah[4], q12_ah[5],
-						        gpu3_lost_commands());
+						fprintf(stderr, "Q12: atlas health L%d entries=%ld ready=%ld reserved=%ld pending=%ld failed=%ld place_failures=%ld pages=%ld lost_commands=%ld emit_drains=%ld\n",
+						        z, q12_ah[0], q12_ah[1], q12_ah[2], q12_ah[3], q12_ah[4], q12_ah[5], q12_ah[6],
+						        gpu3_lost_commands(), gpu3_emit_drains());
 						fflush(stderr);
 						// CUT-06 §10: physical atlas evidence for the residual hunt.
 						if(  z == 9  &&  getenv("SIMUTRANS_Q6_ATLASDUMP")  ) {

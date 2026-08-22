@@ -98,6 +98,10 @@ static int     g_trace_n = 0, g_trace_cap = 0;
 #define GPU3_CL_RING 65536
 static struct { uint32 seq; sint32 x0, y0, x1, y1; } g_ring[GPU3_CL_RING];
 static int g_ring_n = 0;
+/// CUT-07: run_close() hands runs to the renderer, and the renderer can come
+/// back in here. Only the outermost flush may recycle the command array; see
+/// gpu3_cl_flush().
+static int g_flush_depth = 0;
 
 
 const char *gpu3_cl_cut_name(int cut)
@@ -170,6 +174,7 @@ void gpu3_cl_reset()
 	g_n = 0;
 	g_seq = 0;
 	g_n_open = 0;
+	g_flush_depth = 0;
 	for(  int i = 0;  i < GPU3_CL_MAX_OPEN_RUNS;  i++  ) { g_run[i].used = false; }
 	// The sequence restarts every frame, so the ring has to as well. Without
 	// this, every command in frame N+1 looks as if it were emitted before every
@@ -330,6 +335,7 @@ static void run_close(int slot, int cut)
 
 void gpu3_cl_flush(int cut)
 {
+	g_flush_depth++;
 	// Oldest first. Any order gives the same picture - that is the invariant -
 	// but a deterministic one makes two traces comparable, and a comparison that
 	// depends on hash-map order is not a comparison.
@@ -360,7 +366,20 @@ void gpu3_cl_flush(int cut)
 		if(  best < 0  ) { break; }
 		run_close( best, cut );
 	}
-	g_n = 0;
+	/*
+	 * CUT-07. Only the OUTERMOST flush recycles the command array.
+	 *
+	 * run_close() hands each run to the renderer, and the renderer is allowed to
+	 * come back in here - it drains when its plan cannot grow. Resetting g_n
+	 * unconditionally meant an INNER flush unaddressed the commands of every run
+	 * an outer flush had not closed yet, and those runs were then emitted with
+	 * payload 0 instead of their own contents. Same command count, different
+	 * commands (COMMAND-CONSERVATION).
+	 *
+	 * Deferring the recycle costs nothing: the outer flush is finishing anyway,
+	 * and until it does the indices have to stay valid, which is the whole point.
+	 */
+	if(  --g_flush_depth == 0  ) { g_n = 0; }
 }
 
 
@@ -435,6 +454,14 @@ int gpu3_cl_add(int type, int group, int flags, sint32 x0, sint32 y0, sint32 x1,
 
 	q4b_add_plain++;
 	SDL_AddAtomicInt( &q4b_add_atomic, 1 );
+	/*
+	 * CUT-07. From here until this function returns, index `ci` has to keep
+	 * meaning what it means. Closing a run below can reach the renderer, and the
+	 * renderer can drain - which flushes, which recycles the array. The guard
+	 * makes that recycle wait for the outermost user instead of pulling the
+	 * ground out from under the command being added.
+	 */
+	g_flush_depth++;
 	const int ci = g_n++;
 	gpu3_cmd_t *c = &g_cmd[ci];
 	c->x0 = x0; c->y0 = y0; c->x1 = x1; c->y1 = y1;
@@ -463,6 +490,7 @@ int gpu3_cl_add(int type, int group, int flags, sint32 x0, sint32 y0, sint32 x1,
 		const int slot = run_open( c, ci );
 		run_close( slot, GPU3_CUT_UNSUPPORTED );
 		g_n = 0;
+		g_flush_depth--;
 		return (int)c->seq;
 	}
 
@@ -567,6 +595,7 @@ int gpu3_cl_add(int type, int group, int flags, sint32 x0, sint32 y0, sint32 x1,
 		if(  g_n_open > 0  ) { g_st.new_runs_no_conflict++; }
 		run_open( c, ci );
 	}
+	g_flush_depth--;
 	return (int)c->seq;
 }
 
