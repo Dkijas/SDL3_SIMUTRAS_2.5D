@@ -12,19 +12,19 @@
 #   pwsh -File tools\gpu3-preview\make-preview.ps1 -BuildDir build-preview1
 [CmdletBinding()]
 param(
-	[string]$BuildDir  = "build-preview1",
-	[string]$Tag       = "gpu3-playable-demo-2",
-	[string]$Commit    = "1a0c71537fb566a1454da216db33eb5ac7402821",
-	[string]$SvnBase   = "r12138",
-	[string]$GitBase   = "698ab0078",
-	[string]$Version   = "Preview 1",
+	[string]$BuildDir  = "build-demo4",
+	[string]$Tag       = "demo-4",
+	[string]$Commit    = "",          # empty: resolved from $Tag
+	[string]$SvnBase   = "r12194",
+	[string]$GitBase   = "ce3f3071834ac3002937385a21172b5532f341c0",
+	[string]$Version   = "Demo 4",
 	[string]$OutDir    = "dist",
 	[switch]$SkipGitCheck
 )
 
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
-$name = "Simutrans-SDL3-GPU3-Preview-1-Windows-x64"
+$name = "Simutrans-SDL3-GPU3-Demo-4-Windows-x64"
 $stage = Join-Path $repo "$OutDir\$name"
 $zip   = Join-Path $repo "$OutDir\$name.zip"
 
@@ -35,6 +35,15 @@ if (-not $SkipGitCheck) {
 	# Only TRACKED changes matter: build directories and installed paksets are
 	# untracked by design and their presence says nothing about the source.
 	$dirty = @(& git status --porcelain --untracked-files=no)
+	# A release cannot carry its own commit hash as a default - the hash does not
+	# exist until the commit does. So when -Commit is not given, the expected
+	# revision is resolved from the tag, which is what the package claims to be.
+	# The check itself is unchanged: package this exact revision or nothing.
+	if ($Commit -eq "") {
+		$Commit = (& git rev-parse "$Tag^{commit}" 2>$null)
+		if ($LASTEXITCODE -ne 0 -or -not $Commit) { Pop-Location; throw "tag $Tag does not exist - tag the freeze before packaging." }
+		$Commit = $Commit.Trim()
+	}
 	Pop-Location
 	if ($head -ne $Commit) { throw "HEAD is $head, expected $Commit ($Tag). Refusing to package a different revision." }
 	if ($dirty.Count -gt 0) { throw "tracked files are modified:`n$($dirty -join "`n")`nRefusing to package a dirty tree." }
@@ -111,11 +120,11 @@ foreach ($n in @("Start-Software.bat", "Start-D3D12.bat", "Start-Vulkan.bat",
 # ------------------------------------------------------------------- VERSION
 $built = (Get-Item $exe).LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
 @"
-Simutrans SDL3 / SDL_GPU Technical Preview
+Simutrans SDL3 / GPU Renderer
 
-Preview: $Version
-Internal freeze tag: $Tag
-Demo commit: $Commit
+Demo: $Version
+Release tag: $Tag
+Release commit: $Commit
 Upstream SVN base: $SvnBase
 Upstream Git mirror: $GitBase
 

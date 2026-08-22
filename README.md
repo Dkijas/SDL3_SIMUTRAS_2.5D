@@ -1,5 +1,9 @@
 # Simutrans
 
+> **This branch:** technical review of the experimental SDL_GPU renderer
+> (GPU3) on Simutrans Standard r12194, released as Demo 4. Start at
+> [docs/gpu3/GPU3-REVIEW.md](docs/gpu3/GPU3-REVIEW.md).
+
 - 1.0) [About](#1-about)
 	- 1.1) [Download Simutrans](#11-download-simutrans)
 	- 1.2) [Helpful links](#12-helpful-links)

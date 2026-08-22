@@ -14,12 +14,11 @@ for /f "delims==" %%v in ('set GPU3_ 2^>nul') do set "%%v="
 
 set SIMUTRANS_RENDERER=gpu3
 set SIMUTRANS_GPU3_DRIVER=direct3d12
-rem The renderer has two selectable command schedulers and two frame paths, and
-rem the DEFAULT of each is the legacy one. Everything that was validated -
-rem Q26 through Q30.1, every capture, every negative control - ran on "unified"
-rem and "late". The defaults are the older code and are not what the
-rem pixel-identity claim was measured on, so a preview asks for the validated
-rem pair by name rather than inheriting whatever the build falls back to.
+rem The renderer has two selectable command schedulers and two frame paths.
+rem The validated pair - "unified" and "late" - are now the build defaults, so
+rem these two lines are belt and braces rather than a correction. They stay
+rem because a package should state the configuration it was measured on
+rem instead of inheriting whatever a future build happens to default to.
 set GPU3_COMMAND_PATH=unified
 set GPU3_FRAME_PATH=late
 

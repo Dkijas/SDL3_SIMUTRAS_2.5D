@@ -47,3 +47,7 @@ src/android/AndroidAppSettings.cfg
 # with display/shaders/compile-shaders.sh.
 src/simutrans/display/shaders/compiled/
 /dist/
+
+# Local measurement bench. Contains absolute paths of the machine it runs on
+# and is not part of the renderer; kept out of the public review branch.
+/mlab/

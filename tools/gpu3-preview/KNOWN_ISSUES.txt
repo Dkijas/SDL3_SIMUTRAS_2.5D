@@ -1,106 +1,146 @@
-Simutrans SDL3 / SDL_GPU Technical Preview - known issues
-=========================================================
+Simutrans SDL3 / GPU Renderer - Demo 4 - known issues
+=====================================================
 
 This is what is already known. Reporting any of it again is not useful;
 reporting anything NOT on this list is.
 
 
-NOT YET EXERCISED
+WHAT THIS DEMO IS
 -----------------
 
-Three drawing operations exist in Simutrans but were never reached by the
-workloads this renderer has been tested against, so they are unimplemented
-and untested rather than known-good:
-
-    move_scroll_band
-    draw_stretch_map_blend
-    draw_signal_direction
-
-If you find a situation that reaches one of them, the renderer will say so in
-the log. That is a useful report.
-
-Alpha blending combined with a non-zero player colour has also never been
-reached by a tested game. It may well work; nobody has seen it.
+An experimental GPU renderer for Simutrans, built on the current Simutrans
+Standard source. It is for testing and comparison. It is not an official
+Simutrans release and it is not finished.
 
 
-ONLY ONE SCENE IS PIXEL-VERIFIED
---------------------------------
+SPEED: READ THIS BEFORE YOU MEASURE
+-----------------------------------
+
+Demo 4's headline improvement is the FIRST use of a sprite at a given zoom
+level. The first frame after a zoom change in a dense city used to stall for
+roughly half a second; that stall is now about a quarter of what it was.
+
+That is a specific benchmark on one machine, one scene and one pakset. It is
+NOT a promise that your frame rate goes up by that much. Steady-state drawing
+- the frames after everything is loaded - is unchanged by this release.
+
+And the honest headline: in these benchmarks the GPU path is still SLOWER
+than the plain software renderer, several times over. The GPU renderer exists
+so that this can be worked on with real numbers from real hardware, not
+because it is faster today. If you want speed right now, use the software
+renderer.
+
+Direct3D 12 is currently slower than Vulkan on the same machine. The cause is
+understood and specific - a threshold inside SDL's Direct3D 12 sampler
+descriptor handling - and it is the next thing being worked on. Prefer Vulkan
+if your hardware offers both and you care about speed.
+
+
+WHAT IS PIXEL-VERIFIED, AND WHAT IS NOT
+---------------------------------------
 
 The claim "software, Direct3D 12 and Vulkan produce the same picture" has
-been measured on one deterministic scene: tutorial64 at 1024x768, zoom 1:1,
-paused. It holds there exactly, with zero differing pixels, at every thread
-count from 1 to 12 and on both backends.
+been measured on one deterministic scene - the bundled tutorial save - across
+all ten zoom levels, on both GPU backends, at five sprite-atlas sizes and at
+1, 3, 6 and 12 worker threads. In 58 runs it held exactly, with zero
+differing pixels, in all 580 comparisons.
 
-Everything else - other paksets, other zoom levels, other window sizes, the
-GUI in motion - is tested by you, now. Do not read the zero as a guarantee
-for the whole game.
+A second check compares what is actually stored in the GPU's sprite atlas
+against what the CPU says should be there: 2,914,320 checks, zero mismatches.
 
-
-ZOOM
-----
-
-The GPU renderer currently runs at zoom 1:1 only. Zooming is refused rather
-than approximated, and the refusal is logged. This is a missing feature, not
-a bug: report how much it gets in your way, not that it happens.
+Everything else - other paksets, other window sizes, other saves, the GUI in
+motion - is tested by you, now. Do not read the zero as a guarantee for the
+whole game.
 
 
-TUTORIAL64 GOES BANKRUPT
-------------------------
+NOT IMPLEMENTED
+---------------
 
-The bundled save starts with the human player already in debt. If you let it
-run unpaused for long enough, the player goes bankrupt at a month boundary
-and Simutrans ends the game and returns to the main menu. That is the game
-rules, not the renderer, and it happens identically on the software renderer.
+  draw_signal_direction   the direction arrows on the reservation overlay.
+                          Reachable only with "show reservations" turned on,
+                          which is off by default.
 
-Pause it, or lend yourself money, or use another save.
+  take_screenshot         the screenshot key refuses under the GPU renderer
+                          instead of capturing. Use the software renderer if
+                          you need a screenshot.
 
-
-THE LAUNCHERS ARE PART OF THE PACKAGE, NOT A CONVENIENCE
---------------------------------------------------------
-
-The renderer contains two command schedulers and two frame paths, and the
-build's DEFAULT for both is the older "legacy" one. Everything that was ever
-validated ran on the newer pair, and the launchers select it by name:
-
-    GPU3_COMMAND_PATH=unified
-    GPU3_FRAME_PATH=late
-
-Starting simutrans.exe by hand, without those, runs code that no measurement
-in this project covers - and which crashed within seconds of loading a game
-when it was tried during packaging. Please use the .bat files.
+Alpha blending combined with a non-zero player colour has never been reached
+by a tested game. It may well work; nobody has seen it happen.
 
 
 NO FALLBACK
 -----------
 
-If Direct3D 12 or Vulkan cannot be created the game stops with an error
-instead of switching to the software renderer. This is deliberate.
+If Direct3D 12 or Vulkan cannot be created, the game stops with an error
+instead of quietly switching to the software renderer. This is deliberate: a
+silent fallback would make every report ambiguous. If a GPU launcher fails,
+the log says why, and that log is exactly what is worth reporting.
 
 
-DEVELOPMENT-ONLY STRESS SETTINGS
---------------------------------
+THE LAUNCHERS ARE PART OF THE PACKAGE
+-------------------------------------
 
-The following are reachable only by setting environment variables by hand
-and are NOT reachable from the launchers in this package. They are listed so
-that the list of known limitations is honest, not because you can hit them:
+Each .bat file clears any leftover SIMUTRANS_* and GPU3_* environment
+variables before starting, so a stale setting from another session cannot
+change what you are testing. Starting simutrans.exe by hand skips that.
 
-  - An artificially tiny sprite atlas (development setting ATLAS_SIZE=256)
-    crashes under multithreaded stress. The shipped configuration never uses
-    an atlas that small.
-
-  - Artificially tiny command-buffer capacities (development CAP32/CAP64)
-    can expose an ordering limitation. Normal operation never reaches the
-    capacity limit; it was measured at zero in every one of 107 development
-    runs.
+Please use the .bat files, and if you report something, say which one.
 
 
-UNEXPLAINED
------------
+HIGH-DPI DISPLAY SCALING IS UNTESTED
+------------------------------------
 
-Two of 107 development runs exited with a stack overflow. Both happened long
-after the frame under test had been captured and neither was reproduced by
-directed testing. The cause is not known. If you get a crash on exit or after
-long play, that is worth reporting with the log.
+All input and picking validation ran at 100% display scaling. Other scales
+are untested, not known-broken. If you run at 125% or 150% and the mouse
+picks the wrong tile, that is a useful report.
+
+
+PLATFORMS
+---------
+
+Windows x64 only.
+
+Linux does not build from this source: a Windows-only call is used without its
+platform guard, and the build stops there. An earlier demo did build and run on
+Linux; that is not claimed here because it has not been re-measured. The fix is
+small and is the next thing on the list.
+
+There is no macOS support: SDL's GPU layer needs Metal shaders and none have
+been written.
+
+
+BUNDLED SAVE GOES BANKRUPT
+--------------------------
+
+The bundled tutorial save starts with the human player already in debt. Left
+running unpaused, the player goes bankrupt at a month boundary and Simutrans
+ends the game. That is the game rules, not the renderer, and it happens
+identically on the software renderer. Pause it, lend yourself money, or use
+another save.
+
+
+ANIMATION PHASE WHEN COMPARING SCREENSHOTS
+------------------------------------------
+
+If you compare screenshots between renderers yourself: animated objects such
+as clouds have a phase that advances with refreshes, so two screenshots taken
+at different moments differ for reasons that have nothing to do with the
+renderer. Pause the game and compare the same frame.
+
+
+DEVELOPMENT-ONLY SETTINGS
+-------------------------
+
+The renderer carries diagnostic and research switches, all read from
+environment variables and all off unless set. The launchers clear them. They
+are mentioned so this list is honest, not because you can hit them by
+accident. Two are known to misbehave when forced:
+
+  - An artificially tiny sprite atlas (256) makes some sprites not fit at
+    all. Output stays pixel-exact, but it is not a configuration to use.
+
+  - Artificially tiny command-buffer capacities can expose an ordering
+    limitation. Normal operation never reaches the limit.
 
 
 NOT SIGNED

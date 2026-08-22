@@ -1,7 +1,8 @@
-Simutrans SDL3 / SDL_GPU Technical Preview
-==========================================
+Simutrans SDL3 / GPU Renderer - Demo 4
+======================================
 
-This package contains an experimental GPU renderer for Simutrans.
+This package contains an experimental GPU renderer for Simutrans, built on
+the current Simutrans Standard source.
 
 It is intended for testing and comparison only and is not an official
 Simutrans release.
@@ -10,6 +11,24 @@ The same executable can run using:
   - Direct3D 12
   - Vulkan
   - the existing software renderer
+
+
+WHAT IS NEW IN DEMO 4
+---------------------
+
+  - Updated to the current Simutrans Standard code base.
+
+  - Much cheaper first-use sprite uploads. The first frame after a zoom
+    change in a dense city used to stall for about half a second; that stall
+    is now roughly a quarter of what it was. Steady-state drawing is
+    unchanged.
+
+  - Wider exact-rendering validation: ten zoom levels, both GPU backends,
+    several sprite-atlas sizes and thread counts, all compared pixel for
+    pixel against the software renderer.
+
+Please read KNOWN_ISSUES.txt before measuring speed. In these benchmarks the
+GPU path is still slower than the software renderer.
 
 
 HOW TO START
@@ -22,9 +41,9 @@ Double-click one of:
   Start-Software.bat     the existing software renderer, for comparison
 
 Please start it with one of those, not by running simutrans.exe directly.
-The launchers select the exact renderer configuration that was tested; the
-executable's own defaults are older code that nothing here has measured.
-KNOWN_ISSUES.txt says which settings and why.
+Each launcher first clears any leftover SIMUTRANS_* and GPU3_* environment
+variables, so a stale setting from another session cannot change what you are
+testing, and then selects the renderer by name.
 
 Each launcher writes a log next to itself - simu-d3d12.log, simu-vulkan.log,
 simu-software.log. Please attach the log to any bug report: it is the only
@@ -54,9 +73,11 @@ the final composition are executed by Direct3D 12 or Vulkan.
 
 The renderer is a reimplementation, not a wrapper: it was built to produce
 the same picture the software renderer produces, and that is checked by
-comparing the two frame by frame. On the validated scene - tutorial64 at
-1024x768 - the software renderer, Direct3D 12 and Vulkan currently produce
-the identical 786 432 pixels.
+comparing the two frame by frame. On the validated scene - the bundled
+tutorial save - the software renderer, Direct3D 12 and Vulkan produce
+identical pixels at every one of the ten zoom levels, in 58 runs covering
+both backends, five sprite-atlas sizes and 1 to 12 worker threads: 580
+comparisons, zero differing pixels.
 
 That is one scene. What this preview needs is everything else.
 
