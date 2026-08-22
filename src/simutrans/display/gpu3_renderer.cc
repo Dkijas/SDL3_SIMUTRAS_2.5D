@@ -866,7 +866,8 @@ struct gpu3_prof_owner_scope_t {
  * profiler already makes about the arenas.
  */
 static int    g_c8 = 0;
-static bool   g_c8_fence = false;
+static int    g_c8_fence = 0;      ///< fence every Nth frame; 0 = never
+static long   g_c8_fence_n = 0;    ///< frames since the device was created
 static int    g_c8_ctl = GPU3_C8_CTL_NONE;
 static Uint64 g_c8_ns[GPU3_C8_N];
 static long   g_c8_calls[GPU3_C8_N];
@@ -930,9 +931,9 @@ struct c8_scope_t {
 
 void gpu3_c8_set_level(int lvl) { g_c8 = (lvl < 0) ? 0 : (lvl > 2 ? 2 : lvl); }
 int  gpu3_c8_level()            { return g_c8; }
-void gpu3_c8_set_fence(bool on) { g_c8_fence = on; }
-bool gpu3_c8_fence()            { return g_c8_fence; }
-int  gpu3_c8_control()          { return g_c8_ctl; }
+void gpu3_c8_set_fence(int period) { g_c8_fence = (period < 0) ? 0 : period; }
+int  gpu3_c8_fence()               { return g_c8_fence; }
+int  gpu3_c8_control()             { return g_c8_ctl; }
 
 void gpu3_c8_reset()
 {
@@ -2585,7 +2586,7 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 	 */
 	{
 		if(  const char *lv = SDL_getenv( "SIMUTRANS_C8" )  ) { gpu3_c8_set_level( SDL_atoi( lv ) ); }
-		if(  const char *fe = SDL_getenv( "SIMUTRANS_C8_FENCE" )  ) { g_c8_fence = (SDL_atoi( fe ) != 0); }
+		if(  const char *fe = SDL_getenv( "SIMUTRANS_C8_FENCE" )  ) { g_c8_fence = SDL_atoi( fe ); }
 		if(  const char *ct = SDL_getenv( "SIMUTRANS_C8_CONTROL" )  ) {
 			if(       SDL_strcmp( ct, "split_runs" )   == 0  ) { g_c8_ctl = GPU3_C8_CTL_SPLIT_RUNS; }
 			else if(  SDL_strcmp( ct, "extra_pass" )   == 0  ) { g_c8_ctl = GPU3_C8_CTL_EXTRA_PASS; }
@@ -2595,8 +2596,8 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			g_c8_split_runs = (g_c8_ctl == GPU3_C8_CTL_SPLIT_RUNS);
 		}
 		if(  g_c8  ||  g_c8_ctl  ||  g_c8_fence  ) {
-			dbg->message( "gpu3_c8", "probes level=%d fence=%d control=%d",
-			              g_c8, (int)g_c8_fence, g_c8_ctl );
+			dbg->message( "gpu3_c8", "probes level=%d fence_period=%d control=%d",
+			              g_c8, g_c8_fence, g_c8_ctl );
 		}
 	}
 
@@ -7379,27 +7380,36 @@ void gpu3_execute_pending_at(int cut, const char *site)
 	{
 	c8_scope_t c8_vup( GPU3_C8_VUPLOAD );
 	q21_pass_yield();
+	/*
+	 * Control 4 (§42): upload every one of the three buffers a second time.
+	 * The picture cannot change - the same bytes land in the same place - but
+	 * vertex_bytes has to double and vupload_ms has to move with it.
+	 *
+	 * The first version only doubled the SOLID buffer, which is 0,7 % of the
+	 * bytes, so the counter moved by 0,7 % and proved nothing. A control that
+	 * the measurement can barely see is not a control.
+	 */
+	const int c8_up_times = (g_c8_ctl == GPU3_C8_CTL_REUPLOAD) ? 2 : 1;
 	if(  n_sq > 0  ) {
 		const Uint32 bytes = (Uint32)(sizeof(gpu3_svertex_t) * (size_t)n_sq * 6);
-		if(  !q21_upload_buffer( g_sxfer, g_sbuf, g_sverts, bytes )  ) { return; }
-		g_stats.sb_buffer_bytes += bytes;
+		for(  int u = 0;  u < c8_up_times;  u++  ) {
+			if(  !q21_upload_buffer( g_sxfer, g_sbuf, g_sverts, bytes )  ) { return; }
+			g_stats.sb_buffer_bytes += bytes;
+		}
 		if(  n_sq > g_stats.sb_buffer_high_water  ) { g_stats.sb_buffer_high_water = n_sq; }
 	}
 	if(  n_tq > 0  ) {
 		const Uint32 bytes = (Uint32)(sizeof(gpu3_tvertex_t) * (size_t)n_tq * 6);
-		if(  !q21_upload_buffer( g_txfer, g_tbuf, g_tverts, bytes )  ) { return; }
-		g_stats.tb_buffer_bytes += bytes;
+		for(  int u = 0;  u < c8_up_times;  u++  ) {
+			if(  !q21_upload_buffer( g_txfer, g_tbuf, g_tverts, bytes )  ) { return; }
+			g_stats.tb_buffer_bytes += bytes;
+		}
 		if(  n_tq > g_stats.tb_buffer_high_water  ) { g_stats.tb_buffer_high_water = n_tq; }
 	}
 	if(  n_pq > 0  ) {
 		const Uint32 bytes = (Uint32)(sizeof(gpu3_vertex_t) * (size_t)n_pq * 6);
-		if(  !q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes )  ) { return; }
-		g_stats.pr_buffer_bytes += bytes;
-		// Control 4 (§42): upload the same bytes a second time. Nothing about the
-		// picture changes; vertex_bytes and vupload_ms must both move, or the
-		// upload probe is not measuring uploads.
-		if(  g_c8_ctl == GPU3_C8_CTL_REUPLOAD  ) {
-			q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes );
+		for(  int u = 0;  u < c8_up_times;  u++  ) {
+			if(  !q21_upload_buffer( g_vxfer, g_vbuf, g_verts, bytes )  ) { return; }
 			g_stats.pr_buffer_bytes += bytes;
 		}
 	}
@@ -8585,16 +8595,25 @@ bool gpu3_end_frame()
 	// passes, the render passes and the draws. Nothing has executed yet.
 	t_add( &t_record, t0 - g_frame_t0 );
 
-	// Control 3 (§42): burn 200 us of CPU right where the submit is measured.
-	// submit_ms must move by 200 us per frame and nothing else may move.
+	const Uint64 ts0 = SDL_GetTicksNS();
+
+	/*
+	 * Control 3 (§42): burn 200 us of CPU INSIDE the window the submit probe
+	 * measures. submit_ms must move by 200 us per frame and nothing else may.
+	 *
+	 * It sat one line higher at first, outside ts0, and then the frame total
+	 * moved by the expected 200 us while the submit bucket did not - which
+	 * proves the frame clock and says nothing about the bucket the control was
+	 * written for. A control has to fire where it claims to.
+	 */
 	if(  g_c8_ctl == GPU3_C8_CTL_SLEEP_SUBMIT  ) {
 		const Uint64 tb = SDL_GetTicksNS();
 		while(  SDL_GetTicksNS() - tb < 200000  ) { /* spin: a sleep would not be CPU */ }
 	}
 
-	const Uint64 ts0 = SDL_GetTicksNS();
 	bool ok;
-	if(  g_c8_fence  &&  !want_fence  ) {
+	g_c8_fence_n++;
+	if(  g_c8_fence  &&  (g_c8_fence_n % g_c8_fence) == 0  &&  !want_fence  ) {
 		/*
 		 * §27/§28. SDL_GPU exposes no timestamp query, so the GPU's own duration
 		 * is measured the only way the API allows: submit, then block until the

@@ -909,11 +909,22 @@ enum gpu3_c8_counter_t {
 void gpu3_c8_set_level(int lvl);
 int  gpu3_c8_level();
 
-/// §27/§28. Submit with a fence and wait for it, so the frame's GPU execution
-/// is a measured duration instead of an assumption. Serialises the frame: it is
-/// a probe, not a benchmark setting.
-void gpu3_c8_set_fence(bool on);
-bool gpu3_c8_fence();
+/*
+ * §27/§28. Submit with a fence and wait for it, so the frame's GPU execution
+ * is a measured duration instead of an assumption. The argument is a PERIOD,
+ * not a flag: fencing every frame forbids the overlap the renderer normally
+ * relies on, and the number it produces then describes a serialised frame
+ * rather than the one being studied.
+ *
+ * Fencing every Nth frame is the way out. If the GPU were falling behind, the
+ * backlog would accumulate over the N-1 free frames and the wait on the Nth
+ * would grow with N. If it is keeping up, the wait stays put. That difference
+ * is the measurement; a single flag cannot make it.
+ *
+ * 0 = never fence.
+ */
+void gpu3_c8_set_fence(int period);
+int  gpu3_c8_fence();
 
 void gpu3_c8_reset();
 void gpu3_c8_read(double us[GPU3_C8_N], long calls[GPU3_C8_N]);
