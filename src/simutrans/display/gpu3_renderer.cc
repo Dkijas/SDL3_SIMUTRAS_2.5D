@@ -872,6 +872,9 @@ static int    g_c8_ctl = GPU3_C8_CTL_NONE;
 static Uint64 g_c8_ns[GPU3_C8_N];
 static long   g_c8_calls[GPU3_C8_N];
 static long long g_c8_fence_waits = 0;
+/// §52: the descriptor-rewrite predictor. See c8_note_bind, further down.
+static long long g_c8_bind_writes = 0;
+static const SDL_GPUTexture *g_c8_bt[3] = { NULL, NULL, NULL };
 
 /*
  * §17. The buckets have to be EXCLUSIVE, and in this renderer that is not a
@@ -940,6 +943,7 @@ void gpu3_c8_reset()
 	memset( g_c8_ns, 0, sizeof(g_c8_ns) );
 	memset( g_c8_calls, 0, sizeof(g_c8_calls) );
 	g_c8_child = 0;
+	g_c8_bt[0] = g_c8_bt[1] = g_c8_bt[2] = NULL;
 }
 
 void gpu3_c8_read(double us[GPU3_C8_N], long calls[GPU3_C8_N])
@@ -967,7 +971,7 @@ const char *gpu3_c8_counter_name(int i)
 		"vertex_bytes", "snap_created", "snap_reused", "snap_texels",
 		"page_switches", "uploads", "upload_bytes", "sprites", "texts",
 		"solids", "pipeline_switches", "xfer_created", "tex_created",
-		"present_draws", "cl_commands", "fence_waits"
+		"present_draws", "cl_commands", "fence_waits", "bind_writes"
 	};
 	return (i >= 0 && i < GPU3_C8C_N) ? n[i] : "?";
 }
@@ -6818,9 +6822,14 @@ static void q21_note_writes(const gpu3_sched_t *s)
 }
 
 
-static void q21_bind_pipeline(int which, int group)
+/*
+ * CUT-08. Returns true when it actually bound, because that is what decides
+ * whether the D3D12 backend will rewrite its descriptors: SDL sets
+ * needFragmentSamplerBind in BindGraphicsPipeline, not in BeginRenderPass.
+ */
+static bool q21_bind_pipeline(int which, int group)
 {
-	if(  g_pass_pipe == which  &&  g_pass_group == group  ) { return; }
+	if(  g_pass_pipe == which  &&  g_pass_group == group  ) { return false; }
 	if(  g_pass_pipe >= 0  ) { g_stats.u_pipeline_switches++; }
 	switch(  which  ) {
 		case 0: SDL_BindGPUGraphicsPipeline( g_pass, g_sbatch_pipe ); g_stats.sb_pipeline_binds++; break;
@@ -6830,6 +6839,32 @@ static void q21_bind_pipeline(int which, int group)
 	}
 	g_pass_pipe = which;
 	g_pass_group = group;
+	return true;
+}
+
+
+/*
+ * CUT-08 §52. How many times a D3D12 backend would have to rewrite its
+ * fragment-sampler descriptors this frame.
+ *
+ * SDL rewrites when the pipeline is bound, or when any of the bound sampler or
+ * texture handles differs from the one it last recorded. This mirrors that test
+ * on our side of the boundary, so the predictor can be measured against the
+ * threshold without instrumenting SDL - which §28 and §38 forbid here.
+ *
+ * Three handles per write, against a shader-visible sampler heap of 2048.
+ */
+static void c8_note_bind(bool rebound, const SDL_GPUTextureSamplerBinding *b, int n)
+{
+	if(  !g_c8  ) { return; }
+	bool write = rebound;
+	for(  int i = 0;  i < n  &&  i < 3;  i++  ) {
+		if(  g_c8_bt[i] != b[i].texture  ) { write = true; }
+	}
+	if(  write  ) {
+		g_c8_bind_writes++;
+		for(  int i = 0;  i < n  &&  i < 3;  i++  ) { g_c8_bt[i] = b[i].texture; }
+	}
 }
 
 
@@ -7508,11 +7543,12 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		}
 
 		if(  s->type == GPU3_CMD_SPRITE  ) {
-			q21_bind_pipeline( 0, s->group );
+			const bool c8_rb = q21_bind_pipeline( 0, s->group );
 			SDL_GPUTextureSamplerBinding b[3];
 			b[0].texture = (s->group >= 0 && g_atlas[s->group]) ? g_atlas[s->group] : g_null; b[0].sampler = g_nearest;
 			b[1].texture = g_pal;                                                             b[1].sampler = g_nearest;
 			b[2].texture = s->reads ? g_scratch : g_null;                                     b[2].sampler = g_nearest;
+			c8_note_bind( c8_rb, b, 3 );
 			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 3 );
 
 			Sint32 params[4 + 4 + 4 + 4 + 4 + 16];
@@ -7536,10 +7572,11 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			g_stats.sb_draws++; g_stats.sb_vertices += s->count * 6;
 		}
 		else if(  s->type == GPU3_CMD_TEXT  ) {
-			q21_bind_pipeline( 1, s->group );
+			const bool c8_rb = q21_bind_pipeline( 1, s->group );
 			SDL_GPUTextureSamplerBinding b[2];
 			b[0].texture = (s->group >= 0 && g_cov[s->group]) ? g_cov[s->group] : g_null; b[0].sampler = g_nearest;
 			b[1].texture = g_scratch;                                                     b[1].sampler = g_nearest;
+			c8_note_bind( c8_rb, b, 2 );
 			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 2 );
 
 			Sint32 params[12];
@@ -7586,13 +7623,14 @@ void gpu3_execute_pending_at(int cut, const char *site)
 			// scissor inside a pass is legal and the pass survives it - which is
 			// the whole difference from Q17, where it cost a pass of its own.
 			const gpu3_tint_t *t = &g_tints[g_spay[s->first]];
-			q21_bind_pipeline( 3, -1 );
+			const bool c8_rb = q21_bind_pipeline( 3, -1 );
 			SDL_Rect sc = { t->x0, t->y0, t->x1 - t->x0, t->y1 - t->y0 };
 			SDL_SetGPUScissor( g_pass, &sc );
 
 			SDL_GPUTextureSamplerBinding b[2];
 			b[0].texture = g_null;    b[0].sampler = g_nearest;
 			b[1].texture = g_scratch; b[1].sampler = g_nearest;
+			c8_note_bind( c8_rb, b, 2 );
 			SDL_BindGPUFragmentSamplers( g_pass, 0, b, 2 );
 
 			Sint32 params[12];
@@ -9132,6 +9170,7 @@ void gpu3_c8_counters(long long out[GPU3_C8C_N])
 	out[GPU3_C8C_PRESENT_DRAWS]     = g_stats.x_present_draws;
 	out[GPU3_C8C_CL_COMMANDS]       = c ? c->commands : 0;
 	out[GPU3_C8C_FENCE_WAITS]       = g_c8_fence_waits;
+	out[GPU3_C8C_BIND_WRITES]       = g_c8_bind_writes;
 }
 
 

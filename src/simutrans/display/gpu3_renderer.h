@@ -901,6 +901,14 @@ enum gpu3_c8_counter_t {
 	GPU3_C8C_UPLOAD_BYTES, GPU3_C8C_SPRITES, GPU3_C8C_TEXTS, GPU3_C8C_SOLIDS,
 	GPU3_C8C_PIPELINE_SWITCHES, GPU3_C8C_XFER_CREATED, GPU3_C8C_TEX_CREATED,
 	GPU3_C8C_PRESENT_DRAWS, GPU3_C8C_CL_COMMANDS, GPU3_C8C_FENCE_WAITS,
+	/*
+	 * §52. How many times a D3D12 backend would have to rewrite its
+	 * fragment-sampler descriptors. SDL rewrites when the pipeline is bound or
+	 * when a bound handle changes; this mirrors that test on our side, so the
+	 * predictor can be held against SDL's 2048-entry sampler heap without
+	 * instrumenting SDL, which §28 and §38 forbid here.
+	 */
+	GPU3_C8C_BIND_WRITES,
 	GPU3_C8C_N
 };
 
