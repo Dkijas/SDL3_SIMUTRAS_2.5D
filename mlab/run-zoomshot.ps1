@@ -60,6 +60,8 @@ if ($env:ZS_C8CTL)   { $env:SIMUTRANS_C8_CONTROL = $env:ZS_C8CTL }
 # CUT-09A 17: the readback positive control needs a pass-through, because the
 # runner wipes every SIMUTRANS_* variable before it starts.
 if ($env:ZS_RB)      { $env:SIMUTRANS_GPU3_PRESENT_READBACK = $env:ZS_RB }
+# CUT-09A 42: the forced-round-trip control needs the same pass-through.
+if ($env:ZS_Q5CTL)   { $env:SIMUTRANS_Q26_Q5_CTL = $env:ZS_Q5CTL }
 $env:SIMUTRANS_Q30_DIR = $OutDir
 $env:SIMUTRANS_Q30_TAG = 'cap'
 $env:SIMUTRANS_Q16A_DIR = $OutDir
@@ -67,7 +69,11 @@ $env:SIMUTRANS_Q16A_TAG = 'cap'
 $log = "$OutDir\run.log"
 $argl = @('-singleuser','-set_basedir',"$wt\basedir",'-objects',$Pak,'-debug','2','-load',$Save)
 if ($ExtraArgs -ne '') { $argl += $ExtraArgs.Split(' ') }
-$p = Start-Process -FilePath "$wt\build-harness\simutrans\simutrans.exe" -ArgumentList $argl -RedirectStandardOutput "$log.out" -RedirectStandardError $log -PassThru
+# CUT-09A: the A/B needs to alternate two binaries inside one session, so the
+# executable is selectable. ZS_EXE takes a full path; anything else is a build
+# directory inside this worktree.
+$exe = if ($env:ZS_EXE) { $env:ZS_EXE } else { "$wt\build-harness\simutrans\simutrans.exe" }
+$p = Start-Process -FilePath $exe -ArgumentList $argl -RedirectStandardOutput "$log.out" -RedirectStandardError $log -PassThru
 $null = $p.Handle
 "PID=$($p.Id) zoomshot $Renderer/$Driver $Save -> $OutDir"
 $deadline = (Get-Date).AddMinutes($TimeoutMin)
