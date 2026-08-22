@@ -420,7 +420,20 @@ struct gpu3_sched_t {
 	int    voff;                 ///< first quad of this run in its staging array
 };
 
-static gpu3_sched_t g_sched[GPU3_MAX_SCHED];
+/*
+ * CUT-07 §11/§20. The plan grows; it does not overflow into a drain.
+ *
+ * This was a fixed array, and reaching its end made q21_emit drain from inside
+ * the emitter - re-entering gpu3_cl_flush(), which ends with g_n = 0. The run
+ * being emitted at that moment then addressed a command list that no longer
+ * held anything, and every one of its commands silently became payload 0.
+ * A fragmented atlas produces more runs, more runs reach the cap, so the defect
+ * looked like an atlas-page problem. It was a capacity boundary.
+ *
+ * GPU3_MAX_SCHED stays as the INITIAL capacity.
+ */
+static gpu3_sched_t *g_sched = NULL;
+static int     g_sched_cap = 0;
 static int     g_n_sched = 0;
 static Uint32 *g_spay = NULL, *g_sseq = NULL;
 static int     g_spay_n = 0, g_spay_cap = 0;
@@ -1230,6 +1243,30 @@ static FILE *q6_uplog = NULL;   ///< CUT-06: reserve/upload/drain trace, default
 /// The 64k ring at 70k commands is ~seconds per traced frame, so the witness
 /// only arms inside this window. Default: never.
 static long q6_trace_win[2] = { -1, -1 };
+/*
+ * CUT-07 §13. The EXECUTION PLAN witness, default OFF.
+ *
+ * CUT-06's ring proved the ORDER commands are handed to the executor is right.
+ * What no witness ever compared is the plan the executor then builds: which
+ * runs exist, which atlas page each one binds, and which snapshot each reader
+ * blends against. Two runs of the same scene that produce different pixels must
+ * differ SOMEWHERE, and if it is not the order it has to be here.
+ *
+ * One line per scheduled run, one per command when asked, inside a frame
+ * window - the whole point is to diff a clean run against a dirty one.
+ */
+static FILE *q7_plan = NULL;
+static int   q7_planlevel = -1;         ///< the zoom level to record
+static int   q7_plan_on = 0;            ///< armed for the frame being captured
+static int   q7_plan_cmds = 0;          ///< also dump the per-command lines
+static long  q7_plan_exec = 0;          ///< executions seen while armed
+/// CUT-07 §11: commands that were no longer readable when their run was
+/// emitted. Must be 0; anything else is a command silently replaced by
+/// payload 0. Always counted - it costs one predictable branch.
+static long  q7_lost_cmds = 0;
+/// CUT-07 §11: the run's commands, read before anything can drain.
+static Uint32 *q7_pull_pay = NULL, *q7_pull_seq = NULL;
+static int     q7_pull_cap = 0;
 static int       q5_n_req = 0, q5_cap_req = 0;
 static SDL_Mutex *q5_meta = NULL;
 
@@ -2629,6 +2666,19 @@ bool gpu3_create(void *sdl_window, int w, int h, const char *driver_request, con
 			q6_trace_win[0] = f0; q6_trace_win[1] = f1;
 		}
 	}
+	// CUT-07 §13: the execution-plan witness. PLAN=<file>, PLANFRAME=f0,f1,
+	// PLANCMDS=1 to add the per-command lines.
+	if(  const char *pf = SDL_getenv( "SIMUTRANS_Q7_PLAN" )  ) {
+		q7_plan = fopen( pf, "w" );
+		if(  q7_plan  ) {
+			fprintf( q7_plan, "rec,frame,exec,i,type,group,first_seq,count,wx0,wy0,wx1,wy1,"
+			                  "reads,snapnew,sx0,sy0,sx1,sy1,cut,k,seq,ax,ay,aw,ah,packed\n" );
+		}
+	}
+	if(  const char *pl = SDL_getenv( "SIMUTRANS_Q7_PLANLEVEL" )  ) {
+		q7_planlevel = atoi( pl );
+	}
+	if(  SDL_getenv( "SIMUTRANS_Q7_PLANCMDS" )  ) { q7_plan_cmds = 1; }
 	if(  const char *cj = SDL_getenv( "SIMUTRANS_Q6_CLIPREJ" )  ) {
 		q6_cliprej = fopen( cj, "w" );
 		if(  q6_cliprej  ) {
@@ -6427,6 +6477,23 @@ static void q21_pass_yield()
 }
 
 
+/// CUT-07 §20: room for one more scheduled run. Same growth policy as the
+/// payload array, which this used to be the only fixed-size exception to.
+static bool q21_sched_room(int need)
+{
+	// §43's explicit cap still forces the drain path, deliberately: the control
+	// exists to measure what capacity pressure costs, and it is now safe to hit.
+	if(  g_q26_cap  &&  need > g_q26_cap  ) { return false; }
+	if(  need <= g_sched_cap  ) { return true; }
+	int cap = g_sched_cap ? g_sched_cap : GPU3_MAX_SCHED;
+	while(  cap < need  ) { cap *= 2; }
+	gpu3_sched_t *a = (gpu3_sched_t *)realloc( g_sched, sizeof(gpu3_sched_t) * (size_t)cap );
+	if(  !a  ) { return false; }
+	g_sched = a; g_sched_cap = cap;
+	return true;
+}
+
+
 static bool q21_spay_room(int need)
 {
 	if(  need <= g_spay_cap  ) { return true; }
@@ -6448,10 +6515,38 @@ static bool q21_spay_room(int need)
  */
 static void q21_emit(const gpu3_run_out_t *run)
 {
-	if(  g_n_sched >= (g_q26_cap ? g_q26_cap : GPU3_MAX_SCHED)  ) {
-		// Refused rather than dropped. §43 wants the pressure counted; a schedule
-		// that quietly lost a run would be a picture nobody could explain.
+	/*
+	 * CUT-07 §11. Read the commands FIRST, before anything here can drain.
+	 *
+	 * A drain re-enters gpu3_cl_flush(), which ends with g_n = 0; run->idx then
+	 * addresses nothing and gpu3_cl_cmd() returns NULL for every entry. The old
+	 * code read the commands AFTER the drain and substituted payload 0 for each
+	 * NULL - same command count, different commands, no counter moving. Reading
+	 * first makes the substitution impossible; q7_lost_cmds proves it stays 0.
+	 */
+	if(  run->count > q7_pull_cap  ) {
+		int cap = q7_pull_cap ? q7_pull_cap : 256;
+		while(  cap < run->count  ) { cap *= 2; }
+		Uint32 *a = (Uint32 *)realloc( q7_pull_pay, sizeof(Uint32) * (size_t)cap );
+		if(  !a  ) { return; }
+		Uint32 *b = (Uint32 *)realloc( q7_pull_seq, sizeof(Uint32) * (size_t)cap );
+		if(  !b  ) { q7_pull_pay = a; return; }
+		q7_pull_pay = a; q7_pull_seq = b; q7_pull_cap = cap;
+	}
+	for(  int i = 0;  i < run->count;  i++  ) {
+		const gpu3_cmd_t *c = gpu3_cl_cmd( run->idx[i] );
+		// Must never fire now. It is kept because the substitution it counts was
+		// invisible in every other census for three cuts.
+		if(  !c  ) { q7_lost_cmds++; }
+		q7_pull_pay[i] = c ? c->payload : 0;
+		q7_pull_seq[i] = c ? c->seq : 0;
+	}
+
+	if(  !q21_sched_room( g_n_sched + 1 )  ) {
+		// The §43 cap, or out of memory for the plan. Draining is the only way
+		// forward, and the commands are already read, so this run survives it.
 		gpu3_execute_pending( GPU3_CUT_CAPACITY );
+		if(  !q21_sched_room( g_n_sched + 1 )  ) { return; }
 	}
 	if(  !q21_spay_room( g_spay_n + run->count )  ) { return; }
 
@@ -6466,9 +6561,8 @@ static void q21_emit(const gpu3_run_out_t *run)
 	s->voff = 0;
 
 	for(  int i = 0;  i < run->count;  i++  ) {
-		const gpu3_cmd_t *c = gpu3_cl_cmd( run->idx[i] );
-		g_spay[g_spay_n] = c ? c->payload : 0;
-		g_sseq[g_spay_n] = c ? c->seq : 0;
+		g_spay[g_spay_n] = q7_pull_pay[i];
+		g_sseq[g_spay_n] = q7_pull_seq[i];
 		g_spay_n++;
 	}
 	g_stats.u_runs++;
@@ -7144,7 +7238,9 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		const gpu3_sched_t *s = &g_sched[i];
 		if(  s->count == 0  ) { continue; }   // a barrier's placeholder
 
+		bool q7_snapnew = false;
 		if(  s->reads  &&  !q21_snap_ok( s )  ) {
+			q7_snapnew = true;
 			// The only reason this path ends a render pass.
 			q21_pass_close( 0 );
 			Sint32 sx0, sy0, sx1, sy1;
@@ -7174,6 +7270,27 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		if(  !q21_pass_open()  ) { return; }
 
 		for(  int k = 0;  k < s->count;  k++  ) { gpu3_cl_trace_note_exec( g_sseq[s->first + k] ); }
+
+		// CUT-07 §13: the plan, exactly as it is about to be executed.
+		if(  q7_plan  &&  q7_plan_on  ) {
+			fprintf( q7_plan, "R,%ld,%ld,%d,%d,%d,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,,,,,,,\n",
+			         q4b_frame_no, q7_plan_exec, i, s->type, s->group, s->first_seq, s->count,
+			         s->wx0, s->wy0, s->wx1, s->wy1, (int)s->reads, (int)q7_snapnew,
+			         g_snap_x0, g_snap_y0, g_snap_x1, g_snap_y1, s->cut );
+			if(  q7_plan_cmds  ) {
+				for(  int k = 0;  k < s->count;  k++  ) {
+					const int pi = (int)g_spay[s->first + k];
+					int ax = -1, ay = -1, aw = -1, ah = -1, pk = -1;
+					if(  s->type == GPU3_CMD_SPRITE  &&  pi >= 0  &&  pi < g_n_sbatch  ) {
+						const gpu3_sbi_t *it = &g_sbatch[pi];
+						ax = it->ax; ay = it->ay; aw = it->w; ah = it->h; pk = it->packed;
+					}
+					fprintf( q7_plan, "C,%ld,%ld,%d,%d,%d,,,,,,,,,,,,,,%d,%u,%d,%d,%d,%d,%d\n",
+					         q4b_frame_no, q7_plan_exec, i, s->type, s->group,
+					         k, g_sseq[s->first + k], ax, ay, aw, ah, pk );
+				}
+			}
+		}
 
 		/*
 		 * The pixel probe. SIMUTRANS_GPU3_PROBE_PX=x,y prints every run that
@@ -7293,6 +7410,11 @@ void gpu3_execute_pending_at(int cut, const char *site)
 		g_stats.draws++; g_stats.f_draws++; g_stats.u_draws++;
 		q21_note_writes( s );
 		g_target_loaded = true;
+	}
+
+	if(  q7_plan  &&  q7_plan_on  ) {
+		q7_plan_exec++;
+		fflush( q7_plan );
 	}
 
 	g_n_sched = 0;
@@ -8713,6 +8835,16 @@ void gpu3_atlas_health(long out[6])
 /// CUT-06 §10: physical evidence - what the sampler actually sees. Downloads
 /// every realized sprite-atlas page into <dir>/atlas-p<N>.bin (raw R16 rows).
 /// Research only; called between frames from the Q12 harness.
+long gpu3_lost_commands() { return q7_lost_cmds; }
+
+
+void gpu3_plan_arm(int level)
+{
+	if(  !q7_plan  ) { return; }
+	q7_plan_on = (level == q7_planlevel  ||  q7_planlevel < 0) ? 1 : 0;
+}
+
+
 void gpu3_dump_atlas_pages(const char *dir)
 {
 	if(  !g_dev  ||  g_in_frame  ) {

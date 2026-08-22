@@ -9694,6 +9694,9 @@ void gpu3_capture_arm(long logical)
 {
 	q30_armed = true;
 	q30_armed_logical = logical;
+	// CUT-07 §13: the execution-plan witness follows the CAPTURE, not a frame
+	// counter - the captured frame is the only one whose pixels get compared.
+	gpu3_plan_arm( (int)logical );
 }
 static long q30_attempts  = 0, q30_readbacks = 0;
 static long q30_p27 = 0, q30_p28 = 0;

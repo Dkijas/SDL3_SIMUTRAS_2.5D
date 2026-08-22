@@ -839,4 +839,12 @@ void gpu3_atlas_health(long out[6]);
 /// <dir>/atlas-p<N>.bin. Research only; call between frames.
 void gpu3_dump_atlas_pages(const char *dir);
 
+/// CUT-07 §13: arm the execution-plan witness for the zoom level that is about
+/// to be captured. No-op unless SIMUTRANS_Q7_PLAN names a file.
+void gpu3_plan_arm(int level);
+
+/// CUT-07 §11: commands that were unreadable when their run was emitted and got
+/// silently replaced by payload 0. Must stay 0.
+long gpu3_lost_commands();
+
 #endif
