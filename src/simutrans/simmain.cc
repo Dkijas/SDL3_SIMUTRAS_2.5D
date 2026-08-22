@@ -2150,7 +2150,12 @@ int simu_main(int argc, char** argv)
 							gpu3_c8_read(c9_gs, c9_gc);
 							gpu3_c9_counters(c9_b);
 							for(  int k = 0;  k < GPU3_C8_N;  k++  )  { fprintf(q12_cc, ",%.3f", c9_gs[k]); }
-							for(  int k = 0;  k < GPU3_C9C_N;  k++  ) { fprintf(q12_cc, ",%lld", c9_b[k] - c9_a[k]); }
+							// The counters are tallies and get differenced across the frame.
+							// The staging high water mark is a level, so it is written raw.
+							for(  int k = 0;  k < GPU3_C9C_N;  k++  ) {
+								fprintf(q12_cc, ",%lld",
+								        k == GPU3_C9C_XFER_HIGH_WATER ? c9_b[k] : c9_b[k] - c9_a[k]);
+							}
 #endif
 							fprintf(q12_cc, "\n");
 							fclose(q12_cc);

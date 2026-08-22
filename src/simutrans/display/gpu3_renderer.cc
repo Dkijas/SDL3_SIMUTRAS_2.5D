@@ -888,7 +888,21 @@ static long long g_c8_fence_waits = 0;
  */
 static long long g_c9[GPU3_C9C_N];
 
+/*
+ * §41 asks how much the probes themselves cost. Guessing is not an answer, so
+ * the whole set can be compiled out with -DGPU3_C9_PROBES=0 and the two
+ * binaries measured against each other. The default is ON: the counters are how
+ * this cut proves a zero, and a zero from an absent probe proves nothing.
+ */
+#ifndef GPU3_C9_PROBES
+#define GPU3_C9_PROBES 1
+#endif
+
+#if GPU3_C9_PROBES
 static inline void c9_add(int k, long long v) { g_c9[k] += v; }
+#else
+static inline void c9_add(int, long long) { }
+#endif
 
 /// §52: the descriptor-rewrite predictor. See c8_note_bind, further down.
 static long long g_c8_bind_writes = 0;
@@ -9438,6 +9452,11 @@ void gpu3_c8_counters(long long out[GPU3_C8C_N])
 void gpu3_c9_counters(long long out[GPU3_C9C_N])
 {
 	for(  int i = 0;  i < GPU3_C9C_N;  i++  ) { out[i] = g_c9[i]; }
+	// §37. Not a tally: the peak size of the shared staging buffer is a level,
+	// not a sum, so it is read straight from the variable that holds it. A caller
+	// that diffs frames will see 0 for a frame that did not grow the buffer,
+	// which is the honest answer for a difference of levels.
+	out[GPU3_C9C_XFER_HIGH_WATER] = (long long)g_c9_xfer_high_water;
 }
 
 
@@ -9446,7 +9465,8 @@ const char *gpu3_c9_counter_name(int i)
 	static const char *n[GPU3_C9C_N] = {
 		"upload_calls", "upload_bytes", "xfer_created", "maps", "submits",
 		"fence_waits", "fence_ns", "readback_calls", "readback_bytes",
-		"page_allocs", "admissions", "up_direct", "up_drained"
+		"page_allocs", "admissions", "up_direct", "up_drained",
+		"xfer_high_water"
 	};
 	return (i >= 0 && i < GPU3_C9C_N) ? n[i] : "?";
 }

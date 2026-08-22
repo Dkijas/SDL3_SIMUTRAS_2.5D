@@ -979,6 +979,7 @@ enum gpu3_c9_counter_t {
 	GPU3_C9C_ADMISSIONS,        ///< sprites admitted to the atlas
 	GPU3_C9C_UP_DIRECT,         ///< uploads the owner performs inline, on the spot
 	GPU3_C9C_UP_DRAINED,        ///< uploads the owner drains from the deferred queue
+	GPU3_C9C_XFER_HIGH_WATER,   ///< §37: largest the shared staging buffer ever grew, in bytes
 	GPU3_C9C_N
 };
 void gpu3_c9_counters(long long out[GPU3_C9C_N]);
